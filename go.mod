@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/ebitengine/purego v0.9.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/tursodatabase/turso-go-platform-libs v0.8.4
 	modernc.org/sqlite v1.64.0
 )
