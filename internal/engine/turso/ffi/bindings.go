@@ -820,5 +820,10 @@ func StatementRowValueInt(s Statement, i int) int64 { return turso_statement_row
 func StatementRowValueDouble(s Statement, i int) float64 {
 	return turso_statement_row_value_double(s, i)
 }
+
+// StatementRowValueBytesCount returns the byte length of a TEXT or BLOB value, -1 otherwise.
+func StatementRowValueBytesCount(s Statement, i int) int64 {
+	return turso_statement_row_value_bytes_count(s, i)
+}
 func StatementRowValueText(s Statement, i int) string  { return turso_statement_row_value_text(s, i) }
 func StatementRowValueBytes(s Statement, i int) []byte { return turso_statement_row_value_bytes(s, i) }

@@ -64,12 +64,17 @@ func (s *Stream) execBatch(ctx context.Context, b Batch) BatchResult {
 	return out
 }
 
-// cursorSink streams rows to emit as cursor entries.
+// cursorSink streams rows to emit as cursor entries. A row whose estimated
+// encoded size exceeds maxRow is not emitted: the sink drops it and every
+// later row of the statement, which still runs to completion, and Cursor
+// then reports RESPONSE_TOO_LARGE for the step.
 type cursorSink struct {
-	step    uint32
-	emit    func(CursorEntry) error
-	begun   bool
-	emitErr error
+	step     uint32
+	emit     func(CursorEntry) error
+	maxRow   int
+	begun    bool
+	exceeded bool
+	emitErr  error
 }
 
 func (c *cursorSink) begin(cols []Col) error {
@@ -86,7 +91,21 @@ func (c *cursorSink) Begin(cols []engine.Col) error {
 	return nil
 }
 
+func (c *cursorSink) PeekRow(hdr []engine.ValueHeader) bool {
+	if !c.exceeded && minSize(hdr) > c.maxRow {
+		c.exceeded = true
+	}
+	return !c.exceeded && c.emitErr == nil
+}
+
 func (c *cursorSink) Row(row []engine.Value) error {
+	if c.exceeded {
+		return nil
+	}
+	if estimateSize(row) > c.maxRow {
+		c.exceeded = true
+		return nil
+	}
 	out := make([]Value, len(row))
 	for i, v := range row {
 		out[i] = ValueFromEngine(v)
@@ -100,7 +119,9 @@ func (c *cursorSink) Row(row []engine.Value) error {
 
 // Cursor executes the batch, emitting step_begin, row, step_end and
 // step_error entries. It does not emit the final replication_index entry.
-// It returns an error only when emit fails.
+// It returns an error only when emit fails. A row larger than
+// MaxResponseBytes ends its step with a RESPONSE_TOO_LARGE step_error after
+// the statement runs to completion; the stream stays usable.
 func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) error) error {
 	n := len(b.Steps)
 	results := make([]*StmtResult, n)
@@ -128,10 +149,21 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 			}
 			continue
 		}
-		sink := &cursorSink{step: uint32(i), emit: emit}
+		sink := &cursorSink{step: uint32(i), emit: emit, maxRow: s.opts.MaxResponseBytes}
 		res, err := s.conn.Execute(ctx, es, sink)
 		if sink.emitErr != nil {
 			return sink.emitErr
+		}
+		if err == nil && sink.exceeded {
+			herr := &Error{
+				Code: "RESPONSE_TOO_LARGE",
+				Message: fmt.Sprintf("a row exceeds %d bytes. "+
+					"The statement ran to completion and any changes were applied", s.opts.MaxResponseBytes),
+			}
+			if e := stepErr(i, herr); e != nil {
+				return e
+			}
+			continue
 		}
 		if err != nil {
 			if e := stepErr(i, toError(err)); e != nil {

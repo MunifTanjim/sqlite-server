@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -444,5 +445,76 @@ func TestTempObjectsBlockedOnEveryPath(t *testing.T) {
 	}
 	if n := count(t, s, "SELECT count(*) FROM sqlite_temp_master"); n != "0" {
 		t.Fatalf("temp objects created: %s", n)
+	}
+}
+
+func TestEstimateSizeIsUpperBound(t *testing.T) {
+	for _, text := range []string{
+		"plain", "\xff\xfe\xfd", "a\x80b", "  ", "<>&\"\\\n\x01", "héllo 世界", "\xe4\xb8",
+	} {
+		row := []engine.Value{{Kind: engine.KindText, Text: text}}
+		b, err := json.Marshal([]Value{ValueFromEngine(row[0])})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if est := estimateSize(row); est < len(b) {
+			t.Errorf("estimateSize(%q) = %d, encoded %d bytes: %s", text, est, len(b), b)
+		}
+	}
+}
+
+func TestResponseCapSkipsHugeValue(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1 << 20})
+	ctx := context.Background()
+	const n = 64 << 20
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	r := s.Handle(ctx, execReq("SELECT randomblob(?)", intV("67108864")))
+	runtime.ReadMemStats(&after)
+	wantErrCode(t, r, "RESPONSE_TOO_LARGE")
+	if d := after.TotalAlloc - before.TotalAlloc; d > n/8 {
+		t.Fatalf("allocated %d bytes for an over-cap %d-byte value", d, n)
+	}
+	s.ResetBudget()
+	r = s.Handle(ctx, execReq("SELECT randomblob(?)", intV("67108864")))
+	wantErrCode(t, r, "RESPONSE_TOO_LARGE")
+}
+
+func TestCursorRowCap(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1 << 20})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE c(v BLOB)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO c VALUES (x'01'), (randomblob(67108864)), (x'02')")))
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var types []string
+	var stepErr *Error
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{
+		step("DELETE FROM c RETURNING v", nil),
+		step("SELECT count(*) FROM c", nil),
+	}}, func(e CursorEntry) error {
+		types = append(types, e.Type)
+		if e.Type == "step_error" {
+			stepErr = e.Error
+		}
+		return nil
+	})
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(types, " "); got != "step_begin row step_error step_begin row step_end" {
+		t.Fatalf("entries: %s", got)
+	}
+	if stepErr.Code != "RESPONSE_TOO_LARGE" || !strings.Contains(stepErr.Message, "completion") {
+		t.Fatalf("step error: %+v", stepErr)
+	}
+	if d := after.TotalAlloc - before.TotalAlloc; d > 8<<20 {
+		t.Fatalf("allocated %d bytes for an over-cap row", d)
+	}
+	if count(t, s, "SELECT count(*) FROM c") != "0" {
+		t.Fatal("delete should have run to completion")
 	}
 }

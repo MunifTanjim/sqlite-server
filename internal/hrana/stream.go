@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/policy"
@@ -17,7 +18,9 @@ type StreamOptions struct {
 	// MaxResponseBytes caps the estimated encoded size of the rows
 	// accumulated between calls to ResetBudget (execute and batch requests
 	// draw from one stream-held budget; the HTTP handler resets it at the
-	// start of every pipeline request). Cursor is not capped. Zero means 10 MiB.
+	// start of every pipeline request). Cursor responses are not capped as a
+	// whole, but each cursor row is limited to MaxResponseBytes. Zero means
+	// 10 MiB.
 	MaxResponseBytes int
 }
 
@@ -170,32 +173,89 @@ func (s *Stream) prepare(st Stmt) (engine.Stmt, *Error) {
 	return es, nil
 }
 
-// estimateSize approximates the JSON-encoded size of a row: the fixed
-// {"type":...,"value":...} wrapper per value, the payload as encoded (integers
-// as decimal strings, blobs as base64, text with JSON escaping: <, > and & as
-// 6 bytes, quote and backslash as 2, control characters as 6) and separators.
+// Per-value sizes of the {"type":...,"value":...} wrapper, payload excluded.
+const (
+	intOverhead   = 29
+	floatSize     = 26 + 24
+	textOverhead  = 26
+	blobOverhead  = 27
+	nullSize      = 15
+	rowSeparators = 2
+)
+
+func base64Len(n int) int { return (n + 2) / 3 * 4 }
+
+// estimateSize returns an upper bound of the JSON-encoded size of a row: the
+// fixed wrapper per value, the payload as encoded (integers as decimal
+// strings, blobs as base64, text with JSON escaping) and separators.
 func estimateSize(row []engine.Value) int {
-	n := 2 + len(row)
+	n := rowSeparators + len(row)
 	for _, v := range row {
 		switch v.Kind {
 		case engine.KindInt:
-			n += 29 + len(strconv.FormatInt(v.Int, 10))
+			n += intOverhead + len(strconv.FormatInt(v.Int, 10))
 		case engine.KindFloat:
-			n += 26 + 24
+			n += floatSize
 		case engine.KindText:
-			n += 26 + len(v.Text)
-			for i := 0; i < len(v.Text); i++ {
-				switch c := v.Text[i]; {
-				case c == '<' || c == '>' || c == '&' || c < 0x20:
-					n += 5
-				case c == '"' || c == '\\':
-					n++
-				}
-			}
+			n += textOverhead + textSize(v.Text)
 		case engine.KindBlob:
-			n += 27 + (len(v.Blob)+2)/3*4
+			n += blobOverhead + base64Len(len(v.Blob))
 		default:
-			n += 15
+			n += nullSize
+		}
+	}
+	return n
+}
+
+// textSize is an upper bound of the JSON-encoded length of s without quotes:
+// <, >, & and control characters become 6-byte escapes, quote and backslash
+// 2 bytes, each invalid UTF-8 byte a 6-byte \ufffd, and U+2028/U+2029 6 bytes.
+func textSize(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '<' || c == '>' || c == '&' || c < 0x20:
+				n += 6
+			case c == '"' || c == '\\':
+				n += 2
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += 6
+		case r == '\u2028' || r == '\u2029':
+			n += 6
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
+// minSize is a lower bound of estimateSize for a row with the given headers,
+// computed without copying the values.
+func minSize(hdr []engine.ValueHeader) int {
+	n := rowSeparators + len(hdr)
+	for _, h := range hdr {
+		switch h.Kind {
+		case engine.KindInt:
+			n += intOverhead + 1
+		case engine.KindFloat:
+			n += floatSize
+		case engine.KindText:
+			n += textOverhead + h.Len
+		case engine.KindBlob:
+			n += blobOverhead + base64Len(h.Len)
+		default:
+			n += nullSize
 		}
 	}
 	return n
@@ -219,7 +279,8 @@ func lastInsertID(r engine.ExecResult) *string {
 
 // collectSink accumulates rows, drawing from a shared byte budget. After the
 // budget is exhausted it stops collecting but lets the statement run to
-// completion.
+// completion. PeekRow rejects a row whose values cannot fit before they are
+// copied out of the engine, so at most the remaining budget is copied.
 type collectSink struct {
 	cols     []Col
 	rows     [][]Value
@@ -232,14 +293,30 @@ func (c *collectSink) Begin(cols []engine.Col) error {
 	return nil
 }
 
+func (c *collectSink) exceed() {
+	c.exceeded = true
+	c.rows = nil
+	*c.budget = -1
+}
+
+func (c *collectSink) PeekRow(hdr []engine.ValueHeader) bool {
+	if c.exceeded {
+		return false
+	}
+	if minSize(hdr) > *c.budget {
+		c.exceed()
+		return false
+	}
+	return true
+}
+
 func (c *collectSink) Row(row []engine.Value) error {
 	if c.exceeded {
 		return nil
 	}
 	*c.budget -= estimateSize(row)
 	if *c.budget < 0 {
-		c.exceeded = true
-		c.rows = nil
+		c.exceed()
 		return nil
 	}
 	out := make([]Value, len(row))

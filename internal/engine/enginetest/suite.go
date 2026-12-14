@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,18 @@ func (c *collector) Begin(cols []engine.Col) error { c.cols = cols; return nil }
 func (c *collector) Row(row []engine.Value) error {
 	c.rows = append(c.rows, append([]engine.Value(nil), row...))
 	return nil
+}
+
+type peekSink struct {
+	hdr  []engine.ValueHeader
+	rows int
+}
+
+func (p *peekSink) Begin([]engine.Col) error { return nil }
+func (p *peekSink) Row([]engine.Value) error { p.rows++; return nil }
+func (p *peekSink) PeekRow(hdr []engine.ValueHeader) bool {
+	p.hdr = append([]engine.ValueHeader(nil), hdr...)
+	return false
 }
 
 func open(t *testing.T, e engine.Engine, opts engine.OpenOptions) (engine.DB, string) {
@@ -103,6 +116,38 @@ func Run(t *testing.T, e engine.Engine) {
 		exec(t, c, "PRAGMA query_only = 1")
 		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO q VALUES (1)"}, &collector{})
 		wantCode(t, err, "SQLITE_READONLY", "")
+	})
+
+	t.Run("PeekRowSkipsCopy", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		const n = 64 << 20
+		sink := &peekSink{}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := c.Execute(context.Background(), engine.Stmt{
+			SQL: "SELECT 7, randomblob(?), 'abc'", Args: []engine.Value{intv(n)}, WantRows: true,
+		}, sink)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sink.rows != 0 {
+			t.Fatalf("Row called %d times after PeekRow returned false", sink.rows)
+		}
+		want := []engine.ValueHeader{{Kind: engine.KindInt}, {Kind: engine.KindBlob, Len: n}, {Kind: engine.KindText, Len: 3}}
+		if len(sink.hdr) != len(want) {
+			t.Fatalf("headers = %+v", sink.hdr)
+		}
+		for i := range want {
+			if sink.hdr[i] != want[i] {
+				t.Fatalf("headers = %+v, want %+v", sink.hdr, want)
+			}
+		}
+		if d := after.TotalAlloc - before.TotalAlloc; d > n/8 {
+			t.Fatalf("allocated %d bytes on the Go heap for a skipped %d-byte value", d, n)
+		}
 	})
 
 	t.Run("RoundTripValues", func(t *testing.T) {

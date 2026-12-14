@@ -50,6 +50,21 @@ type RowSink interface {
 	Row(row []Value) error
 }
 
+// ValueHeader describes a result value before it is copied out of the engine.
+type ValueHeader struct {
+	Kind Kind
+	// Len is the length in bytes of a text or blob value; 0 otherwise.
+	Len int
+}
+
+// RowPeeker may be implemented by a RowSink to bound memory use. Before
+// copying each row, the engine calls PeekRow with the row's value headers;
+// hdr is only valid during the call. If PeekRow returns false, the row is
+// not copied and Row is not called for it; the statement keeps running.
+type RowPeeker interface {
+	PeekRow(hdr []ValueHeader) bool
+}
+
 type DescribeResult struct {
 	Params     []*string
 	Cols       []Col

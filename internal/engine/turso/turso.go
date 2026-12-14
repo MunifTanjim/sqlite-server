@@ -204,6 +204,11 @@ func (c *conn) run(ctx context.Context, st ffi.Statement, wantRows bool, sink en
 			return engine.ExecResult{}, err
 		}
 	}
+	peeker, _ := sink.(engine.RowPeeker)
+	var hdr []engine.ValueHeader
+	if wantRows && peeker != nil {
+		hdr = make([]engine.ValueHeader, ncols)
+	}
 	for {
 		status, err := step(ctx, st)
 		if err != nil {
@@ -211,6 +216,9 @@ func (c *conn) run(ctx context.Context, st ffi.Statement, wantRows bool, sink en
 		}
 		if status == ffi.StatusRow {
 			if wantRows && sink != nil {
+				if peeker != nil && !peeker.PeekRow(readHeaders(st, hdr)) {
+					continue
+				}
 				row := make([]engine.Value, ncols)
 				for i := range row {
 					row[i] = readValue(st, i)
@@ -240,6 +248,28 @@ func columns(st ffi.Statement, n int) []engine.Col {
 		}
 	}
 	return cols
+}
+
+// readHeaders fills hdr with the kind and, for text and blob, the byte
+// length of each value of the current row, without copying the values.
+func readHeaders(st ffi.Statement, hdr []engine.ValueHeader) []engine.ValueHeader {
+	for i := range hdr {
+		h := engine.ValueHeader{}
+		switch ffi.StatementRowValueKind(st, i) {
+		case ffi.TypeInteger:
+			h.Kind = engine.KindInt
+		case ffi.TypeReal:
+			h.Kind = engine.KindFloat
+		case ffi.TypeText:
+			h.Kind = engine.KindText
+			h.Len = int(max(ffi.StatementRowValueBytesCount(st, i), 0))
+		case ffi.TypeBlob:
+			h.Kind = engine.KindBlob
+			h.Len = int(max(ffi.StatementRowValueBytesCount(st, i), 0))
+		}
+		hdr[i] = h
+	}
+	return hdr
 }
 
 func readValue(st ffi.Statement, i int) engine.Value {
