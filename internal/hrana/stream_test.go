@@ -417,3 +417,32 @@ func TestCursorMidStreamError(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestTempObjectsBlockedOnEveryPath(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	for _, sql := range []string{
+		"CREATE TEMP TABLE tt(a)",
+		"CREATE TABLE temp.tt(a)",
+		`CREATE TABLE "temp".tt(a)`,
+	} {
+		wantErrCode(t, s.Handle(ctx, execReq(sql)), "BLOCKED")
+		br := mustOK(t, s.Handle(ctx, batchReq(step(sql, nil)))).Result.(BatchResult)
+		if br.StepErrors[0] == nil || br.StepErrors[0].Code != "BLOCKED" {
+			t.Fatalf("batch %q: %+v", sql, br.StepErrors[0])
+		}
+		seq := "SELECT 1; " + sql
+		wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}), "BLOCKED")
+		var entries []CursorEntry
+		err := s.Cursor(ctx, Batch{Steps: []BatchStep{step(sql, nil)}}, func(e CursorEntry) error {
+			entries = append(entries, e)
+			return nil
+		})
+		if err != nil || len(entries) != 1 || entries[0].Type != "step_error" || entries[0].Error.Code != "BLOCKED" {
+			t.Fatalf("cursor %q: %v %+v", sql, err, entries)
+		}
+	}
+	if n := count(t, s, "SELECT count(*) FROM sqlite_temp_master"); n != "0" {
+		t.Fatalf("temp objects created: %s", n)
+	}
+}

@@ -99,10 +99,14 @@ func Check(sql string, readOnly bool) error {
 }
 
 // scanAll walks every token of the text. It rejects any content after a
-// top-level ';' (so only one statement is accepted) and pragma_<name>
-// table-valued functions outside the allowlist.
+// top-level ';' (so only one statement is accepted), pragma_<name>
+// table-valued functions outside the allowlist, and TEMP objects: CREATE
+// TEMP|TEMPORARY and any "temp." schema qualifier (bare, quoted or string
+// form). TEMP storage is not bounded by max_page_count, so it would bypass
+// the database size limit. A table alias or CTE named temp used as a
+// qualifier is rejected too.
 //
-// CREATE [TEMP] TRIGGER bodies contain ';' and cannot be split reliably
+// CREATE TRIGGER bodies contain ';' and cannot be split reliably
 // without a full parser (BEGIN/END can be identifiers). For triggers, any
 // VACUUM/ATTACH/DETACH/PRAGMA word is rejected (none is legal in a trigger
 // body) and the text must end with "; END" plus an optional ';'.
@@ -113,6 +117,13 @@ func scanAll(sql string) error {
 	// last significant tokens, oldest first
 	var tail [3]token
 	for t := l.next(); t.kind != tokEOF; t = l.next() {
+		prev := tail[2]
+		if prev.kind == tokWord && prev.text == "create" && t.kind == tokWord && (t.text == "temp" || t.text == "temporary") {
+			return blocked("TEMP objects are not allowed")
+		}
+		if t.isPunct(".") && prev.isName() && strings.EqualFold(prev.text, "temp") {
+			return blocked("the temp schema is not allowed")
+		}
 		trigger := isTrigger(head)
 		if t.isPunct(";") {
 			if seenStmt && !trigger {
@@ -153,13 +164,7 @@ func scanAll(sql string) error {
 }
 
 func isTrigger(head []string) bool {
-	if len(head) < 2 || head[0] != "create" {
-		return false
-	}
-	if head[1] == "trigger" {
-		return true
-	}
-	return len(head) == 3 && (head[1] == "temp" || head[1] == "temporary") && head[2] == "trigger"
+	return len(head) >= 2 && head[0] == "create" && head[1] == "trigger"
 }
 
 func checkPragma(l *lexer, readOnly bool) error {
