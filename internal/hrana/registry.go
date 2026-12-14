@@ -15,9 +15,9 @@ const (
 	defaultIdleTimeout     = 15 * time.Second
 	defaultMaxStreamsPerDB = 128
 	defaultMaxStreams      = 10000
-	streamIDLen        = 16
-	macLen             = 16
-	batonLen           = streamIDLen + 8 + macLen
+	streamIDLen            = 16
+	macLen                 = 16
+	batonLen               = streamIDLen + 8 + macLen
 )
 
 var (
