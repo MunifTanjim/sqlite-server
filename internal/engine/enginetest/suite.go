@@ -1,0 +1,425 @@
+// Package enginetest is a conformance suite for engine.Engine implementations.
+package enginetest
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+)
+
+type collector struct {
+	cols []engine.Col
+	rows [][]engine.Value
+}
+
+func (c *collector) Begin(cols []engine.Col) error { c.cols = cols; return nil }
+func (c *collector) Row(row []engine.Value) error {
+	c.rows = append(c.rows, append([]engine.Value(nil), row...))
+	return nil
+}
+
+func open(t *testing.T, e engine.Engine, opts engine.OpenOptions) (engine.DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "data.db")
+	db, err := e.Open(path, opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db, path
+}
+
+func connect(t *testing.T, db engine.DB) engine.Conn {
+	t.Helper()
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func query(t *testing.T, c engine.Conn, sql string, args ...engine.Value) *collector {
+	t.Helper()
+	col := &collector{}
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, Args: args, WantRows: true}, col); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return col
+}
+
+func exec(t *testing.T, c engine.Conn, sql string) engine.ExecResult {
+	t.Helper()
+	res, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, &collector{})
+	if err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return res
+}
+
+func wantCode(t *testing.T, err error, code, ext string) {
+	t.Helper()
+	var ee *engine.Error
+	if !errors.As(err, &ee) {
+		t.Fatalf("error = %v (%T), want *engine.Error %s", err, err, code)
+	}
+	if ee.Code != code {
+		t.Fatalf("code = %q (%s), want %q", ee.Code, ee.Message, code)
+	}
+	if ext != "" && ee.ExtendedCode != ext {
+		t.Fatalf("extended code = %q (%s), want %q", ee.ExtendedCode, ee.Message, ext)
+	}
+}
+
+func intv(i int64) engine.Value { return engine.Value{Kind: engine.KindInt, Int: i} }
+func textv(s string) engine.Value {
+	return engine.Value{Kind: engine.KindText, Text: s}
+}
+
+// Run executes the conformance suite against e.
+func Run(t *testing.T, e engine.Engine) {
+	t.Run("DurableDefaults", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		jm := query(t, c, "PRAGMA journal_mode")
+		if len(jm.rows) != 1 || !strings.EqualFold(jm.rows[0][0].Text, "wal") {
+			t.Errorf("journal_mode = %+v, want wal", jm.rows)
+		}
+		sy := query(t, c, "PRAGMA synchronous")
+		if len(sy.rows) != 1 || sy.rows[0][0].Int != 2 {
+			t.Errorf("synchronous = %+v, want 2", sy.rows)
+		}
+	})
+
+	t.Run("RoundTripValues", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE v (i INTEGER, f REAL, t TEXT, b BLOB, n, d DATE)")
+		_, err := c.Execute(context.Background(), engine.Stmt{
+			SQL: "INSERT INTO v VALUES (?, ?, ?, ?, ?, '2026-01-02')",
+			Args: []engine.Value{
+				intv(9223372036854775807),
+				{Kind: engine.KindFloat, Float: 1.5},
+				textv("héllo 世界"),
+				{Kind: engine.KindBlob, Blob: []byte{0, 255}},
+				{Kind: engine.KindNull},
+			},
+		}, &collector{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(t, c, "INSERT INTO v (i) VALUES (-9223372036854775808)")
+		got := query(t, c, "SELECT i, f, t, b, n, d FROM v ORDER BY rowid")
+		if len(got.rows) != 2 {
+			t.Fatalf("rows = %d", len(got.rows))
+		}
+		r := got.rows[0]
+		if r[0].Kind != engine.KindInt || r[0].Int != 9223372036854775807 {
+			t.Errorf("int max = %+v", r[0])
+		}
+		if r[1].Kind != engine.KindFloat || r[1].Float != 1.5 {
+			t.Errorf("float = %+v", r[1])
+		}
+		if r[2].Kind != engine.KindText || r[2].Text != "héllo 世界" {
+			t.Errorf("text = %+v", r[2])
+		}
+		if r[3].Kind != engine.KindBlob || string(r[3].Blob) != "\x00\xff" {
+			t.Errorf("blob = %+v", r[3])
+		}
+		if r[4].Kind != engine.KindNull {
+			t.Errorf("null = %+v", r[4])
+		}
+		if r[5].Kind != engine.KindText || r[5].Text != "2026-01-02" {
+			t.Errorf("date = %+v, want text 2026-01-02", r[5])
+		}
+		if got.rows[1][0].Int != -9223372036854775808 {
+			t.Errorf("int min = %+v", got.rows[1][0])
+		}
+	})
+
+	t.Run("DecltypePreserved", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE d (x DATE)")
+		exec(t, c, "INSERT INTO d VALUES ('2026-01-02')")
+		got := query(t, c, "SELECT x, 1+1 FROM d")
+		if len(got.cols) != 2 {
+			t.Fatalf("cols = %+v", got.cols)
+		}
+		if got.cols[0].Name != "x" || got.cols[0].Decltype == nil || *got.cols[0].Decltype != "DATE" {
+			t.Errorf("col0 = %+v", got.cols[0])
+		}
+		if got.cols[1].Decltype != nil {
+			t.Errorf("expression decltype = %q, want nil", *got.cols[1].Decltype)
+		}
+	})
+
+	t.Run("AffectedAndLastInsertRowID", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE a (id INTEGER PRIMARY KEY, v)")
+		res := exec(t, c, "INSERT INTO a (v) VALUES (1)")
+		if res.AffectedRowCount != 1 || res.LastInsertRowID == nil || *res.LastInsertRowID != 1 {
+			t.Errorf("insert 1 = %+v", res)
+		}
+		exec(t, c, "INSERT INTO a (v) VALUES (2)")
+		exec(t, c, "INSERT INTO a (v) VALUES (3)")
+		res = exec(t, c, "UPDATE a SET v = 0")
+		if res.AffectedRowCount != 3 {
+			t.Errorf("update affected = %d, want 3", res.AffectedRowCount)
+		}
+		res = exec(t, c, "INSERT INTO a (v) VALUES (4)")
+		if res.LastInsertRowID == nil || *res.LastInsertRowID != 4 {
+			t.Errorf("insert 4 = %+v", res)
+		}
+	})
+
+	t.Run("NamedArgsPrefixGuess", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		for _, sql := range []string{"SELECT :a", "SELECT @a", "SELECT $a"} {
+			col := &collector{}
+			_, err := c.Execute(context.Background(), engine.Stmt{
+				SQL: sql, NamedArgs: map[string]engine.Value{"a": intv(7)}, WantRows: true,
+			}, col)
+			if err != nil {
+				t.Fatalf("%s: %v", sql, err)
+			}
+			if len(col.rows) != 1 || col.rows[0][0].Int != 7 {
+				t.Errorf("%s rows = %+v", sql, col.rows)
+			}
+		}
+		col := &collector{}
+		_, err := c.Execute(context.Background(), engine.Stmt{
+			SQL: "SELECT :a", Args: []engine.Value{intv(1)},
+			NamedArgs: map[string]engine.Value{":a": intv(2)}, WantRows: true,
+		}, col)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if col.rows[0][0].Int != 2 {
+			t.Errorf("named should win over positional, got %+v", col.rows[0][0])
+		}
+	})
+
+	t.Run("WantRowsFalse", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE w (x)")
+		sink := &collector{}
+		res, err := c.Execute(context.Background(), engine.Stmt{
+			SQL: "INSERT INTO w VALUES (1) RETURNING x",
+		}, sink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.rows) != 0 {
+			t.Errorf("sink got rows: %+v", sink.rows)
+		}
+		if res.AffectedRowCount != 1 {
+			t.Errorf("affected = %d, want 1", res.AffectedRowCount)
+		}
+		if n := query(t, c, "SELECT count(*) FROM w").rows[0][0].Int; n != 1 {
+			t.Errorf("count = %d, want 1", n)
+		}
+	})
+
+	t.Run("ManyStatementsRejected", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT 1; SELECT 2"}, &collector{})
+		wantCode(t, err, "SQL_MANY_STATEMENTS", "")
+		_, err = c.Execute(context.Background(), engine.Stmt{SQL: "SELECT 1; -- trailing\n"}, &collector{})
+		if err != nil {
+			t.Errorf("trailing semicolon and comment: %v", err)
+		}
+		_, err = c.Execute(context.Background(), engine.Stmt{SQL: "  "}, &collector{})
+		wantCode(t, err, "SQL_PARSE_ERROR", "")
+		_, err = c.Execute(context.Background(), engine.Stmt{SQL: "SELEC 1"}, &collector{})
+		wantCode(t, err, "SQL_PARSE_ERROR", "")
+	})
+
+	t.Run("ConstraintError", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE u (x UNIQUE)")
+		exec(t, c, "INSERT INTO u VALUES (1)")
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO u VALUES (1)"}, &collector{})
+		wantCode(t, err, "SQLITE_CONSTRAINT", "SQLITE_CONSTRAINT_UNIQUE")
+
+		exec(t, c, "CREATE TABLE nn (unique_id NOT NULL, check_col CHECK (check_col > 0))")
+		_, err = c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO nn (unique_id, check_col) VALUES (NULL, 1)"}, &collector{})
+		wantCode(t, err, "SQLITE_CONSTRAINT", "SQLITE_CONSTRAINT_NOTNULL")
+	})
+
+	t.Run("MaxPageCountEnforced", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{MaxPageCount: 8})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE big (b BLOB)")
+		blob := engine.Value{Kind: engine.KindBlob, Blob: make([]byte, 3000)}
+		var last error
+		for i := 0; i < 10 && last == nil; i++ {
+			_, last = c.Execute(context.Background(), engine.Stmt{
+				SQL: "INSERT INTO big VALUES (?)", Args: []engine.Value{blob},
+			}, &collector{})
+		}
+		wantCode(t, last, "SQLITE_FULL", "")
+	})
+
+	t.Run("SequenceRunsAllAndChecks", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		var seen []string
+		err := c.ExecuteSequence(context.Background(),
+			"CREATE TABLE s (x); INSERT INTO s VALUES (1);\n INSERT INTO s VALUES (2) -- end",
+			func(sql string) error { seen = append(seen, strings.TrimSpace(sql)); return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 3 || !strings.HasPrefix(seen[0], "CREATE TABLE s") ||
+			!strings.HasPrefix(seen[1], "INSERT INTO s VALUES (1)") ||
+			!strings.HasPrefix(seen[2], "INSERT INTO s VALUES (2)") {
+			t.Errorf("seen = %q", seen)
+		}
+		if n := query(t, c, "SELECT count(*) FROM s").rows[0][0].Int; n != 2 {
+			t.Errorf("count = %d, want 2", n)
+		}
+
+		stop := errors.New("blocked")
+		calls := 0
+		err = c.ExecuteSequence(context.Background(),
+			"INSERT INTO s VALUES (3); INSERT INTO s VALUES (4); INSERT INTO s VALUES (5)",
+			func(string) error {
+				calls++
+				if calls == 2 {
+					return stop
+				}
+				return nil
+			})
+		if !errors.Is(err, stop) {
+			t.Fatalf("err = %v, want check error", err)
+		}
+		if n := query(t, c, "SELECT count(*) FROM s").rows[0][0].Int; n != 3 {
+			t.Errorf("count = %d, want 3 (stopped at second statement)", n)
+		}
+	})
+
+	t.Run("AutocommitTracksTransactions", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		if !c.IsAutocommit() {
+			t.Fatal("want autocommit initially")
+		}
+		exec(t, c, "BEGIN")
+		if c.IsAutocommit() {
+			t.Fatal("want no autocommit after BEGIN")
+		}
+		exec(t, c, "COMMIT")
+		if !c.IsAutocommit() {
+			t.Fatal("want autocommit after COMMIT")
+		}
+	})
+
+	t.Run("CloseRollsBack", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(t, c, "CREATE TABLE r (x)")
+		exec(t, c, "BEGIN")
+		exec(t, c, "INSERT INTO r VALUES (1)")
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c2 := connect(t, db)
+		if n := query(t, c2, "SELECT count(*) FROM r").rows[0][0].Int; n != 0 {
+			t.Errorf("count = %d, want 0", n)
+		}
+	})
+
+	t.Run("SecondWriterBusy", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 100 * time.Millisecond})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE l (x)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		exec(t, a, "INSERT INTO l VALUES (1)")
+		start := time.Now()
+		_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO l VALUES (2)"}, &collector{})
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("busy took %v", d)
+		}
+	})
+
+	t.Run("ContextCanceled", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := c.Execute(ctx, engine.Stmt{SQL: "SELECT 1", WantRows: true}, &collector{})
+		wantCode(t, err, "SQLITE_INTERRUPT", "")
+	})
+
+	t.Run("DescribeBasics", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE ds (id INTEGER, name TEXT)")
+		d, err := c.Describe(context.Background(), "SELECT id, name FROM ds WHERE id = :id AND name = ?")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Params) != 2 || d.Params[0] == nil || *d.Params[0] != ":id" || d.Params[1] != nil {
+			t.Errorf("params = %+v", d.Params)
+		}
+		if len(d.Cols) != 2 || d.Cols[0].Name != "id" || d.Cols[1].Name != "name" {
+			t.Errorf("cols = %+v", d.Cols)
+		}
+		if d.IsExplain || !d.IsReadonly {
+			t.Errorf("select flags = %+v", d)
+		}
+		d, err = c.Describe(context.Background(), "EXPLAIN SELECT 1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.IsExplain || !d.IsReadonly {
+			t.Errorf("explain flags = %+v", d)
+		}
+		d, err = c.Describe(context.Background(), "INSERT INTO ds VALUES (1, 'a')")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.IsExplain || d.IsReadonly {
+			t.Errorf("insert flags = %+v", d)
+		}
+		d, err = c.Describe(context.Background(), "WITH x AS (SELECT 1) INSERT INTO ds SELECT * FROM x, x")
+		if err == nil && d.IsReadonly {
+			t.Errorf("with-insert readonly = true")
+		}
+		for sql, ro := range map[string]bool{
+			"PRAGMA user_version":         true,
+			"PRAGMA user_version = 3":     false,
+			"PRAGMA user_version(3)":      false,
+			"PRAGMA main.user_version(3)": false,
+			"PRAGMA journal_mode(delete)": false,
+			"PRAGMA query_only(0)":        false,
+		} {
+			d, err := c.Describe(context.Background(), sql)
+			if err != nil {
+				t.Errorf("%s: %v", sql, err)
+				continue
+			}
+			if d.IsReadonly != ro {
+				t.Errorf("%s: IsReadonly = %v, want %v", sql, d.IsReadonly, ro)
+			}
+		}
+		_, err = c.Describe(context.Background(), "SELEC")
+		wantCode(t, err, "SQL_PARSE_ERROR", "")
+	})
+}
