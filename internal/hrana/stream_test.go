@@ -1,0 +1,419 @@
+package hrana
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+)
+
+func newTestStream(t *testing.T, o StreamOptions) *Stream {
+	t.Helper()
+	db, err := turso.New().Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStream(conn, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func sp(s string) *string  { return &s }
+func u32(n uint32) *uint32 { return &n }
+
+func stmt(sql string, args ...Value) Stmt { return Stmt{SQL: &sql, Args: args} }
+func execReq(sql string, args ...Value) StreamRequest {
+	st := stmt(sql, args...)
+	return StreamRequest{Type: "execute", Stmt: &st}
+}
+func intV(s string) Value  { return Value{Type: "integer", Integer: s} }
+func textV(s string) Value { return Value{Type: "text", Text: s} }
+
+func mustOK(t *testing.T, r StreamResult) *StreamResponse {
+	t.Helper()
+	if r.Type != "ok" {
+		t.Fatalf("want ok, got error %+v", r.Error)
+	}
+	return r.Response
+}
+
+func wantErrCode(t *testing.T, r StreamResult, code string) {
+	t.Helper()
+	if r.Type != "error" || r.Error == nil || r.Error.Code != code {
+		t.Fatalf("want error %s, got %+v (%+v)", code, r, r.Error)
+	}
+}
+
+func batchReq(steps ...BatchStep) StreamRequest {
+	return StreamRequest{Type: "batch", Batch: &Batch{Steps: steps}}
+}
+
+func step(sql string, c *BatchCond) BatchStep { return BatchStep{Condition: c, Stmt: stmt(sql)} }
+func okC(i uint32) *BatchCond                 { return &BatchCond{Type: "ok", Step: u32(i)} }
+func errC(i uint32) *BatchCond                { return &BatchCond{Type: "error", Step: u32(i)} }
+
+func count(t *testing.T, s *Stream, sql string) string {
+	t.Helper()
+	r := mustOK(t, s.Handle(context.Background(), execReq(sql))).Result.(*StmtResult)
+	return r.Rows[0][0].Integer
+}
+
+func TestExecuteCRUD(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")))
+	r := mustOK(t, s.Handle(ctx, execReq("INSERT INTO t(v) VALUES (?)", textV("a")))).Result.(*StmtResult)
+	if r.AffectedRowCount != 1 || r.LastInsertRowID == nil || *r.LastInsertRowID != "1" {
+		t.Fatalf("insert result: %+v", r)
+	}
+	r = mustOK(t, s.Handle(ctx, execReq("SELECT id, v FROM t"))).Result.(*StmtResult)
+	if len(r.Cols) != 2 || r.Cols[0].Name != "id" || len(r.Rows) != 1 || r.Rows[0][1].Text != "a" || r.Rows[0][0].Integer != "1" {
+		t.Fatalf("select result: %+v", r)
+	}
+	if _, err := json.Marshal(r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchTransactionPattern(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")))
+
+	mk := func(stmts ...string) StreamRequest {
+		steps := []BatchStep{step("BEGIN", nil)}
+		for i, q := range stmts {
+			steps = append(steps, step(q, okC(uint32(i))))
+		}
+		n := uint32(len(stmts))
+		steps = append(steps, step("COMMIT", okC(n)))
+		steps = append(steps, step("ROLLBACK", &BatchCond{Type: "not", Cond: okC(n + 1)}))
+		return batchReq(steps...)
+	}
+
+	br := mustOK(t, s.Handle(ctx, mk("INSERT INTO t(v) VALUES ('a')", "INSERT INTO t(v) VALUES ('b')"))).Result.(BatchResult)
+	for i, e := range br.StepErrors {
+		if e != nil && i != 4 {
+			t.Fatalf("step %d error %+v", i, e)
+		}
+	}
+	if count(t, s, "SELECT count(*) FROM t") != "2" {
+		t.Fatal("commit did not persist")
+	}
+
+	br = mustOK(t, s.Handle(ctx, mk("INSERT INTO t(v) VALUES ('c')", "INSERT INTO t(v) VALUES ('a')", "INSERT INTO t(v) VALUES ('d')"))).Result.(BatchResult)
+	if br.StepErrors[2] == nil {
+		t.Fatalf("expected constraint error at step 2: %+v", br.StepErrors)
+	}
+	if br.StepResults[3] != nil || br.StepErrors[3] != nil || br.StepResults[4] != nil || br.StepErrors[4] != nil {
+		t.Fatal("skipped steps must be null/null")
+	}
+	if br.StepResults[5] == nil {
+		t.Fatal("rollback did not run")
+	}
+	if count(t, s, "SELECT count(*) FROM t") != "2" {
+		t.Fatal("rollback did not discard")
+	}
+	if !s.conn.IsAutocommit() {
+		t.Fatal("transaction left open")
+	}
+}
+
+func TestConditionsAll(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	steps := []BatchStep{
+		step("SELECT 1", nil),                                   // 0 ok
+		step("SELECT * FROM nope", nil),                         // 1 error
+		step("SELECT 2", okC(0)),                                // 2 runs
+		step("SELECT 3", okC(1)),                                // 3 skipped
+		step("SELECT 4", errC(1)),                               // 4 runs
+		step("SELECT 5", errC(0)),                               // 5 skipped
+		step("SELECT 6", &BatchCond{Type: "not", Cond: okC(1)}), // 6 runs
+		step("SELECT 7", &BatchCond{Type: "and", Conds: []BatchCond{*okC(0), *errC(1)}}), // 7 runs
+		step("SELECT 8", &BatchCond{Type: "and", Conds: []BatchCond{*okC(0), *okC(1)}}),  // 8 skipped
+		step("SELECT 9", &BatchCond{Type: "or", Conds: []BatchCond{*okC(1), *okC(0)}}),   // 9 runs
+		step("SELECT 10", &BatchCond{Type: "or", Conds: []BatchCond{*okC(1), *errC(0)}}), // 10 skipped
+		step("SELECT 11", &BatchCond{Type: "is_autocommit"}),                             // 11 runs
+		step("BEGIN", nil), // 12
+		step("SELECT 13", &BatchCond{Type: "is_autocommit"}),                                // 13 skipped
+		step("SELECT 14", &BatchCond{Type: "not", Cond: &BatchCond{Type: "is_autocommit"}}), // 14 runs
+		step("ROLLBACK", nil),
+	}
+	br := mustOK(t, s.Handle(ctx, batchReq(steps...))).Result.(BatchResult)
+	ran := map[int]bool{0: true, 2: true, 4: true, 6: true, 7: true, 9: true, 11: true, 12: true, 14: true, 15: true}
+	for i := range steps {
+		if i == 1 {
+			if br.StepErrors[1] == nil || br.StepResults[1] != nil {
+				t.Fatalf("step 1 should error")
+			}
+			continue
+		}
+		if ran[i] != (br.StepResults[i] != nil) || br.StepErrors[i] != nil {
+			t.Fatalf("step %d: ran=%v result=%v err=%v", i, ran[i], br.StepResults[i], br.StepErrors[i])
+		}
+	}
+}
+
+func TestSequence(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	sql := "CREATE TABLE a(x); VACUUM INTO 'x'; CREATE TABLE c(x)"
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &sql}), "BLOCKED")
+	if count(t, s, "SELECT count(*) FROM sqlite_schema WHERE name='a'") != "1" {
+		t.Fatal("first statement should have run")
+	}
+	if count(t, s, "SELECT count(*) FROM sqlite_schema WHERE name='c'") != "0" {
+		t.Fatal("third statement must not run")
+	}
+	ok := "CREATE TABLE d(x); CREATE TABLE e(x); INSERT INTO d VALUES (1)"
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &ok}))
+	if count(t, s, "SELECT count(*) FROM d") != "1" {
+		t.Fatal("sequence did not run")
+	}
+}
+
+func TestPolicyOnEveryPath(t *testing.T) {
+	wd := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(wd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	v := "VACUUM INTO 'x'"
+	wantErrCode(t, s.Handle(ctx, execReq(v)), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &v}), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "describe", SQL: &v}), "BLOCKED")
+	sid := int32(7)
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "store_sql", SQL: &v, SQLID: &sid}))
+	byID := Stmt{SQLID: &sid}
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "execute", Stmt: &byID}), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQLID: &sid}), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "describe", SQLID: &sid}), "BLOCKED")
+	br := mustOK(t, s.Handle(ctx, batchReq(BatchStep{Stmt: byID}))).Result.(BatchResult)
+	if br.StepErrors[0] == nil || br.StepErrors[0].Code != "BLOCKED" {
+		t.Fatalf("batch by id: %+v", br.StepErrors[0])
+	}
+	br = mustOK(t, s.Handle(ctx, batchReq(step(v, nil)))).Result.(BatchResult)
+	if br.StepErrors[0] == nil || br.StepErrors[0].Code != "BLOCKED" {
+		t.Fatalf("batch: %+v", br.StepErrors[0])
+	}
+	var entries []CursorEntry
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step(v, nil)}}, func(e CursorEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil || len(entries) != 1 || entries[0].Type != "step_error" || entries[0].Error.Code != "BLOCKED" {
+		t.Fatalf("cursor: %v %+v", err, entries)
+	}
+	if _, err := os.Stat(filepath.Join(wd, "x")); err == nil {
+		t.Fatal("file x created")
+	}
+}
+
+func TestReadOnlyStream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.db")
+	db, err := turso.New().Open(path, engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, _ := db.Connect()
+	w, _ := NewStream(conn, StreamOptions{})
+	defer w.Close()
+	ctx := context.Background()
+	mustOK(t, w.Handle(ctx, execReq("CREATE TABLE t(x)")))
+
+	rconn, _ := db.Connect()
+	s, err := NewStream(rconn, StreamOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if r := s.Handle(ctx, execReq("INSERT INTO t VALUES (1)")); r.Type != "error" {
+		t.Fatal("insert should fail")
+	}
+	wantErrCode(t, s.Handle(ctx, execReq("PRAGMA query_only = 0")), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, execReq("BEGIN IMMEDIATE")), "BLOCKED")
+	wantErrCode(t, s.Handle(ctx, execReq("begin exclusive transaction")), "BLOCKED")
+	hidden := "SELECT 1; INSERT INTO t VALUES (2)"
+	if r := s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &hidden}); r.Type != "error" {
+		t.Fatal("hidden insert should fail")
+	}
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+	if count(t, w, "SELECT count(*) FROM t") != "0" {
+		t.Fatal("something was committed")
+	}
+}
+
+func TestStoredSQL(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	id := int32(1)
+	store := StreamRequest{Type: "store_sql", SQL: sp("SELECT 42"), SQLID: &id}
+	mustOK(t, s.Handle(ctx, store))
+	if !s.HasState() {
+		t.Fatal("HasState should be true with stored sql")
+	}
+	wantErrCode(t, s.Handle(ctx, store), "SQL_INPUT_ERROR")
+	st := Stmt{SQLID: &id}
+	r := mustOK(t, s.Handle(ctx, StreamRequest{Type: "execute", Stmt: &st})).Result.(*StmtResult)
+	if r.Rows[0][0].Integer != "42" {
+		t.Fatalf("%+v", r.Rows)
+	}
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "close_sql", SQLID: &id}))
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "close_sql", SQLID: &id}))
+	if s.HasState() {
+		t.Fatal("HasState should be false")
+	}
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "execute", Stmt: &st}), "SQL_INPUT_ERROR")
+}
+
+func TestGetAutocommit(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	get := func() bool {
+		return *mustOK(t, s.Handle(ctx, StreamRequest{Type: "get_autocommit"})).IsAutocommit
+	}
+	if !get() {
+		t.Fatal("want true")
+	}
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	if get() {
+		t.Fatal("want false")
+	}
+	if !s.HasState() {
+		t.Fatal("HasState in transaction")
+	}
+}
+
+func fill(t *testing.T, s *Stream) {
+	t.Helper()
+	mustOK(t, s.Handle(context.Background(), execReq("CREATE TABLE big(v TEXT)")))
+	pad := strings.Repeat("x", 100)
+	mustOK(t, s.Handle(context.Background(), execReq(
+		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<1000) INSERT INTO big SELECT ? FROM c", textV(pad))))
+}
+
+func TestResponseCap(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1024})
+	fill(t, s)
+	ctx := context.Background()
+	r := s.Handle(ctx, execReq("SELECT v FROM big"))
+	wantErrCode(t, r, "RESPONSE_TOO_LARGE")
+	if !strings.Contains(r.Error.Message, "1024") || !strings.Contains(r.Error.Message, "cursor") {
+		t.Fatalf("message: %q", r.Error.Message)
+	}
+	rows := 0
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("SELECT v FROM big", nil)}}, func(e CursorEntry) error {
+		if e.Type == "row" {
+			rows++
+		}
+		return nil
+	})
+	if err != nil || rows != 1000 {
+		t.Fatalf("cursor rows=%d err=%v", rows, err)
+	}
+}
+
+func TestCursorEntries(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	b := Batch{Steps: []BatchStep{
+		step("INSERT INTO t VALUES (1),(2)", nil),
+		step("SELECT x FROM t", okC(0)),
+		step("SELECT * FROM nope", nil),
+		step("SELECT 99", okC(2)),
+		step("SELECT 100", errC(2)),
+	}}
+	var types []string
+	var steps []uint32
+	err := s.Cursor(ctx, b, func(e CursorEntry) error {
+		types = append(types, e.Type)
+		if e.Step != nil {
+			steps = append(steps, *e.Step)
+		}
+		if _, err := json.Marshal(e); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "step_begin step_end step_begin row row step_end step_error step_begin row step_end"
+	if got := strings.Join(types, " "); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	wantSteps := []uint32{0, 1, 2, 4}
+	if len(steps) != len(wantSteps) {
+		t.Fatalf("steps %v", steps)
+	}
+	for i := range steps {
+		if steps[i] != wantSteps[i] {
+			t.Fatalf("steps %v", steps)
+		}
+	}
+}
+
+func TestResponseCapDoesNotHideWrites(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1024})
+	fill(t, s)
+	ctx := context.Background()
+	s.ResetBudget()
+	r := s.Handle(ctx, execReq("DELETE FROM big RETURNING v"))
+	wantErrCode(t, r, "RESPONSE_TOO_LARGE")
+	if !strings.Contains(r.Error.Message, "1024") || !strings.Contains(r.Error.Message, "cursor") || !strings.Contains(r.Error.Message, "completion") {
+		t.Fatalf("message: %q", r.Error.Message)
+	}
+	s.ResetBudget()
+	if count(t, s, "SELECT count(*) FROM big") != "0" {
+		t.Fatal("delete should have been applied")
+	}
+}
+
+func TestBudgetAcrossRequests(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1500})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE b(v TEXT)")))
+	pad := strings.Repeat("y", 100)
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO b VALUES (?),(?),(?),(?),(?),(?),(?),(?),(?),(?)",
+		textV(pad), textV(pad), textV(pad), textV(pad), textV(pad), textV(pad), textV(pad), textV(pad), textV(pad), textV(pad))))
+	s.ResetBudget()
+	mustOK(t, s.Handle(ctx, execReq("SELECT v FROM b LIMIT 7")))
+	wantErrCode(t, s.Handle(ctx, execReq("SELECT v FROM b LIMIT 7")), "RESPONSE_TOO_LARGE")
+	s.ResetBudget()
+	mustOK(t, s.Handle(ctx, execReq("SELECT v FROM b LIMIT 7")))
+}
+
+func TestCursorMidStreamError(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE m(x)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO m VALUES (1),(2),(3),(4)")))
+	b := Batch{Steps: []BatchStep{step("SELECT CASE WHEN x > 2 THEN abs(-9223372036854775807-1) ELSE x END FROM m", nil)}}
+	var types []string
+	if err := s.Cursor(ctx, b, func(e CursorEntry) error { types = append(types, e.Type); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	t.Log(strings.Join(types, " "))
+	if got := strings.Join(types, " "); got != "step_begin row row step_error" {
+		t.Fatalf("got %s", got)
+	}
+}

@@ -83,6 +83,12 @@ func Check(sql string, readOnly bool) error {
 		switch strings.ToLower(t.text) {
 		case "vacuum", "attach", "detach":
 			return blocked("%s is not allowed", strings.ToUpper(t.text))
+		case "begin":
+			if t.kind == tokWord && readOnly {
+				if m := l.next(); m.kind == tokWord && (m.text == "immediate" || m.text == "exclusive") {
+					return blocked("BEGIN %s is not allowed on a read-only stream", strings.ToUpper(m.text))
+				}
+			}
 		case "pragma":
 			if t.kind == tokWord {
 				return checkPragma(l, readOnly)

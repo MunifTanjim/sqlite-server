@@ -1,0 +1,154 @@
+package hrana
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+)
+
+var nowFunc = time.Now
+
+// evalCond reports whether a step's condition holds. results[i] and errs[i]
+// describe steps already processed; a skipped step has neither.
+func (s *Stream) evalCond(c *BatchCond, cur int, results []*StmtResult, errs []*Error) (bool, error) {
+	if c == nil {
+		return true, nil
+	}
+	switch c.Type {
+	case "ok", "error":
+		if c.Step == nil || int(*c.Step) >= cur {
+			return false, fmt.Errorf("%s condition refers to step that has not run", c.Type)
+		}
+		if c.Type == "ok" {
+			return results[*c.Step] != nil, nil
+		}
+		return errs[*c.Step] != nil, nil
+	case "not":
+		v, err := s.evalCond(c.Cond, cur, results, errs)
+		return !v, err
+	case "and", "or":
+		want := c.Type == "or"
+		for i := range c.Conds {
+			v, err := s.evalCond(&c.Conds[i], cur, results, errs)
+			if err != nil {
+				return false, err
+			}
+			if v == want {
+				return want, nil
+			}
+		}
+		return !want, nil
+	case "is_autocommit":
+		return s.conn.IsAutocommit(), nil
+	}
+	return false, fmt.Errorf("unknown condition type %q", c.Type)
+}
+
+func (s *Stream) execBatch(ctx context.Context, b Batch) BatchResult {
+	n := len(b.Steps)
+	out := BatchResult{StepResults: make([]*StmtResult, n), StepErrors: make([]*Error, n)}
+	for i, step := range b.Steps {
+		ok, err := s.evalCond(step.Condition, i, out.StepResults, out.StepErrors)
+		if err != nil {
+			out.StepErrors[i] = inputError("%v", err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		res, herr := s.execStmt(ctx, step.Stmt)
+		out.StepResults[i], out.StepErrors[i] = res, herr
+	}
+	return out
+}
+
+// cursorSink streams rows to emit as cursor entries.
+type cursorSink struct {
+	step    uint32
+	emit    func(CursorEntry) error
+	begun   bool
+	emitErr error
+}
+
+func (c *cursorSink) begin(cols []Col) error {
+	c.begun = true
+	step := c.step
+	return c.emit(CursorEntry{Type: "step_begin", Step: &step, Cols: cols})
+}
+
+func (c *cursorSink) Begin(cols []engine.Col) error {
+	if err := c.begin(colsFromEngine(cols)); err != nil {
+		c.emitErr = err
+		return err
+	}
+	return nil
+}
+
+func (c *cursorSink) Row(row []engine.Value) error {
+	out := make([]Value, len(row))
+	for i, v := range row {
+		out[i] = ValueFromEngine(v)
+	}
+	if err := c.emit(CursorEntry{Type: "row", Row: out}); err != nil {
+		c.emitErr = err
+		return err
+	}
+	return nil
+}
+
+// Cursor executes the batch, emitting step_begin, row, step_end and
+// step_error entries. It does not emit the final replication_index entry.
+// It returns an error only when emit fails.
+func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) error) error {
+	n := len(b.Steps)
+	results := make([]*StmtResult, n)
+	errs := make([]*Error, n)
+	stepErr := func(i int, herr *Error) error {
+		errs[i] = herr
+		step := uint32(i)
+		return emit(CursorEntry{Type: "step_error", Step: &step, Error: herr})
+	}
+	for i, step := range b.Steps {
+		ok, err := s.evalCond(step.Condition, i, results, errs)
+		if err != nil {
+			if e := stepErr(i, inputError("%v", err)); e != nil {
+				return e
+			}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		es, herr := s.prepare(step.Stmt)
+		if herr != nil {
+			if e := stepErr(i, herr); e != nil {
+				return e
+			}
+			continue
+		}
+		sink := &cursorSink{step: uint32(i), emit: emit}
+		res, err := s.conn.Execute(ctx, es, sink)
+		if sink.emitErr != nil {
+			return sink.emitErr
+		}
+		if err != nil {
+			if e := stepErr(i, toError(err)); e != nil {
+				return e
+			}
+			continue
+		}
+		if !sink.begun {
+			if e := sink.begin(nil); e != nil {
+				return e
+			}
+		}
+		results[i] = &StmtResult{}
+		cnt := res.AffectedRowCount
+		if e := emit(CursorEntry{Type: "step_end", AffectedRowCount: &cnt, LastInsertRowID: lastInsertID(res)}); e != nil {
+			return e
+		}
+	}
+	return nil
+}
