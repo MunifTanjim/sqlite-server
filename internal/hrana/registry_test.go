@@ -3,6 +3,7 @@ package hrana
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,4 +253,29 @@ func TestRegistryRejectsWeakSecret(t *testing.T) {
 			t.Fatalf("secret of %d bytes accepted", len(sec))
 		}
 	}
+}
+
+func TestLeaseRotateKeepsTakenAndEndReturnsSameBaton(t *testing.T) {
+	r, err := NewRegistry(RegistryOptions{Secret: []byte(strings.Repeat("s", 32))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	l := r.Begin("db", newTestStream(t, StreamOptions{}), nil)
+	b := l.Rotate()
+	if l.Rotate() != b {
+		t.Fatal("Rotate not idempotent")
+	}
+	if _, err := r.Take("db", b); err != ErrStreamBusy {
+		t.Fatalf("want busy, got %v", err)
+	}
+	end := l.End(true)
+	if end == nil || *end != b {
+		t.Fatal("End must return the rotated baton")
+	}
+	l2, err := r.Take("db", b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2.End(false)
 }

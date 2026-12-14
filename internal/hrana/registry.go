@@ -132,8 +132,23 @@ func (r *Registry) baton(e *entry) string {
 
 // Lease is exclusive use of a stream. Call End exactly once.
 type Lease struct {
-	r *Registry
-	e *entry
+	r       *Registry
+	e       *entry
+	rotated *string
+}
+
+// Rotate issues the baton the client will use next while the lease is still
+// held. The stream stays taken until End; End(true) then returns this baton.
+func (l *Lease) Rotate() string {
+	if l.rotated != nil {
+		return *l.rotated
+	}
+	l.r.mu.Lock()
+	l.e.seq++
+	b := l.r.baton(l.e)
+	l.r.mu.Unlock()
+	l.rotated = &b
+	return b
 }
 
 func (l *Lease) Stream() *Stream { return l.e.stream }
@@ -192,7 +207,9 @@ func (l *Lease) End(keep bool) *string {
 	r, e := l.r, l.e
 	r.mu.Lock()
 	if keep && !e.doomed && !r.closed {
-		e.seq++
+		if l.rotated == nil {
+			e.seq++
+		}
 		e.taken = false
 		e.lastUsed = time.Now()
 		b := r.baton(e)
@@ -203,6 +220,21 @@ func (l *Lease) End(keep bool) *string {
 	r.mu.Unlock()
 	closeEntries([]*entry{e})
 	return nil
+}
+
+// Return gives the lease back without rotating the baton, so the stream's
+// owner can keep using its current baton. A stream doomed meanwhile is closed.
+func (l *Lease) Return() {
+	r, e := l.r, l.e
+	r.mu.Lock()
+	if !e.doomed && !r.closed {
+		e.taken = false
+		r.mu.Unlock()
+		return
+	}
+	delete(r.streams, e.id)
+	r.mu.Unlock()
+	closeEntries([]*entry{e})
 }
 
 // CloseDB closes all streams of a database. Streams currently leased are

@@ -1,0 +1,378 @@
+package hrana
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+)
+
+type hfix struct {
+	t   *testing.T
+	m   *dbmanager.Manager
+	reg *Registry
+	h   http.Handler
+}
+
+func newHFix(t *testing.T, ho HandlerOptions, idle time.Duration) *hfix {
+	t.Helper()
+	m := dbmanager.New(turso.New(), t.TempDir(), dbmanager.Options{IdleTimeout: idle})
+	reg, err := NewRegistry(RegistryOptions{Secret: []byte(strings.Repeat("s", 32)), IdleTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close(); m.Close() })
+	return &hfix{t: t, m: m, reg: reg, h: NewHandler(reg, ho)}
+}
+
+func (f *hfix) do(method, path, body string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	hd, err := f.m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req = req.WithContext(WithTarget(req.Context(), Target{DBID: "db1", Handle: hd}))
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func pipeBody(baton string, reqs ...string) string {
+	b := "null"
+	if baton != "" {
+		b = `"` + baton + `"`
+	}
+	return `{"baton":` + b + `,"requests":[` + strings.Join(reqs, ",") + `]}`
+}
+
+func exec(sql string) string {
+	b, _ := json.Marshal(sql)
+	return `{"type":"execute","stmt":{"sql":` + string(b) + `}}`
+}
+
+func decodePipe(t *testing.T, rec *httptest.ResponseRecorder) PipelineRespBody {
+	t.Helper()
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var r struct {
+		Baton   *string `json:"baton"`
+		Results []struct {
+			Type  string `json:"type"`
+			Error *Error `json:"error"`
+		} `json:"results"`
+	}
+	json.Unmarshal(rec.Body.Bytes(), &r)
+	return PipelineRespBody{Baton: r.Baton}
+}
+
+func TestHandlerPipelineGolden(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", exec("SELECT 1 AS a"), `{"type":"close"}`))
+	want := `{"baton":null,"base_url":null,"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"a","decltype":null}],"rows":[[{"type":"integer","value":"1"}]],"affected_row_count":0,"last_insert_rowid":null,"rows_read":0,"rows_written":0,"query_duration_ms":`
+	got := rec.Body.String()
+	if !strings.HasPrefix(got, want) {
+		t.Fatalf("got %s", got)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(got), `}}},{"type":"ok","response":{"type":"close"}}]}`) {
+		t.Fatalf("got %s", got)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatal(ct)
+	}
+}
+
+func TestHandlerV2GetAutocommit(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	rec := f.do("POST", "/v2/pipeline", pipeBody("", `{"type":"get_autocommit"}`, `{"type":"close"}`))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"is_autocommit":true`) {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestHandlerTransactionAcrossRequests(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE t(x)"), exec("BEGIN"), exec("INSERT INTO t VALUES (1)"))))
+	if r.Baton == nil {
+		t.Fatal("want baton")
+	}
+	r2 := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("COMMIT"))))
+	if r2.Baton != nil {
+		t.Fatal("stateless stream should end")
+	}
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", exec("SELECT count(*) FROM t"), `{"type":"close"}`))
+	if !strings.Contains(rec.Body.String(), `"value":"1"`) {
+		t.Fatal(rec.Body)
+	}
+	// old baton is stale
+	rec = f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("SELECT 1")))
+	if rec.Code != 404 {
+		t.Fatalf("stale baton: %d", rec.Code)
+	}
+}
+
+func TestHandlerErrors(t *testing.T) {
+	f := newHFix(t, HandlerOptions{MaxRequestBytes: 200}, 30*time.Millisecond)
+	for name, tc := range map[string]struct {
+		method, path, body string
+		code               int
+	}{
+		"malformed":   {"POST", "/v3/pipeline", `{nope`, 400},
+		"unknown typ": {"POST", "/v3/pipeline", `{"baton":null,"requests":[{"type":"bogus"}]}`, 400},
+		"oversized":   {"POST", "/v3/pipeline", `{"baton":null,"requests":[],"pad":"` + strings.Repeat("x", 500) + `"}`, 400},
+		"cursor bad":  {"POST", "/v3/cursor", `[`, 400},
+		"bad baton":   {"POST", "/v3/pipeline", pipeBody("AAAA", exec("SELECT 1")), 404},
+		"protobuf":    {"GET", "/v3-protobuf", "", 404},
+		"other":       {"GET", "/nope", "", 404},
+		"get pipe":    {"GET", "/v3/pipeline", "", 404},
+		"v2":          {"GET", "/v2", "", 200},
+		"v3":          {"GET", "/v3", "", 200},
+	} {
+		rec := f.do(tc.method, tc.path, tc.body)
+		if rec.Code != tc.code {
+			t.Errorf("%s: got %d want %d (%s)", name, rec.Code, tc.code, rec.Body)
+		}
+		if tc.code == 404 || tc.code == 400 {
+			var e map[string]string
+			if json.Unmarshal(rec.Body.Bytes(), &e) != nil || e["error"] == "" {
+				t.Errorf("%s: bad error body %s", name, rec.Body)
+			}
+		}
+	}
+	// every early-error path must have released its handle
+	eventuallyIdle(t, f)
+}
+
+func eventuallyIdle(t *testing.T, f *hfix) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.m.OpenCount() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("db still open: handle leaked (OpenCount=%d)", f.m.OpenCount())
+}
+
+func TestHandlerBusyBaton(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("BEGIN"))))
+	l, err := f.reg.Take("db1", *r.Baton)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate issues the baton for the next request while the lease is held.
+	b := l.Rotate()
+	rec := f.do("POST", "/v3/pipeline", pipeBody(b, exec("SELECT 1")))
+	if rec.Code != 400 {
+		t.Fatalf("busy: %d", rec.Code)
+	}
+	l.End(false)
+}
+
+func TestHandlerCursor(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, 30*time.Millisecond)
+	body := `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1 AS a"}},{"stmt":{"sql":"SELEC"}}]}}`
+	rec := f.do("POST", "/v3/cursor", body)
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Fatal(ct)
+	}
+	var lines []map[string]any
+	sc := bufio.NewScanner(rec.Body)
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, m)
+	}
+	if lines[0]["baton"] == nil || lines[0]["base_url"] != nil {
+		t.Fatalf("header %v", lines[0])
+	}
+	var types []string
+	for _, l := range lines[1:] {
+		types = append(types, l["type"].(string))
+	}
+	want := "step_begin,row,step_end,step_error,replication_index"
+	if strings.Join(types, ",") != want {
+		t.Fatalf("got %v", types)
+	}
+	// the header baton continues the stream
+	baton := lines[0]["baton"].(string)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(baton, exec("SELECT 1"), `{"type":"close"}`)))
+	if r.Baton != nil {
+		t.Fatal("closed")
+	}
+	eventuallyIdle(t, f)
+}
+
+func TestHandlerPipelineResponseCap(t *testing.T) {
+	f := newHFix(t, HandlerOptions{MaxResponseBytes: 4096}, time.Minute)
+	setup := f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE big(v)"),
+		exec("INSERT INTO big SELECT randomblob(100) FROM generate_series(1,200)"), `{"type":"close"}`))
+	if setup.Code != 200 {
+		t.Fatal(setup.Body)
+	}
+	if strings.Contains(setup.Body.String(), `"error"`) {
+		t.Skipf("generate_series unavailable: %s", setup.Body)
+	}
+	// budget is pipeline-wide: each statement alone fits, together they do not
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", exec("SELECT v FROM big"), `{"type":"close"}`))
+	if !strings.Contains(rec.Body.String(), "RESPONSE_TOO_LARGE") {
+		t.Fatalf("want RESPONSE_TOO_LARGE: %.300s", rec.Body)
+	}
+	if rec.Body.Len() > 64<<10 {
+		t.Fatalf("response not capped: %d bytes", rec.Body.Len())
+	}
+	// cursor is uncapped
+	c := f.do("POST", "/v3/cursor", `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT v FROM big"}}]}}`)
+	if strings.Contains(c.Body.String(), "RESPONSE_TOO_LARGE") || strings.Count(c.Body.String(), `"type":"row"`) != 200 {
+		t.Fatalf("cursor capped: %d bytes", c.Body.Len())
+	}
+}
+
+func TestHandlerBudgetResetPerRequest(t *testing.T) {
+	f := newHFix(t, HandlerOptions{MaxResponseBytes: 4096}, time.Minute)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE b(v)"), exec("BEGIN"),
+		exec("INSERT INTO b SELECT randomblob(100) FROM generate_series(1,20)"))))
+	baton := *r.Baton
+	for i := 0; i < 3; i++ {
+		rec := f.do("POST", "/v3/pipeline", pipeBody(baton, exec("SELECT v FROM b")))
+		if strings.Contains(rec.Body.String(), "RESPONSE_TOO_LARGE") {
+			t.Fatalf("iteration %d: budget not reset: %.200s", i, rec.Body)
+		}
+		baton = *decodePipe(t, rec).Baton
+	}
+	f.do("POST", "/v3/pipeline", pipeBody(baton, `{"type":"close"}`))
+}
+
+func TestHandlerHandleLifetime(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, 30*time.Millisecond)
+	// stateless pipeline: handle released, db idle-closes
+	decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("SELECT 1"))))
+	eventuallyIdle(t, f)
+
+	// open transaction: stream keeps the db open
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("BEGIN"))))
+	if r.Baton == nil {
+		t.Fatal("want baton")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if f.m.OpenCount() != 1 {
+		t.Fatalf("db closed under an open transaction: %d", f.m.OpenCount())
+	}
+	// request on the existing stream must not leak or steal the handle
+	r = decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("SELECT 1"))))
+	time.Sleep(300 * time.Millisecond)
+	if f.m.OpenCount() != 1 {
+		t.Fatalf("db closed under an open transaction: %d", f.m.OpenCount())
+	}
+	decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("COMMIT"))))
+	eventuallyIdle(t, f)
+}
+
+func TestHandlerClientDisconnectEndsLease(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	hd, _ := f.m.Acquire(ctx, "db1", engine.OpenOptions{})
+	req := httptest.NewRequest("POST", "/v3/cursor",
+		strings.NewReader(`{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}}]}}`))
+	req = req.WithContext(WithTarget(ctx, Target{DBID: "db1", Handle: hd}))
+	cancel()
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	// lease ended: stream is retained and can be taken via the header baton
+	var hdr CursorRespBody
+	json.NewDecoder(rec.Body).Decode(&hdr)
+	if hdr.Baton == nil {
+		t.Fatal("no header")
+	}
+	l, err := f.reg.Take("db1", *hdr.Baton)
+	if err != nil {
+		t.Fatalf("lease left taken: %v", err)
+	}
+	l.End(false)
+	eventuallyIdle(t, f)
+}
+
+func TestHandlerCloseMustBeLast(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, 30*time.Millisecond)
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", exec("BEGIN"), `{"type":"close"}`, exec("SELECT 1")))
+	if rec.Code != 400 {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	eventuallyIdle(t, f)
+}
+
+func (f *hfix) doRO(path, body string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	hd, err := f.m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req = req.WithContext(WithTarget(req.Context(), Target{DBID: "db1", ReadOnly: true, Handle: hd}))
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestHandlerReadOnlyTokenCannotUseRWBaton(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE t(x)"), exec("BEGIN"))))
+	rec := f.doRO("/v3/pipeline", pipeBody(*r.Baton, exec("INSERT INTO t VALUES (1)")))
+	if rec.Code != 403 {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	rec = f.doRO("/v3/cursor", `{"baton":"`+*r.Baton+`","batch":{"steps":[]}}`)
+	if rec.Code != 403 {
+		t.Fatalf("cursor got %d %s", rec.Code, rec.Body)
+	}
+	// owner keeps its baton
+	r2 := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("COMMIT"))))
+	if r2.Baton != nil {
+		t.Fatal("want stream ended")
+	}
+}
+
+func TestHandlerRWTokenOnROStreamAllowed(t *testing.T) {
+	f := newHFix(t, HandlerOptions{}, time.Minute)
+	f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE t(x)"), `{"type":"close"}`))
+	rec := f.doRO("/v3/pipeline", pipeBody("", exec("BEGIN")))
+	r := decodePipe(t, rec)
+	if r.Baton == nil {
+		t.Fatal("want baton")
+	}
+	rec = f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("SELECT 1"), `{"type":"close"}`))
+	if rec.Code != 200 {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestHandlerStrictBody(t *testing.T) {
+	f := newHFix(t, HandlerOptions{MaxRequestBytes: 100}, 30*time.Millisecond)
+	for name, tc := range map[string]struct{ path, body string }{
+		"pipeline trailing": {"/v3/pipeline", `{"baton":null,"requests":[]}garbage`},
+		"cursor trailing":   {"/v3/cursor", `{"baton":null,"batch":{"steps":[]}}garbage`},
+		"pipeline big":      {"/v3/pipeline", `{"baton":null,"requests":[]}` + strings.Repeat(" ", 200)},
+		"cursor big":        {"/v3/cursor", `{"baton":null,"batch":{"steps":[]}}` + strings.Repeat(" ", 200)},
+	} {
+		if rec := f.do("POST", tc.path, tc.body); rec.Code != 400 {
+			t.Errorf("%s: got %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	eventuallyIdle(t, f)
+}
