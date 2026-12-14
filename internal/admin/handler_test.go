@@ -1,0 +1,305 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/hrana"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+const adminTok = "s3cret"
+
+type fix struct {
+	t     *testing.T
+	store *meta.Store
+	mgr   *dbmanager.Manager
+	reg   *hrana.Registry
+	h     http.Handler
+}
+
+func newFix(t *testing.T) *fix {
+	t.Helper()
+	store, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := dbmanager.New(turso.New(), t.TempDir(), dbmanager.Options{IdleTimeout: time.Minute})
+	reg, err := hrana.NewRegistry(hrana.RegistryOptions{Secret: []byte(strings.Repeat("s", 32)), IdleTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close(); mgr.Close(); store.Close() })
+	h := NewHandler(Deps{
+		Store:    store,
+		Issuer:   &auth.Issuer{Key: key, Store: store},
+		Manager:  mgr,
+		Registry: reg,
+	}, adminTok)
+	return &fix{t: t, store: store, mgr: mgr, reg: reg, h: h}
+}
+
+func (f *fix) do(method, path, body string, hdr ...string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func want(t *testing.T, rec *httptest.ResponseRecorder, code int) {
+	t.Helper()
+	if rec.Code != code {
+		t.Fatalf("status %d, want %d: %s", rec.Code, code, rec.Body)
+	}
+}
+
+func decode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body, err)
+	}
+	return m
+}
+
+func TestAuth(t *testing.T) {
+	f := newFix(t)
+	for _, h := range [][]string{
+		{"Authorization", ""},
+		{"Authorization", "Bearer wrong"},
+		{"Authorization", "bearer " + adminTok},
+		{"Authorization", adminTok},
+	} {
+		rec := f.do("GET", "/v1/databases", "", h...)
+		want(t, rec, 401)
+		if decode(t, rec)["error"] == nil {
+			t.Fatal("no error body")
+		}
+	}
+	want(t, f.do("GET", "/v1/databases", ""), 200)
+	want(t, f.do("GET", "/nope", "", "Authorization", "x"), 401)
+	want(t, f.do("GET", "/nope", ""), 404)
+}
+
+func TestEmptyAdminTokenRejectsAll(t *testing.T) {
+	f := newFix(t)
+	h := NewHandler(Deps{Store: f.store}, "")
+	for _, a := range []string{"", "Bearer ", "Bearer"} {
+		req := httptest.NewRequest("GET", "/v1/databases", nil)
+		req.Header.Set("Authorization", a)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		want(t, rec, 401)
+	}
+}
+
+func TestCreateDatabase(t *testing.T) {
+	f := newFix(t)
+	rec := f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
+	want(t, rec, 201)
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("content-type %q", ct)
+	}
+	m := decode(t, rec)
+	if m["id"] != "abc" || m["tenant_id"] != "t1" || m["max_size_bytes"] != float64(1<<30) {
+		t.Fatalf("body %v", m)
+	}
+	ts, err := time.Parse(time.RFC3339Nano, m["created_at"].(string))
+	if err != nil || ts.Location() != time.UTC {
+		t.Fatalf("created_at %v %v", m["created_at"], err)
+	}
+
+	// generated id
+	m = decode(t, f.do("POST", "/v1/databases", `{"tenant_id":"t1","max_size_bytes":65536}`))
+	if id, _ := m["id"].(string); !meta.ValidID(id) || m["max_size_bytes"] != float64(65536) {
+		t.Fatalf("body %v", m)
+	}
+
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 409)
+	want(t, f.do("POST", "/v1/databases", `{"id":"Bad_ID","tenant_id":"t1"}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1"}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1","tenant_id":"  "}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1","tenant_id":"t","max_size_bytes":65535}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1","tenant_id":"t","max_size_bytes":-1}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1","tenant_id":"t","bogus":1}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"id":"x1","tenant_id":"t"} {}`), 400)
+	want(t, f.do("POST", "/v1/databases", `{`), 400)
+	want(t, f.do("POST", "/v1/databases", `{"tenant_id":"`+strings.Repeat("a", 2<<20)+`"}`), 400)
+	// soft-deleted ids are not reusable
+	want(t, f.do("DELETE", "/v1/databases/abc", ""), 204)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 409)
+}
+
+func TestListGetDatabases(t *testing.T) {
+	f := newFix(t)
+	list := func(path string) []any {
+		rec := f.do("GET", path, "")
+		want(t, rec, 200)
+		a, ok := decode(t, rec)["databases"].([]any)
+		if !ok {
+			t.Fatalf("databases not an array: %s", rec.Body)
+		}
+		return a
+	}
+	if n := len(list("/v1/databases")); n != 0 {
+		t.Fatal(n)
+	}
+	f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`)
+	f.do("POST", "/v1/databases", `{"id":"a2","tenant_id":"t2"}`)
+	if n := len(list("/v1/databases")); n != 2 {
+		t.Fatal(n)
+	}
+	if n := len(list("/v1/databases?tenant_id=t1")); n != 1 {
+		t.Fatal(n)
+	}
+	if n := len(list("/v1/databases?tenant_id=zzz")); n != 0 {
+		t.Fatal(n)
+	}
+
+	rec := f.do("GET", "/v1/databases/a1", "")
+	want(t, rec, 200)
+	if m := decode(t, rec); m["id"] != "a1" || m["tenant_id"] != "t1" {
+		t.Fatal(m)
+	}
+	want(t, f.do("GET", "/v1/databases/nope", ""), 404)
+	want(t, f.do("GET", "/v1/databases/BAD..ID", ""), 404)
+}
+
+func TestDeleteDatabase(t *testing.T) {
+	f := newFix(t)
+	f.do("POST", "/v1/databases", `{"id":"d1","tenant_id":"t"}`)
+	want(t, f.do("DELETE", "/v1/databases/d1", ""), 204)
+	want(t, f.do("GET", "/v1/databases/d1", ""), 404)
+	want(t, f.do("DELETE", "/v1/databases/d1", ""), 404)
+	want(t, f.do("DELETE", "/v1/databases/unknown", ""), 404)
+	want(t, f.do("DELETE", "/v1/databases/Bad_Id", ""), 404)
+	if n := len(decode(t, f.do("GET", "/v1/databases", ""))["databases"].([]any)); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func TestDeleteDatabaseClosesStreams(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"s1","tenant_id":"t"}`), 201)
+	hh := hrana.NewHandler(f.reg, hrana.HandlerOptions{})
+	pipe := func(baton, sql string) *httptest.ResponseRecorder {
+		hd, err := f.mgr.Acquire(context.Background(), "s1", engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := "null"
+		if baton != "" {
+			b = `"` + baton + `"`
+		}
+		req := httptest.NewRequest("POST", "/v3/pipeline",
+			strings.NewReader(`{"baton":`+b+`,"requests":[{"type":"execute","stmt":{"sql":"`+sql+`"}}]}`))
+		req = req.WithContext(hrana.WithTarget(req.Context(), hrana.Target{DBID: "s1", Handle: hd}))
+		rec := httptest.NewRecorder()
+		hh.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := pipe("", "BEGIN")
+	want(t, rec, 200)
+	baton, _ := decode(t, rec)["baton"].(string)
+	if baton == "" {
+		t.Fatalf("no baton: %s", rec.Body)
+	}
+	baton, _ = decode(t, pipe(baton, "SELECT 1"))["baton"].(string)
+	if baton == "" {
+		t.Fatal("stream not kept")
+	}
+
+	want(t, f.do("DELETE", "/v1/databases/s1", ""), 204)
+	if n := f.mgr.OpenCount(); n != 0 {
+		t.Fatalf("open count %d", n)
+	}
+	want(t, pipe(baton, "SELECT 1"), 404)
+}
+
+func TestCreateToken(t *testing.T) {
+	f := newFix(t)
+	f.do("POST", "/v1/databases", `{"id":"k1","tenant_id":"t"}`)
+	f.do("POST", "/v1/databases", `{"id":"k2","tenant_id":"t"}`)
+	want(t, f.do("DELETE", "/v1/databases/k2", ""), 204)
+
+	rec := f.do("POST", "/v1/tokens", `{"database_id":"k1","access":"ro","expires_in_seconds":60}`)
+	want(t, rec, 201)
+	m := decode(t, rec)
+	tok, jti := m["token"].(string), m["jti"].(string)
+	if tok == "" || jti == "" {
+		t.Fatal(m)
+	}
+	var c auth.Claims
+	if _, _, err := jwt.NewParser().ParseUnverified(tok, &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.DatabaseID != "k1" || c.Access != "ro" || c.ExpiresAt == nil || c.ID != jti {
+		t.Fatalf("claims %+v", c)
+	}
+
+	rec = f.do("POST", "/v1/tokens", `{"tenant_id":"t","access":"rw"}`)
+	want(t, rec, 201)
+	c = auth.Claims{}
+	jwt.NewParser().ParseUnverified(decode(t, rec)["token"].(string), &c)
+	if c.TenantID != "t" || c.Access != "rw" || c.ExpiresAt != nil {
+		t.Fatalf("claims %+v", c)
+	}
+	want(t, f.do("POST", "/v1/tokens", `{"tenant_id":"t","access":"rw","expires_in_seconds":0}`), 201)
+
+	for _, b := range []string{
+		`{"access":"rw"}`,
+		`{"database_id":"k1","tenant_id":"t","access":"rw"}`,
+		`{"database_id":"k1","access":"admin"}`,
+		`{"database_id":"k1"}`,
+		`{"database_id":"k1","access":"rw","expires_in_seconds":-5}`,
+		`{"tenant_id":"","access":"rw"}`,
+		`{"tenant_id":"t","access":"rw","x":1}`,
+		`nope`,
+	} {
+		want(t, f.do("POST", "/v1/tokens", b), 400)
+	}
+	for _, b := range []string{
+		`{"database_id":"missing","access":"rw"}`,
+		`{"database_id":"k2","access":"rw"}`,
+		`{"database_id":"Bad_ID","access":"rw"}`,
+	} {
+		want(t, f.do("POST", "/v1/tokens", b), 404)
+	}
+}
+
+func TestRevokeToken(t *testing.T) {
+	f := newFix(t)
+	f.do("POST", "/v1/databases", `{"id":"r1","tenant_id":"t"}`)
+	jti := decode(t, f.do("POST", "/v1/tokens", `{"database_id":"r1","access":"rw"}`))["jti"].(string)
+	want(t, f.do("DELETE", "/v1/tokens/"+jti, ""), 204)
+	tk, err := f.store.GetToken(context.Background(), jti)
+	if err != nil || tk.RevokedAt == nil {
+		t.Fatalf("%+v %v", tk, err)
+	}
+	want(t, f.do("DELETE", "/v1/tokens/unknown", ""), 404)
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("PUT", "/v1/databases", ""), 405)
+}
