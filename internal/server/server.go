@@ -1,0 +1,254 @@
+// Package server wires the client and admin listeners together.
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/admin"
+	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/config"
+	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/hrana"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+)
+
+const pageSize = 4096
+
+type Server struct {
+	cfg      config.Config
+	store    *meta.Store
+	manager  *dbmanager.Manager
+	registry *hrana.Registry
+	verifier *auth.Verifier
+	hrana    http.Handler
+	client   *http.Server
+	admin    *http.Server
+}
+
+func New(cfg config.Config) (*Server, error) {
+	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "dbs")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("server: create %s: %w", d, err)
+		}
+	}
+	store, err := meta.Open(filepath.Join(cfg.DataDir, "meta.db"))
+	if err != nil {
+		return nil, fmt.Errorf("server: open meta store: %w", err)
+	}
+	key, err := loadOrCreateKey(cfg.KeyFile)
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("server: generate baton secret: %w", err)
+	}
+	reg, err := hrana.NewRegistry(hrana.RegistryOptions{Secret: secret, IdleTimeout: cfg.StreamTimeout})
+	if err != nil {
+		store.Close()
+		return nil, fmt.Errorf("server: create registry: %w", err)
+	}
+	mgr := dbmanager.New(turso.New(), cfg.DataDir, dbmanager.Options{IdleTimeout: cfg.IdleTimeout})
+
+	s := &Server{
+		cfg:      cfg,
+		store:    store,
+		manager:  mgr,
+		registry: reg,
+		verifier: &auth.Verifier{Key: key.Public().(ed25519.PublicKey), Store: store},
+		hrana: hrana.NewHandler(reg, hrana.HandlerOptions{
+			MaxRequestBytes:  cfg.MaxRequestBytes,
+			MaxResponseBytes: cfg.MaxResponseBytes,
+		}),
+	}
+	adminH := admin.NewHandler(admin.Deps{
+		Store:    store,
+		Issuer:   &auth.Issuer{Key: key, Store: store},
+		Manager:  mgr,
+		Registry: reg,
+	}, cfg.AdminToken)
+	s.client = &http.Server{Addr: cfg.Listen, Handler: http.HandlerFunc(s.serveClient), ReadHeaderTimeout: 10 * time.Second}
+	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: adminH, ReadHeaderTimeout: 10 * time.Second}
+	return s, nil
+}
+
+func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
+	k, err := auth.LoadPrivateKey(path)
+	if err == nil {
+		return k, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("server: load key %s: %w", path, err)
+	}
+	k, err = auth.GenerateKey()
+	if err != nil {
+		return nil, fmt.Errorf("server: generate key: %w", err)
+	}
+	if err := auth.WritePrivateKey(path, k); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			if k, err = auth.LoadPrivateKey(path); err != nil {
+				return nil, fmt.Errorf("server: load key %s: %w", path, err)
+			}
+			return k, nil
+		}
+		return nil, fmt.Errorf("server: write key %s: %w", path, err)
+	}
+	return k, nil
+}
+
+func (s *Server) ClientHandler() http.Handler { return http.HandlerFunc(s.serveClient) }
+func (s *Server) AdminHandler() http.Handler  { return s.admin.Handler }
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	scheme, tok, found := strings.Cut(r.Header.Get("Authorization"), " ")
+	tok = strings.TrimSpace(tok)
+	if !found || !strings.EqualFold(scheme, "Bearer") || tok == "" {
+		return "", false
+	}
+	return tok, true
+}
+
+func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
+	id, rest, ok := ResolveDB(r, s.cfg.BaseDomain)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	tok, ok := bearerToken(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "missing bearer token")
+		return
+	}
+	ctx := r.Context()
+	db, err := s.store.GetDatabase(ctx, id)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+			return
+		}
+		slog.Error("client: get database", "db", id, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	readOnly, err := s.verifier.Authorize(ctx, tok, db)
+	switch {
+	case errors.Is(err, auth.ErrUnauthenticated):
+		writeErr(w, http.StatusUnauthorized, "invalid token")
+		return
+	case errors.Is(err, auth.ErrForbidden):
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	case err != nil:
+		slog.Error("client: authorize", "db", id, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	pages := db.MaxSizeBytes / pageSize
+	if pages < 0 {
+		pages = 0
+	}
+	if pages > math.MaxUint32 {
+		pages = math.MaxUint32
+	}
+	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{MaxPageCount: uint32(pages)})
+	if err != nil {
+		if errors.Is(err, dbmanager.ErrClosed) {
+			writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+			return
+		}
+		slog.Error("client: acquire database", "db", id, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, ReadOnly: readOnly, Handle: h}))
+	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
+	s.hrana.ServeHTTP(w, r2)
+}
+
+// Run binds the configured addresses and serves both listeners until ctx is canceled or one fails.
+func (s *Server) Run(ctx context.Context) error {
+	cl, err := net.Listen("tcp", s.cfg.Listen)
+	if err != nil {
+		s.closeResources()
+		return fmt.Errorf("server: listen %s: %w", s.cfg.Listen, err)
+	}
+	al, err := net.Listen("tcp", s.cfg.AdminListen)
+	if err != nil {
+		cl.Close()
+		s.closeResources()
+		return fmt.Errorf("server: listen %s: %w", s.cfg.AdminListen, err)
+	}
+	return s.Serve(ctx, cl, al)
+}
+
+// Serve serves the client and admin APIs on the given listeners until ctx is
+// canceled or one fails. It takes ownership of the listeners and of the
+// server's resources.
+func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
+	slog.Info("sqlite-server started", "listen", cl.Addr().String(), "admin_listen", al.Addr().String())
+
+	errc := make(chan error, 2)
+	go func() { errc <- s.client.Serve(cl) }()
+	go func() { errc <- s.admin.Serve(al) }()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errc:
+		if errors.Is(runErr, http.ErrServerClosed) {
+			runErr = nil
+		}
+	}
+
+	sctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	defer cancel()
+	for _, srv := range []*http.Server{s.client, s.admin} {
+		if err := srv.Shutdown(sctx); err != nil {
+			srv.Close()
+			if runErr == nil {
+				runErr = fmt.Errorf("server: shutdown: %w", err)
+			}
+		}
+	}
+	if err := s.closeResources(); err != nil && runErr == nil {
+		runErr = err
+	}
+	return runErr
+}
+
+func (s *Server) closeResources() error {
+	s.registry.Close()
+	var errs []error
+	if err := s.manager.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("server: close manager: %w", err))
+	}
+	if err := s.store.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("server: close store: %w", err))
+	}
+	return errors.Join(errs...)
+}

@@ -1,0 +1,74 @@
+package config
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+var tok = strings.Repeat("a", 32)
+
+func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestDefaults(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":8080" || c.AdminListen != "127.0.0.1:8081" || c.DataDir != "./data" ||
+		c.IdleTimeout != 60*time.Second || c.StreamTimeout != 15*time.Second || c.ShutdownTimeout != 15*time.Second ||
+		c.MaxRequestBytes != 10<<20 || c.MaxResponseBytes != 10<<20 || c.BaseDomain != "" {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+	if c.KeyFile != filepath.Join("./data", "token-key.pem") {
+		t.Fatalf("KeyFile = %q", c.KeyFile)
+	}
+}
+
+func TestEnvOverride(t *testing.T) {
+	c, err := Load(nil, envOf(map[string]string{
+		"SQLITE_SERVER_ADMIN_TOKEN":    tok,
+		"SQLITE_SERVER_STREAM_TIMEOUT": "3s",
+		"SQLITE_SERVER_DATA_DIR":       "/x",
+		"SQLITE_SERVER_BASE_DOMAIN":    "db.example.com",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.StreamTimeout != 3*time.Second || c.DataDir != "/x" || c.BaseDomain != "db.example.com" {
+		t.Fatalf("%+v", c)
+	}
+	if c.KeyFile != "/x/token-key.pem" {
+		t.Fatalf("KeyFile = %q", c.KeyFile)
+	}
+}
+
+func TestFlagBeatsEnv(t *testing.T) {
+	c, err := Load([]string{"--listen", ":1"}, envOf(map[string]string{
+		"SQLITE_SERVER_ADMIN_TOKEN": tok,
+		"SQLITE_SERVER_LISTEN":      ":2",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":1" {
+		t.Fatalf("Listen = %q", c.Listen)
+	}
+}
+
+func TestAdminTokenValidation(t *testing.T) {
+	if _, err := Load(nil, envOf(nil)); err == nil {
+		t.Fatal("missing token accepted")
+	}
+	if _, err := Load([]string{"--admin-token", "short"}, envOf(nil)); err == nil {
+		t.Fatal("short token accepted")
+	}
+}
+
+func TestBadEnvValue(t *testing.T) {
+	_, err := Load(nil, envOf(map[string]string{"SQLITE_SERVER_ADMIN_TOKEN": tok, "SQLITE_SERVER_IDLE_TIMEOUT": "x"}))
+	if err == nil {
+		t.Fatal("bad duration accepted")
+	}
+}
