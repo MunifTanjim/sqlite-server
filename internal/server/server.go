@@ -62,7 +62,12 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, fmt.Errorf("server: generate baton secret: %w", err)
 	}
-	reg, err := hrana.NewRegistry(hrana.RegistryOptions{Secret: secret, IdleTimeout: cfg.StreamTimeout})
+	reg, err := hrana.NewRegistry(hrana.RegistryOptions{
+		Secret:          secret,
+		IdleTimeout:     cfg.StreamTimeout,
+		MaxStreamsPerDB: cfg.MaxStreamsPerDB,
+		MaxStreams:      cfg.MaxStreams,
+	})
 	if err != nil {
 		store.Close()
 		return nil, fmt.Errorf("server: create registry: %w", err)

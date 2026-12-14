@@ -125,7 +125,13 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot create stream")
 		return nil, nil, false
 	}
-	return h.reg.Begin(t.DBID, stream, release), func() {}, true
+	lease, err := h.reg.Begin(t.DBID, stream, release)
+	if err != nil {
+		// Begin closed the stream and released the handle.
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return nil, nil, false
+	}
+	return lease, func() {}, true
 }
 
 func (h *handler) pipeline(w http.ResponseWriter, r *http.Request, t Target) {

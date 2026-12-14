@@ -32,7 +32,7 @@ func counter() (*int32, func()) {
 func TestRegistryBatonRotation(t *testing.T) {
 	r := newReg(t, time.Minute)
 	n, rel := counter()
-	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	l := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel)
 	b1 := l.End(true)
 	if b1 == nil {
 		t.Fatal("want baton")
@@ -71,7 +71,7 @@ func TestRegistryBatonRotation(t *testing.T) {
 
 func TestRegistryForgedBaton(t *testing.T) {
 	r := newReg(t, time.Minute)
-	b := *r.Begin("db1", newTestStream(t, StreamOptions{}), nil).End(true)
+	b := *mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), nil).End(true)
 	raw := []byte(b)
 	for i := range raw {
 		c := append([]byte(nil), raw...)
@@ -101,7 +101,7 @@ func TestRegistryForgedBaton(t *testing.T) {
 
 func TestRegistryConcurrentTake(t *testing.T) {
 	r := newReg(t, time.Minute)
-	b := *r.Begin("db1", newTestStream(t, StreamOptions{}), nil).End(true)
+	b := *mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), nil).End(true)
 	var wg sync.WaitGroup
 	var ok, busy int32
 	for i := 0; i < 8; i++ {
@@ -127,7 +127,7 @@ func TestRegistryConcurrentTake(t *testing.T) {
 func TestRegistryEndWithoutKeepCloses(t *testing.T) {
 	r := newReg(t, time.Minute)
 	n, rel := counter()
-	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	l := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel)
 	if l.End(false) != nil {
 		t.Fatal("want nil baton")
 	}
@@ -161,7 +161,7 @@ func TestRegistryAbandonedTransaction(t *testing.T) {
 	r := newReg(t, 100*time.Millisecond)
 	n, rel := counter()
 	s1 := connect()
-	l := r.Begin("db1", s1, rel)
+	l := mustBegin(t, r, "db1", s1, rel)
 	ctx := context.Background()
 	mustOK(t, s1.Handle(ctx, execReq("BEGIN")))
 	mustOK(t, s1.Handle(ctx, execReq("INSERT INTO t VALUES (1)")))
@@ -191,7 +191,7 @@ func TestRegistryAbandonedTransaction(t *testing.T) {
 func TestRegistryJanitorSkipsTaken(t *testing.T) {
 	r := newReg(t, 50*time.Millisecond)
 	n, rel := counter()
-	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	l := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel)
 	time.Sleep(300 * time.Millisecond)
 	if atomic.LoadInt32(n) != 0 {
 		t.Fatal("taken stream was closed")
@@ -206,9 +206,9 @@ func TestRegistryCloseDB(t *testing.T) {
 	n1, rel1 := counter()
 	n2, rel2 := counter()
 	n3, rel3 := counter()
-	b1 := *r.Begin("db1", newTestStream(t, StreamOptions{}), rel1).End(true)
-	b2 := *r.Begin("db2", newTestStream(t, StreamOptions{}), rel2).End(true)
-	taken := r.Begin("db1", newTestStream(t, StreamOptions{}), rel3)
+	b1 := *mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel1).End(true)
+	b2 := *mustBegin(t, r, "db2", newTestStream(t, StreamOptions{}), rel2).End(true)
+	taken := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel3)
 	r.CloseDB("db1")
 	if *n1 != 1 || *n2 != 0 || atomic.LoadInt32(n3) != 0 {
 		t.Fatalf("counts %d %d %d", *n1, *n2, *n3)
@@ -234,8 +234,8 @@ func TestRegistryClose(t *testing.T) {
 	}
 	n1, rel1 := counter()
 	n2, rel2 := counter()
-	r.Begin("db1", newTestStream(t, StreamOptions{}), rel1).End(true)
-	taken := r.Begin("db1", newTestStream(t, StreamOptions{}), rel2)
+	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel1).End(true)
+	taken := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel2)
 	r.Close()
 	r.Close()
 	if *n1 != 1 || *n2 != 0 {
@@ -261,7 +261,7 @@ func TestLeaseRotateKeepsTakenAndEndReturnsSameBaton(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	l := r.Begin("db", newTestStream(t, StreamOptions{}), nil)
+	l := mustBegin(t, r, "db", newTestStream(t, StreamOptions{}), nil)
 	b := l.Rotate()
 	if l.Rotate() != b {
 		t.Fatal("Rotate not idempotent")
@@ -278,4 +278,53 @@ func TestLeaseRotateKeepsTakenAndEndReturnsSameBaton(t *testing.T) {
 		t.Fatal(err)
 	}
 	l2.End(false)
+}
+
+func mustBegin(t *testing.T, r *Registry, dbID string, s *Stream, release func()) *Lease {
+	t.Helper()
+	l, err := r.Begin(dbID, s, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestRegistryStreamLimits(t *testing.T) {
+	r, err := NewRegistry(RegistryOptions{Secret: testSecret, IdleTimeout: time.Minute, MaxStreamsPerDB: 2, MaxStreams: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	n, rel := counter()
+	b1 := *mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+
+	over := newTestStream(t, StreamOptions{})
+	if _, err := r.Begin("db1", over, rel); err != ErrTooManyStreams {
+		t.Fatalf("per-db limit: %v", err)
+	}
+	if got := atomic.LoadInt32(n); got != 1 {
+		t.Fatalf("rejected stream released %d times, want 1", got)
+	}
+	if _, err := over.conn.Execute(context.Background(), engine.Stmt{SQL: "SELECT 1"}, nil); err == nil {
+		t.Fatal("rejected stream's connection is still open")
+	}
+
+	mustBegin(t, r, "db2", newTestStream(t, StreamOptions{}), rel).End(true)
+	if _, err := r.Begin("db3", newTestStream(t, StreamOptions{}), rel); err != ErrTooManyStreams {
+		t.Fatalf("global limit: %v", err)
+	}
+	if got := atomic.LoadInt32(n); got != 2 {
+		t.Fatalf("released %d, want 2", got)
+	}
+
+	l, err := r.Take("db1", b1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.End(false)
+	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+	r.CloseDB("db1")
+	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
 }

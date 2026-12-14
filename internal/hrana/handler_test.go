@@ -24,8 +24,17 @@ type hfix struct {
 
 func newHFix(t *testing.T, ho HandlerOptions, idle time.Duration) *hfix {
 	t.Helper()
+	return newHFixReg(t, ho, idle, RegistryOptions{})
+}
+
+func newHFixReg(t *testing.T, ho HandlerOptions, idle time.Duration, ro RegistryOptions) *hfix {
+	t.Helper()
 	m := dbmanager.New(turso.New(), t.TempDir(), dbmanager.Options{IdleTimeout: idle})
-	reg, err := NewRegistry(RegistryOptions{Secret: []byte(strings.Repeat("s", 32)), IdleTimeout: time.Minute})
+	ro.Secret = []byte(strings.Repeat("s", 32))
+	if ro.IdleTimeout == 0 {
+		ro.IdleTimeout = time.Minute
+	}
+	reg, err := NewRegistry(ro)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,6 +382,42 @@ func TestHandlerStrictBody(t *testing.T) {
 		if rec := f.do("POST", tc.path, tc.body); rec.Code != 400 {
 			t.Errorf("%s: got %d %s", name, rec.Code, rec.Body)
 		}
+	}
+	eventuallyIdle(t, f)
+}
+
+func TestHandlerTooManyStreams(t *testing.T) {
+	f := newHFixReg(t, HandlerOptions{}, 20*time.Millisecond, RegistryOptions{MaxStreamsPerDB: 2})
+	var batons []string
+	for range 2 {
+		r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("BEGIN"))))
+		batons = append(batons, *r.Baton)
+	}
+	for _, path := range []string{"/v3/pipeline", "/v3/cursor"} {
+		body := pipeBody("", exec("SELECT 1"))
+		if path == "/v3/cursor" {
+			body = `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}}]}}`
+		}
+		rec := f.do("POST", path, body)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status %d: %s", path, rec.Code, rec.Body)
+		}
+		var e map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil || e["error"] != "too many open streams" {
+			t.Fatalf("%s: body %s", path, rec.Body)
+		}
+	}
+	// Existing streams keep working.
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody(batons[0], exec("SELECT 1"))))
+	batons[0] = *r.Baton
+	for _, b := range batons {
+		f.do("POST", "/v3/pipeline", pipeBody(b, `{"type":"close"}`))
+	}
+	f.reg.mu.Lock()
+	open := len(f.reg.streams)
+	f.reg.mu.Unlock()
+	if open != 0 {
+		t.Fatalf("%d streams still registered", open)
 	}
 	eventuallyIdle(t, f)
 }

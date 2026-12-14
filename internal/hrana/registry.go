@@ -12,7 +12,9 @@ import (
 )
 
 const (
-	defaultIdleTimeout = 15 * time.Second
+	defaultIdleTimeout     = 15 * time.Second
+	defaultMaxStreamsPerDB = 128
+	defaultMaxStreams      = 10000
 	streamIDLen        = 16
 	macLen             = 16
 	batonLen           = streamIDLen + 8 + macLen
@@ -21,11 +23,16 @@ const (
 var (
 	ErrStreamNotFound = errors.New("stream not found")
 	ErrStreamBusy     = errors.New("stream is in use")
+	ErrTooManyStreams = errors.New("too many open streams")
 )
 
 type RegistryOptions struct {
 	Secret      []byte
 	IdleTimeout time.Duration // default 15s
+	// MaxStreamsPerDB caps the open streams of one database (default 128).
+	MaxStreamsPerDB int
+	// MaxStreams caps the open streams of all databases (default 10000).
+	MaxStreams int
 }
 
 type entry struct {
@@ -44,6 +51,7 @@ type Registry struct {
 	opts    RegistryOptions
 	mu      sync.Mutex
 	streams map[[streamIDLen]byte]*entry
+	perDB   map[string]int
 	closed  bool
 	stop    chan struct{}
 	done    chan struct{}
@@ -61,9 +69,16 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 	if o.IdleTimeout <= 0 {
 		o.IdleTimeout = defaultIdleTimeout
 	}
+	if o.MaxStreamsPerDB <= 0 {
+		o.MaxStreamsPerDB = defaultMaxStreamsPerDB
+	}
+	if o.MaxStreams <= 0 {
+		o.MaxStreams = defaultMaxStreams
+	}
 	r := &Registry{
 		opts:    o,
 		streams: map[[streamIDLen]byte]*entry{},
+		perDB:   map[string]int{},
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -95,7 +110,7 @@ func (r *Registry) expire() {
 	r.mu.Lock()
 	for id, e := range r.streams {
 		if !e.taken && now.Sub(e.lastUsed) > r.opts.IdleTimeout {
-			delete(r.streams, id)
+			r.removeLocked(id)
 			victims = append(victims, e)
 		}
 	}
@@ -153,9 +168,22 @@ func (l *Lease) Rotate() string {
 
 func (l *Lease) Stream() *Stream { return l.e.stream }
 
+// removeLocked unregisters a stream. r.mu must be held.
+func (r *Registry) removeLocked(id [streamIDLen]byte) {
+	e, ok := r.streams[id]
+	if !ok {
+		return
+	}
+	delete(r.streams, id)
+	if r.perDB[e.dbID]--; r.perDB[e.dbID] <= 0 {
+		delete(r.perDB, e.dbID)
+	}
+}
+
 // Begin registers a new stream and returns a lease on it. release is called
-// exactly once, when the stream is closed.
-func (r *Registry) Begin(dbID string, s *Stream, release func()) *Lease {
+// exactly once, when the stream is closed. If the stream limits are reached,
+// Begin closes s, calls release and returns ErrTooManyStreams.
+func (r *Registry) Begin(dbID string, s *Stream, release func()) (*Lease, error) {
 	if release == nil {
 		release = func() {}
 	}
@@ -164,13 +192,19 @@ func (r *Registry) Begin(dbID string, s *Stream, release func()) *Lease {
 		panic(err)
 	}
 	r.mu.Lock()
-	if r.closed {
+	switch {
+	case r.closed:
 		e.doomed = true
-	} else {
+	case len(r.streams) >= r.opts.MaxStreams || r.perDB[dbID] >= r.opts.MaxStreamsPerDB:
+		r.mu.Unlock()
+		closeEntries([]*entry{e})
+		return nil, ErrTooManyStreams
+	default:
 		r.streams[e.id] = e
+		r.perDB[dbID]++
 	}
 	r.mu.Unlock()
-	return &Lease{r: r, e: e}
+	return &Lease{r: r, e: e}, nil
 }
 
 // Take leases the stream identified by baton. Only the latest baton of a
@@ -216,7 +250,7 @@ func (l *Lease) End(keep bool) *string {
 		r.mu.Unlock()
 		return &b
 	}
-	delete(r.streams, e.id)
+	r.removeLocked(e.id)
 	r.mu.Unlock()
 	closeEntries([]*entry{e})
 	return nil
@@ -232,7 +266,7 @@ func (l *Lease) Return() {
 		r.mu.Unlock()
 		return
 	}
-	delete(r.streams, e.id)
+	r.removeLocked(e.id)
 	r.mu.Unlock()
 	closeEntries([]*entry{e})
 }
@@ -250,7 +284,7 @@ func (r *Registry) CloseDB(dbID string) {
 			e.doomed = true
 			continue
 		}
-		delete(r.streams, id)
+		r.removeLocked(id)
 		victims = append(victims, e)
 	}
 	r.mu.Unlock()
@@ -273,7 +307,7 @@ func (r *Registry) Close() {
 			e.doomed = true
 			continue
 		}
-		delete(r.streams, id)
+		r.removeLocked(id)
 		victims = append(victims, e)
 	}
 	r.mu.Unlock()
