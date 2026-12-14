@@ -1,0 +1,138 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDBLimiter(t *testing.T) {
+	l := newDBLimiter(2)
+	ctx := context.Background()
+	r1, ok := l.acquire(ctx, "a", time.Second)
+	if !ok {
+		t.Fatal("first slot")
+	}
+	r2, ok := l.acquire(ctx, "a", time.Second)
+	if !ok {
+		t.Fatal("second slot")
+	}
+	start := time.Now()
+	if _, ok := l.acquire(ctx, "a", 50*time.Millisecond); ok {
+		t.Fatal("third slot granted")
+	}
+	if d := time.Since(start); d < 40*time.Millisecond || d > time.Second {
+		t.Fatalf("waited %v", d)
+	}
+	rb, ok := l.acquire(ctx, "b", time.Second)
+	if !ok {
+		t.Fatal("other db blocked")
+	}
+	rb()
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, ok := l.acquire(cctx, "a", time.Second); ok {
+		t.Fatal("canceled ctx granted")
+	}
+	got := make(chan bool)
+	go func() {
+		r, ok := l.acquire(ctx, "a", 5*time.Second)
+		if ok {
+			r()
+		}
+		got <- ok
+	}()
+	time.Sleep(20 * time.Millisecond)
+	r1()
+	if !<-got {
+		t.Fatal("waiter not granted after release")
+	}
+	r2()
+	r2() // idempotent
+	l.mu.Lock()
+	n := len(l.dbs)
+	l.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d limiter entries left", n)
+	}
+}
+
+func TestClientConcurrencyCap(t *testing.T) {
+	f := newFixture(t)
+	f.s.cfg.MaxConcurrentPerDB = 1
+	f.s.limiter = newDBLimiter(1)
+	f.s.slotWait = 50 * time.Millisecond
+	f.createDB("abc")
+	f.createDB("other")
+	release, ok := f.s.limiter.acquire(context.Background(), "abc", time.Second)
+	if !ok {
+		t.Fatal("acquire")
+	}
+	rec := f.post("/db/abc/v3/pipeline", f.token("abc"))
+	if rec.Code != 503 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var e map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil || e["error"] != "too many concurrent requests for this database" {
+		t.Fatalf("body %s", rec.Body)
+	}
+	if rec := f.post("/db/other/v3/pipeline", f.token("other")); rec.Code != 200 {
+		t.Fatalf("other db: status %d", rec.Code)
+	}
+	release()
+	if rec := f.post("/db/abc/v3/pipeline", f.token("abc")); rec.Code != 200 {
+		t.Fatalf("after release: status %d", rec.Code)
+	}
+}
+
+// TestClientSlotHeldForCursor checks that a streaming cursor response holds
+// its slot until the handler returns.
+func TestClientSlotHeldForCursor(t *testing.T) {
+	f := newFixture(t)
+	f.s.limiter = newDBLimiter(1)
+	f.s.slotWait = 50 * time.Millisecond
+	f.createDB("abc")
+	tok := f.token("abc")
+	pr, pw := newBlockingWriter()
+	body := `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}}]}}`
+	req := httptest.NewRequest("POST", "/db/abc/v3/cursor", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	done := make(chan struct{})
+	go func() {
+		f.s.ClientHandler().ServeHTTP(pw, req)
+		close(done)
+	}()
+	<-pr.started
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != 503 {
+		t.Fatalf("status %d while cursor in flight", rec.Code)
+	}
+	close(pr.unblock)
+	<-done
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != 200 {
+		t.Fatalf("status %d after cursor", rec.Code)
+	}
+}
+
+type blockingWriter struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	unblock chan struct{}
+	once    bool
+}
+
+func newBlockingWriter() (*blockingWriter, *blockingWriter) {
+	w := &blockingWriter{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), unblock: make(chan struct{})}
+	return w, w
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	if !w.once {
+		w.once = true
+		close(w.started)
+		<-w.unblock
+	}
+	return w.ResponseRecorder.Write(p)
+}

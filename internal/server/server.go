@@ -40,9 +40,12 @@ type Server struct {
 	hrana    http.Handler
 	client   *http.Server
 	admin    *http.Server
+	limiter  *dbLimiter
+	slotWait time.Duration
 }
 
 func New(cfg config.Config) (*Server, error) {
+	cfg = withDefaults(cfg)
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "dbs")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("server: create %s: %w", d, err)
@@ -84,6 +87,8 @@ func New(cfg config.Config) (*Server, error) {
 			MaxRequestBytes:  cfg.MaxRequestBytes,
 			MaxResponseBytes: cfg.MaxResponseBytes,
 		}),
+		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
+		slotWait: defaultSlotWait,
 	}
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
@@ -94,6 +99,26 @@ func New(cfg config.Config) (*Server, error) {
 	s.client = &http.Server{Addr: cfg.Listen, Handler: http.HandlerFunc(s.serveClient), ReadHeaderTimeout: 10 * time.Second}
 	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: adminH, ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
+}
+
+// withDefaults fills limits left zero by callers that build Config directly.
+func withDefaults(cfg config.Config) config.Config {
+	if cfg.MaxConcurrentPerDB <= 0 {
+		cfg.MaxConcurrentPerDB = config.DefaultMaxConcurrentPerDB
+	}
+	if cfg.MaxStreamsPerDB <= 0 {
+		cfg.MaxStreamsPerDB = config.DefaultMaxStreamsPerDB
+	}
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = config.DefaultMaxStreams
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = config.DefaultReadTimeout
+	}
+	if cfg.HTTPIdleTimeout <= 0 {
+		cfg.HTTPIdleTimeout = config.DefaultHTTPIdleTimeout
+	}
+	return cfg
 }
 
 func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
@@ -178,6 +203,14 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	// The slot is held until the hrana handler returns, so it covers the
+	// whole response, including a streamed cursor.
+	releaseSlot, ok := s.limiter.acquire(ctx, id, s.slotWait)
+	if !ok {
+		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this database")
+		return
+	}
+	defer releaseSlot()
 	pages := db.MaxSizeBytes / pageSize
 	if pages < 0 {
 		pages = 0

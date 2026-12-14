@@ -148,7 +148,10 @@ func release(st ffi.Statement) {
 	ffi.StatementDeinit(st)
 }
 
-// step advances the statement, driving IO, and honors ctx cancellation.
+// step advances the statement, driving IO. ctx is checked only between steps
+// and IO rounds: the Turso C ABI has no interrupt, so a single step that runs
+// long (for example an aggregate over a large recursive CTE) runs to
+// completion regardless of ctx.
 func step(ctx context.Context, st ffi.Statement) (ffi.StatusCode, error) {
 	for {
 		if err := ctx.Err(); err != nil {
