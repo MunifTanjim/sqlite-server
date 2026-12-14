@@ -1,0 +1,255 @@
+package hrana
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+)
+
+var testSecret = []byte("0123456789abcdef0123456789abcdef")
+
+func newReg(t *testing.T, idle time.Duration) *Registry {
+	r, err := NewRegistry(RegistryOptions{Secret: testSecret, IdleTimeout: idle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	return r
+}
+
+func counter() (*int32, func()) {
+	var n int32
+	return &n, func() { atomic.AddInt32(&n, 1) }
+}
+
+func TestRegistryBatonRotation(t *testing.T) {
+	r := newReg(t, time.Minute)
+	n, rel := counter()
+	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	b1 := l.End(true)
+	if b1 == nil {
+		t.Fatal("want baton")
+	}
+	l2, err := r.Take("db1", *b1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := l2.End(true)
+	if b2 == nil || *b2 == *b1 {
+		t.Fatalf("want fresh baton, got %v", b2)
+	}
+	if _, err := r.Take("db1", *b1); err != ErrStreamNotFound {
+		t.Fatalf("old baton: %v", err)
+	}
+	if _, err := r.Take("db2", *b2); err != ErrStreamNotFound {
+		t.Fatalf("other db: %v", err)
+	}
+	if atomic.LoadInt32(n) != 0 {
+		t.Fatal("released early")
+	}
+	l3, err := r.Take("db1", *b2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l3.End(false) != nil {
+		t.Fatal("want nil baton")
+	}
+	if atomic.LoadInt32(n) != 1 {
+		t.Fatalf("release count %d", *n)
+	}
+	if _, err := r.Take("db1", *b2); err != ErrStreamNotFound {
+		t.Fatalf("closed: %v", err)
+	}
+}
+
+func TestRegistryForgedBaton(t *testing.T) {
+	r := newReg(t, time.Minute)
+	b := *r.Begin("db1", newTestStream(t, StreamOptions{}), nil).End(true)
+	raw := []byte(b)
+	for i := range raw {
+		c := append([]byte(nil), raw...)
+		if c[i] == 'A' {
+			c[i] = 'B'
+		} else {
+			c[i] = 'A'
+		}
+		if _, err := r.Take("db1", string(c)); err != ErrStreamNotFound {
+			t.Fatalf("flip at %d: %v", i, err)
+		}
+	}
+	for _, bad := range []string{"", "!!!", "AAAA"} {
+		if _, err := r.Take("db1", bad); err != ErrStreamNotFound {
+			t.Fatalf("%q: %v", bad, err)
+		}
+	}
+	other, err := NewRegistry(RegistryOptions{Secret: []byte("another-secret-another-secret-00")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.Take("db1", b); err != ErrStreamNotFound {
+		t.Fatalf("other secret: %v", err)
+	}
+}
+
+func TestRegistryConcurrentTake(t *testing.T) {
+	r := newReg(t, time.Minute)
+	b := *r.Begin("db1", newTestStream(t, StreamOptions{}), nil).End(true)
+	var wg sync.WaitGroup
+	var ok, busy int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch _, err := r.Take("db1", b); err {
+			case nil:
+				atomic.AddInt32(&ok, 1)
+			case ErrStreamBusy:
+				atomic.AddInt32(&busy, 1)
+			default:
+				t.Errorf("unexpected %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 1 || busy != 7 {
+		t.Fatalf("ok=%d busy=%d", ok, busy)
+	}
+}
+
+func TestRegistryEndWithoutKeepCloses(t *testing.T) {
+	r := newReg(t, time.Minute)
+	n, rel := counter()
+	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	if l.End(false) != nil {
+		t.Fatal("want nil baton")
+	}
+	if *n != 1 {
+		t.Fatalf("release count %d", *n)
+	}
+}
+
+func TestRegistryAbandonedTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.db")
+	db, err := turso.New().Open(path, engine.OpenOptions{BusyTimeout: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	connect := func() *Stream {
+		c, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewStream(c, StreamOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	setup := connect()
+	mustOK(t, setup.Handle(context.Background(), execReq("CREATE TABLE t(x)")))
+	setup.Close()
+
+	r := newReg(t, 100*time.Millisecond)
+	n, rel := counter()
+	s1 := connect()
+	l := r.Begin("db1", s1, rel)
+	ctx := context.Background()
+	mustOK(t, s1.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s1.Handle(ctx, execReq("INSERT INTO t VALUES (1)")))
+	if l.End(true) == nil {
+		t.Fatal("want baton")
+	}
+
+	s2 := connect()
+	defer s2.Close()
+	if res := s2.Handle(ctx, execReq("INSERT INTO t VALUES (2)")); res.Type != "error" {
+		t.Fatal("expected busy while transaction is open")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(n) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(n) != 1 {
+		t.Fatalf("release count %d", atomic.LoadInt32(n))
+	}
+	mustOK(t, s2.Handle(ctx, execReq("INSERT INTO t VALUES (2)")))
+	if got := count(t, s2, "SELECT count(*) FROM t WHERE x = 1"); got != "0" {
+		t.Fatalf("first insert survived: %s", got)
+	}
+}
+
+func TestRegistryJanitorSkipsTaken(t *testing.T) {
+	r := newReg(t, 50*time.Millisecond)
+	n, rel := counter()
+	l := r.Begin("db1", newTestStream(t, StreamOptions{}), rel)
+	time.Sleep(300 * time.Millisecond)
+	if atomic.LoadInt32(n) != 0 {
+		t.Fatal("taken stream was closed")
+	}
+	if l.End(true) == nil {
+		t.Fatal("want baton")
+	}
+}
+
+func TestRegistryCloseDB(t *testing.T) {
+	r := newReg(t, time.Minute)
+	n1, rel1 := counter()
+	n2, rel2 := counter()
+	n3, rel3 := counter()
+	b1 := *r.Begin("db1", newTestStream(t, StreamOptions{}), rel1).End(true)
+	b2 := *r.Begin("db2", newTestStream(t, StreamOptions{}), rel2).End(true)
+	taken := r.Begin("db1", newTestStream(t, StreamOptions{}), rel3)
+	r.CloseDB("db1")
+	if *n1 != 1 || *n2 != 0 || atomic.LoadInt32(n3) != 0 {
+		t.Fatalf("counts %d %d %d", *n1, *n2, *n3)
+	}
+	if _, err := r.Take("db1", b1); err != ErrStreamNotFound {
+		t.Fatalf("db1: %v", err)
+	}
+	if _, err := r.Take("db2", b2); err != nil {
+		t.Fatalf("db2: %v", err)
+	}
+	if taken.End(true) != nil {
+		t.Fatal("doomed stream must not return a baton")
+	}
+	if atomic.LoadInt32(n3) != 1 {
+		t.Fatal("taken stream not closed on End")
+	}
+}
+
+func TestRegistryClose(t *testing.T) {
+	r, err := NewRegistry(RegistryOptions{Secret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, rel1 := counter()
+	n2, rel2 := counter()
+	r.Begin("db1", newTestStream(t, StreamOptions{}), rel1).End(true)
+	taken := r.Begin("db1", newTestStream(t, StreamOptions{}), rel2)
+	r.Close()
+	r.Close()
+	if *n1 != 1 || *n2 != 0 {
+		t.Fatalf("counts %d %d", *n1, *n2)
+	}
+	if taken.End(true) != nil || *n2 != 1 {
+		t.Fatal("taken stream must close on End")
+	}
+}
+
+func TestRegistryRejectsWeakSecret(t *testing.T) {
+	for _, sec := range [][]byte{nil, {}, make([]byte, 16), make([]byte, 31)} {
+		if r, err := NewRegistry(RegistryOptions{Secret: sec}); err == nil {
+			r.Close()
+			t.Fatalf("secret of %d bytes accepted", len(sec))
+		}
+	}
+}
