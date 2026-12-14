@@ -86,6 +86,7 @@ func New(cfg config.Config) (*Server, error) {
 		hrana: hrana.NewHandler(reg, hrana.HandlerOptions{
 			MaxRequestBytes:  cfg.MaxRequestBytes,
 			MaxResponseBytes: cfg.MaxResponseBytes,
+			WriteTimeout:     2 * cfg.StreamTimeout,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		slotWait: defaultSlotWait,
@@ -96,7 +97,16 @@ func New(cfg config.Config) (*Server, error) {
 		Manager:  mgr,
 		Registry: reg,
 	}, cfg.AdminToken)
-	s.client = &http.Server{Addr: cfg.Listen, Handler: http.HandlerFunc(s.serveClient), ReadHeaderTimeout: 10 * time.Second}
+	// ReadTimeout covers the request body. Responses get per-write deadlines
+	// in the hrana handler instead of a WriteTimeout, which would cut off
+	// long cursor streams.
+	s.client = &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           http.HandlerFunc(s.serveClient),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       cfg.ReadTimeout,
+		IdleTimeout:       cfg.HTTPIdleTimeout,
+	}
 	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: adminH, ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
 }

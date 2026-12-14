@@ -6,13 +6,21 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 )
 
-const defaultHandlerLimit = 10 << 20
+const (
+	defaultHandlerLimit = 10 << 20
+	defaultWriteTimeout = 30 * time.Second
+)
 
 type HandlerOptions struct {
 	MaxRequestBytes  int64 // default 10 MiB
 	MaxResponseBytes int   // default 10 MiB
+	// WriteTimeout is the write deadline set before writing a pipeline
+	// response and before each cursor entry, so a peer that stops reading
+	// cannot hold a stream lease indefinitely. Default 30s.
+	WriteTimeout time.Duration
 }
 
 type handler struct {
@@ -27,7 +35,16 @@ func NewHandler(r *Registry, o HandlerOptions) http.Handler {
 	if o.MaxResponseBytes <= 0 {
 		o.MaxResponseBytes = defaultHandlerLimit
 	}
+	if o.WriteTimeout <= 0 {
+		o.WriteTimeout = defaultWriteTimeout
+	}
 	return &handler{reg: r, opts: o}
+}
+
+// setWriteDeadline bounds the next write. Writers without deadline support
+// (such as test recorders) are left as they are.
+func (h *handler) setWriteDeadline(rc *http.ResponseController) {
+	_ = rc.SetWriteDeadline(time.Now().Add(h.opts.WriteTimeout))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -171,6 +188,7 @@ func (h *handler) pipeline(w http.ResponseWriter, r *http.Request, t Target) {
 	}
 	baton := lease.End(!closed && stream.HasState())
 	ended = true
+	h.setWriteDeadline(http.NewResponseController(w))
 	writeJSON(w, http.StatusOK, PipelineRespBody{Baton: baton, Results: results})
 }
 
@@ -196,32 +214,38 @@ func (h *handler) cursor(w http.ResponseWriter, r *http.Request, t Target) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	enc := json.NewEncoder(w)
-	flusher, _ := w.(http.Flusher)
-	flush := func() {
-		if flusher != nil {
-			flusher.Flush()
+	rc := http.NewResponseController(w)
+	// write sends one entry under a fresh deadline. A failed write means the
+	// peer is gone or stalled: the stream is closed rather than kept.
+	var writeErr error
+	write := func(v any) error {
+		h.setWriteDeadline(rc)
+		if err := enc.Encode(v); err != nil {
+			writeErr = err
+			return err
 		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			writeErr = err
+			return err
+		}
+		return nil
 	}
-	if err := enc.Encode(CursorRespBody{Baton: &baton}); err != nil {
+	if write(CursorRespBody{Baton: &baton}) != nil {
+		lease.End(false)
+		ended = true
 		return
 	}
-	flush()
 
 	ctx := r.Context()
 	err := lease.Stream().Cursor(ctx, body.Batch, func(e CursorEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := enc.Encode(e); err != nil {
-			return err
-		}
-		flush()
-		return nil
+		return write(e)
 	})
 	if err == nil {
-		enc.Encode(CursorEntry{Type: "replication_index"})
-		flush()
+		write(CursorEntry{Type: "replication_index"})
 	}
-	lease.End(true)
+	lease.End(writeErr == nil)
 	ended = true
 }

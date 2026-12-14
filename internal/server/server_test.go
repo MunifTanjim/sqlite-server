@@ -204,3 +204,10 @@ func TestRunShutsDownOnCancel(t *testing.T) {
 		t.Fatal("Run did not return")
 	}
 }
+
+func TestClientServerTimeouts(t *testing.T) {
+	f := newFixture(t)
+	if f.s.client.ReadTimeout != 30*time.Second || f.s.client.IdleTimeout != 120*time.Second || f.s.client.ReadHeaderTimeout != 10*time.Second {
+		t.Fatalf("read=%v idle=%v header=%v", f.s.client.ReadTimeout, f.s.client.IdleTimeout, f.s.client.ReadHeaderTimeout)
+	}
+}

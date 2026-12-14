@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -418,6 +419,79 @@ func TestHandlerTooManyStreams(t *testing.T) {
 	f.reg.mu.Unlock()
 	if open != 0 {
 		t.Fatalf("%d streams still registered", open)
+	}
+	eventuallyIdle(t, f)
+}
+
+// deadlineWriter records write deadlines and fails every write after the
+// first okWrites.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	okWrites  int
+	writes    int
+	deadlines []time.Time
+}
+
+func (w *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	w.deadlines = append(w.deadlines, t)
+	return nil
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.okWrites >= 0 && w.writes > w.okWrites {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (f *hfix) serve(w http.ResponseWriter, path, body string) {
+	f.t.Helper()
+	hd, err := f.m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req = req.WithContext(WithTarget(req.Context(), Target{DBID: "db1", Handle: hd}))
+	f.h.ServeHTTP(w, req)
+}
+
+func TestHandlerCursorWriteDeadline(t *testing.T) {
+	f := newHFix(t, HandlerOptions{WriteTimeout: time.Hour}, 30*time.Millisecond)
+	decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("CREATE TABLE w(x)"), `{"type":"close"}`)))
+
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder(), okWrites: 1}
+	start := time.Now()
+	f.serve(w, "/v3/cursor", `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}},{"stmt":{"sql":"INSERT INTO w VALUES (1)"}}]}}`)
+	if len(w.deadlines) < 2 {
+		t.Fatalf("deadlines set %d times, want one per entry", len(w.deadlines))
+	}
+	for _, d := range w.deadlines {
+		if d.Before(start.Add(time.Hour)) || d.After(time.Now().Add(time.Hour)) {
+			t.Fatalf("deadline %v not now+WriteTimeout", d)
+		}
+	}
+	var hdr CursorRespBody
+	if err := json.NewDecoder(w.Body).Decode(&hdr); err != nil || hdr.Baton == nil {
+		t.Fatalf("header: %v %s", err, w.Body)
+	}
+	if _, err := f.reg.Take("db1", *hdr.Baton); err != ErrStreamNotFound {
+		t.Fatalf("stream kept after write failure: %v", err)
+	}
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", exec("SELECT count(*) FROM w"), `{"type":"close"}`))
+	if !strings.Contains(rec.Body.String(), `"rows":[[{"type":"integer","value":"0"}]]`) {
+		t.Fatalf("stepping continued after write failure: %s", rec.Body)
+	}
+	eventuallyIdle(t, f)
+}
+
+func TestHandlerPipelineWriteDeadline(t *testing.T) {
+	f := newHFix(t, HandlerOptions{WriteTimeout: time.Hour}, 30*time.Millisecond)
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder(), okWrites: -1}
+	start := time.Now()
+	f.serve(w, "/v3/pipeline", pipeBody("", exec("SELECT 1"), `{"type":"close"}`))
+	if w.Code != 200 || len(w.deadlines) != 1 || w.deadlines[0].Before(start.Add(time.Hour)) {
+		t.Fatalf("status %d deadlines %v", w.Code, w.deadlines)
 	}
 	eventuallyIdle(t, f)
 }
