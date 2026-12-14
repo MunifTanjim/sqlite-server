@@ -25,9 +25,27 @@ type Config struct {
 	ShutdownTimeout  time.Duration
 	MaxRequestBytes  int64
 	MaxResponseBytes int
+	// MaxConcurrentPerDB caps the client requests in flight per database.
+	MaxConcurrentPerDB int
+	// MaxStreamsPerDB and MaxStreams cap the open Hrana streams.
+	MaxStreamsPerDB int
+	MaxStreams      int
+	// ReadTimeout bounds reading a client request, body included.
+	ReadTimeout time.Duration
+	// HTTPIdleTimeout bounds how long an idle keep-alive client connection stays open.
+	HTTPIdleTimeout time.Duration
 }
 
 const defaultMaxBytes = 10 << 20
+
+// Defaults for limits that callers constructing Config directly may leave zero.
+const (
+	DefaultMaxConcurrentPerDB = 8
+	DefaultMaxStreamsPerDB    = 128
+	DefaultMaxStreams         = 10000
+	DefaultReadTimeout        = 30 * time.Second
+	DefaultHTTPIdleTimeout    = 120 * time.Second
+)
 
 // Load parses args (without the program name). Precedence: flag, then
 // environment variable SQLITE_SERVER_<FLAG_NAME>, then default.
@@ -44,6 +62,12 @@ func Load(args []string, env func(string) string) (Config, error) {
 		ShutdownTimeout:  15 * time.Second,
 		MaxRequestBytes:  defaultMaxBytes,
 		MaxResponseBytes: defaultMaxBytes,
+
+		MaxConcurrentPerDB: DefaultMaxConcurrentPerDB,
+		MaxStreamsPerDB:    DefaultMaxStreamsPerDB,
+		MaxStreams:         DefaultMaxStreams,
+		ReadTimeout:        DefaultReadTimeout,
+		HTTPIdleTimeout:    DefaultHTTPIdleTimeout,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -57,6 +81,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.ShutdownTimeout, "shutdown-timeout", c.ShutdownTimeout, "graceful shutdown timeout")
 	fs.Int64Var(&c.MaxRequestBytes, "max-request-bytes", c.MaxRequestBytes, "maximum request body size")
 	fs.IntVar(&c.MaxResponseBytes, "max-response-bytes", c.MaxResponseBytes, "maximum pipeline response size")
+	fs.IntVar(&c.MaxConcurrentPerDB, "max-concurrent-per-db", c.MaxConcurrentPerDB, "maximum client requests in flight per database")
+	fs.IntVar(&c.MaxStreamsPerDB, "max-streams-per-db", c.MaxStreamsPerDB, "maximum open streams per database")
+	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
+	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
+	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
 
 	// Apply env values as defaults, so explicit flags override them.
 	var envErr error
@@ -83,5 +112,40 @@ func Load(args []string, env func(string) string) (Config, error) {
 	if len(c.AdminToken) < minAdminTokenLen {
 		return Config{}, errors.New("config: admin token is required and must be at least " + strconv.Itoa(minAdminTokenLen) + " characters")
 	}
+	if err := c.validateLimits(); err != nil {
+		return Config{}, err
+	}
 	return c, nil
+}
+
+func (c Config) validateLimits() error {
+	for _, d := range []struct {
+		name string
+		v    time.Duration
+	}{
+		{"idle-timeout", c.IdleTimeout},
+		{"stream-timeout", c.StreamTimeout},
+		{"shutdown-timeout", c.ShutdownTimeout},
+		{"read-timeout", c.ReadTimeout},
+		{"http-idle-timeout", c.HTTPIdleTimeout},
+	} {
+		if d.v <= 0 {
+			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)
+		}
+	}
+	for _, n := range []struct {
+		name string
+		v    int64
+	}{
+		{"max-request-bytes", c.MaxRequestBytes},
+		{"max-response-bytes", int64(c.MaxResponseBytes)},
+		{"max-concurrent-per-db", int64(c.MaxConcurrentPerDB)},
+		{"max-streams-per-db", int64(c.MaxStreamsPerDB)},
+		{"max-streams", int64(c.MaxStreams)},
+	} {
+		if n.v <= 0 {
+			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)
+		}
+	}
+	return nil
 }

@@ -21,6 +21,10 @@ func TestDefaults(t *testing.T) {
 		c.MaxRequestBytes != 10<<20 || c.MaxResponseBytes != 10<<20 || c.BaseDomain != "" {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
+	if c.MaxConcurrentPerDB != 8 || c.MaxStreamsPerDB != 128 || c.MaxStreams != 10000 ||
+		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
+		t.Fatalf("unexpected limit defaults: %+v", c)
+	}
 	if c.KeyFile != filepath.Join("./data", "token-key.pem") {
 		t.Fatalf("KeyFile = %q", c.KeyFile)
 	}
@@ -70,5 +74,43 @@ func TestBadEnvValue(t *testing.T) {
 	_, err := Load(nil, envOf(map[string]string{"SQLITE_SERVER_ADMIN_TOKEN": tok, "SQLITE_SERVER_IDLE_TIMEOUT": "x"}))
 	if err == nil {
 		t.Fatal("bad duration accepted")
+	}
+}
+
+func TestLimitFlags(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--max-concurrent-per-db", "3", "--max-streams-per-db", "4",
+		"--max-streams", "5", "--read-timeout", "7s", "--http-idle-timeout", "9s"},
+		envOf(map[string]string{"SQLITE_SERVER_MAX_CONCURRENT_PER_DB": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxConcurrentPerDB != 3 || c.MaxStreamsPerDB != 4 || c.MaxStreams != 5 ||
+		c.ReadTimeout != 7*time.Second || c.HTTPIdleTimeout != 9*time.Second {
+		t.Fatalf("%+v", c)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_MAX_CONCURRENT_PER_DB": "2"}))
+	if err != nil || c.MaxConcurrentPerDB != 2 {
+		t.Fatalf("env: %v %+v", err, c)
+	}
+}
+
+func TestRejectsNonPositive(t *testing.T) {
+	for _, flag := range []string{
+		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout",
+	} {
+		for _, v := range []string{"0s", "-1s"} {
+			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
+				t.Errorf("%s=%s accepted", flag, v)
+			}
+		}
+	}
+	for _, flag := range []string{
+		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
+	} {
+		for _, v := range []string{"0", "-1"} {
+			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
+				t.Errorf("%s=%s accepted", flag, v)
+			}
+		}
 	}
 }
