@@ -1,0 +1,394 @@
+// Package dbmanager opens databases lazily and closes them when idle.
+package dbmanager
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+)
+
+var (
+	ErrClosed   = errors.New("database manager closed")
+	ErrReleased = errors.New("database handle released")
+)
+
+const (
+	defaultIdleTimeout = 60 * time.Second
+	defaultMaxOpen     = 10000
+)
+
+type Options struct {
+	// IdleTimeout is how long an unreferenced database stays open. Default 60s.
+	IdleTimeout time.Duration
+	// MaxOpen is a soft limit on open databases. When reached, the least
+	// recently used unreferenced database is closed to make room. Referenced
+	// databases are never closed, so the limit can be exceeded if all open
+	// databases are in use. Default 10000.
+	MaxOpen int
+}
+
+type entry struct {
+	id       string
+	db       engine.DB
+	refs     int
+	lastUsed time.Time
+	removed  bool          // close as soon as refs reaches 0; not reusable
+	closing  bool          // detached; engine close in progress or done
+	elem     *list.Element // in Manager.idle iff ready and refs == 0 and not removed
+	ready    chan struct{} // closed when the open attempt finishes
+	err      error         // open error, valid after ready is closed
+	closed   chan struct{} // closed after the entry's db has been closed
+}
+
+// Manager holds open databases. All open/close decisions happen under mu, and
+// a DB is closed only when no Handle references it, so engine.DB.Connect is
+// never called on a closed DB.
+type Manager struct {
+	eng     engine.Engine
+	dataDir string
+	idleTO  time.Duration
+	maxOpen int
+
+	mu      sync.Mutex
+	entries map[string]*entry
+	idle    *list.List // unreferenced entries; front is most recently used
+	closed  bool
+
+	stop chan struct{}
+	done chan struct{}
+}
+
+func New(e engine.Engine, dataDir string, o Options) *Manager {
+	if o.IdleTimeout <= 0 {
+		o.IdleTimeout = defaultIdleTimeout
+	}
+	if o.MaxOpen <= 0 {
+		o.MaxOpen = defaultMaxOpen
+	}
+	m := &Manager{
+		eng:     e,
+		dataDir: dataDir,
+		idleTO:  o.IdleTimeout,
+		maxOpen: o.MaxOpen,
+		entries: map[string]*entry{},
+		idle:    list.New(),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	go m.janitor()
+	return m
+}
+
+// Handle is a reference to an open database. Release it when done.
+type Handle struct {
+	m *Manager
+	e *entry
+
+	mu       sync.RWMutex
+	released bool
+}
+
+// Acquire returns a handle to database id, opening it if needed. If the
+// database is already open, it is reused and opts is ignored (options derive
+// from the same metadata record, so they are expected to match).
+func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
+	if !meta.ValidID(id) {
+		return nil, meta.ErrInvalidID
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, ErrClosed
+		}
+		e := m.entries[id]
+		if e == nil {
+			return m.openNew(ctx, id, opts) // returns with mu released
+		}
+		if e.removed {
+			closed := e.closed
+			m.mu.Unlock()
+			select {
+			case <-closed:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		e.refs++
+		m.unlistIdle(e)
+		ready := e.ready
+		m.mu.Unlock()
+
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			m.release(e)
+			return nil, ctx.Err()
+		}
+		if e.err != nil {
+			m.release(e)
+			return nil, e.err
+		}
+		return &Handle{m: m, e: e}, nil
+	}
+}
+
+// openNew is called with m.mu held and releases it.
+func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
+	e := &entry{
+		id:     id,
+		refs:   1,
+		ready:  make(chan struct{}),
+		closed: make(chan struct{}),
+	}
+	m.entries[id] = e
+	evicted := m.evictLocked(len(m.entries) - m.maxOpen)
+	m.mu.Unlock()
+	m.finishAll(evicted)
+
+	db, err := m.open(id, opts)
+
+	m.mu.Lock()
+	e.err = err
+	e.db = db
+	if err != nil {
+		delete(m.entries, id)
+		close(e.closed)
+	}
+	close(e.ready)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &Handle{m: m, e: e}, nil
+}
+
+func (m *Manager) open(id string, opts engine.OpenOptions) (engine.DB, error) {
+	dir := filepath.Join(m.dataDir, "dbs", id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+	return m.eng.Open(filepath.Join(dir, "data.db"), opts)
+}
+
+// pendingClose is an entry detached for closing. The entry stays in the map
+// (marked removed) until the engine close finishes, so no one reopens the
+// same path meanwhile.
+type pendingClose struct {
+	e  *entry
+	db engine.DB
+}
+
+// detachLocked marks an unreferenced, ready entry as closing. The caller must
+// call finish on the result after releasing m.mu.
+func (m *Manager) detachLocked(e *entry) pendingClose {
+	m.unlistIdle(e)
+	e.removed = true
+	e.closing = true
+	db := e.db
+	e.db = nil
+	return pendingClose{e: e, db: db}
+}
+
+// finish closes the engine DB outside the lock, then forgets the entry.
+func (m *Manager) finish(p pendingClose) {
+	if p.db != nil {
+		if err := p.db.Close(); err != nil {
+			slog.Error("close database", "id", p.e.id, "error", err)
+		}
+	}
+	m.mu.Lock()
+	if m.entries[p.e.id] == p.e {
+		delete(m.entries, p.e.id)
+	}
+	m.mu.Unlock()
+	close(p.e.closed)
+}
+
+func (m *Manager) finishAll(ps []pendingClose) {
+	for _, p := range ps {
+		m.finish(p)
+	}
+}
+
+// evictLocked detaches up to n least recently used unreferenced databases.
+func (m *Manager) evictLocked(n int) []pendingClose {
+	var out []pendingClose
+	for ; n > 0; n-- {
+		back := m.idle.Back()
+		if back == nil {
+			break
+		}
+		out = append(out, m.detachLocked(back.Value.(*entry)))
+	}
+	return out
+}
+
+func (m *Manager) unlistIdle(e *entry) {
+	if e.elem != nil {
+		m.idle.Remove(e.elem)
+		e.elem = nil
+	}
+}
+
+func (m *Manager) release(e *entry) {
+	m.mu.Lock()
+	e.refs--
+	if e.refs > 0 || e.err != nil || e.closing {
+		m.mu.Unlock()
+		return
+	}
+	select {
+	case <-e.ready:
+	default:
+		// Another goroutine is still opening; it holds its own reference,
+		// so refs cannot be 0 here.
+		m.mu.Unlock()
+		return
+	}
+	if e.removed {
+		p := m.detachLocked(e)
+		m.mu.Unlock()
+		m.finish(p)
+		return
+	}
+	e.lastUsed = time.Now()
+	e.elem = m.idle.PushFront(e)
+	m.mu.Unlock()
+}
+
+// Connect opens a connection. It fails if the handle was released.
+func (h *Handle) Connect() (engine.Conn, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.released {
+		return nil, ErrReleased
+	}
+	return h.e.db.Connect()
+}
+
+// Release drops the handle's reference. It is safe to call more than once.
+// Connections obtained from the handle must be closed before Release.
+func (h *Handle) Release() {
+	h.mu.Lock()
+	if h.released {
+		h.mu.Unlock()
+		return
+	}
+	h.released = true
+	h.mu.Unlock()
+	h.m.release(h.e)
+}
+
+// Remove closes the database once its last handle is released; a later
+// Acquire opens it again. It does not delete any files.
+func (m *Manager) Remove(id string) error {
+	if !meta.ValidID(id) {
+		return meta.ErrInvalidID
+	}
+	m.mu.Lock()
+	e := m.entries[id]
+	if e == nil || e.closing {
+		m.mu.Unlock()
+		return nil
+	}
+	e.removed = true
+	if e.refs > 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	p := m.detachLocked(e)
+	m.mu.Unlock()
+	m.finish(p)
+	return nil
+}
+
+// OpenCount returns the number of databases currently open or opening.
+func (m *Manager) OpenCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, e := range m.entries {
+		if !e.removed || e.db != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// Close stops the janitor and closes all unreferenced databases. Databases
+// with outstanding handles close when their last handle is released.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		<-m.done
+		return nil
+	}
+	m.closed = true
+	close(m.stop)
+	var pending []pendingClose
+	var inflight []chan struct{}
+	for _, e := range m.entries {
+		switch {
+		case e.closing:
+			inflight = append(inflight, e.closed)
+		case e.refs == 0:
+			pending = append(pending, m.detachLocked(e))
+		default:
+			e.removed = true
+		}
+	}
+	m.mu.Unlock()
+	m.finishAll(pending)
+	for _, c := range inflight {
+		<-c
+	}
+	<-m.done
+	return nil
+}
+
+func (m *Manager) janitor() {
+	defer close(m.done)
+	interval := m.idleTO / 4
+	if interval < 5*time.Millisecond {
+		interval = 5 * time.Millisecond
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case now := <-t.C:
+			var pending []pendingClose
+			m.mu.Lock()
+			for {
+				back := m.idle.Back()
+				if back == nil {
+					break
+				}
+				e := back.Value.(*entry)
+				if now.Sub(e.lastUsed) < m.idleTO {
+					break
+				}
+				pending = append(pending, m.detachLocked(e))
+			}
+			m.mu.Unlock()
+			m.finishAll(pending)
+		}
+	}
+}

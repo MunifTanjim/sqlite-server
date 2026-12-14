@@ -1,0 +1,734 @@
+package dbmanager
+
+import (
+	"context"
+	"errors"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+)
+
+type fakeEngine struct {
+	mu      sync.Mutex
+	opens   map[string]int
+	closes  map[string]int
+	live    map[string]int
+	openErr error
+	maxLive int
+
+	gate    chan struct{} // if set, Open blocks until it is closed
+	entered chan struct{} // if set, receives one value per blocked Open
+	faults  []string
+}
+
+func (f *fakeEngine) fault(msg string) {
+	f.mu.Lock()
+	f.faults = append(f.faults, msg)
+	f.mu.Unlock()
+}
+
+func (f *fakeEngine) checkFaults(t *testing.T) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.faults) > 0 {
+		t.Fatalf("engine faults: %v", f.faults)
+	}
+	if f.maxLive > 1 {
+		t.Fatalf("same path live concurrently: %d", f.maxLive)
+	}
+}
+
+func newFake() *fakeEngine {
+	return &fakeEngine{opens: map[string]int{}, closes: map[string]int{}, live: map[string]int{}}
+}
+
+func (f *fakeEngine) Open(path string, _ engine.OpenOptions) (engine.DB, error) {
+	if f.gate != nil {
+		f.entered <- struct{}{}
+		<-f.gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
+	f.opens[path]++
+	f.live[path]++
+	if f.live[path] > f.maxLive {
+		f.maxLive = f.live[path]
+	}
+	return &fakeDB{f: f, path: path}, nil
+}
+
+func (f *fakeEngine) counts(path string) (opens, closes int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opens[path], f.closes[path]
+}
+
+type fakeDB struct {
+	f      *fakeEngine
+	path   string
+	closed atomic.Bool
+}
+
+func (d *fakeDB) Connect() (engine.Conn, error) {
+	if d.closed.Load() {
+		d.f.fault("Connect on closed DB")
+	}
+	return nil, nil
+}
+
+func (d *fakeDB) Close() error {
+	if !d.closed.CompareAndSwap(false, true) {
+		d.f.fault("double close")
+		return nil
+	}
+	d.f.mu.Lock()
+	d.f.closes[d.path]++
+	d.f.live[d.path]--
+	d.f.mu.Unlock()
+	return nil
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func newMgr(t *testing.T, f *fakeEngine, o Options) (*Manager, string) {
+	t.Helper()
+	dir := t.TempDir()
+	m := New(f, dir, o)
+	t.Cleanup(func() { m.Close() })
+	return m, dir
+}
+
+func dbPath(dir, id string) string { return filepath.Join(dir, "dbs", id, "data.db") }
+
+func TestConcurrentAcquireOpensOnce(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: 50 * time.Millisecond})
+	var wg sync.WaitGroup
+	handles := make([]*Handle, 100)
+	for i := range handles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			handles[i] = h
+		}()
+	}
+	wg.Wait()
+	if o, _ := f.counts(dbPath(dir, "a")); o != 1 {
+		t.Fatalf("opens = %d, want 1", o)
+	}
+	if m.OpenCount() != 1 {
+		t.Fatalf("OpenCount = %d", m.OpenCount())
+	}
+	for _, h := range handles {
+		h.Release()
+	}
+	eventually(t, "idle close", func() bool { _, c := f.counts(dbPath(dir, "a")); return c == 1 })
+	eventually(t, "OpenCount 0", func() bool { return m.OpenCount() == 0 })
+}
+
+func TestDirectoryCreated0700(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{})
+	h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	st, err := os.Stat(filepath.Dir(dbPath(dir, "a")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o700 {
+		t.Fatalf("perm = %v", st.Mode().Perm())
+	}
+}
+
+func TestReferencedNotClosedByIdle(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: 20 * time.Millisecond})
+	h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("referenced db closed by idle")
+	}
+	if _, err := h.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	eventually(t, "idle close", func() bool { _, c := f.counts(dbPath(dir, "a")); return c == 1 })
+}
+
+func TestLRUEviction(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour, MaxOpen: 2})
+	ctx := context.Background()
+	acq := func(id string) *Handle {
+		h, err := m.Acquire(ctx, id, engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	a, b := acq("a"), acq("b")
+	a.Release()
+	b.Release() // a is least recently used
+	c := acq("c")
+	defer c.Release()
+	if _, cl := f.counts(dbPath(dir, "a")); cl != 1 {
+		t.Fatal("a not evicted")
+	}
+	if _, cl := f.counts(dbPath(dir, "b")); cl != 0 {
+		t.Fatal("b evicted")
+	}
+	if m.OpenCount() != 2 {
+		t.Fatalf("OpenCount = %d", m.OpenCount())
+	}
+}
+
+func TestReferencedNotEvicted(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour, MaxOpen: 2})
+	ctx := context.Background()
+	a, _ := m.Acquire(ctx, "a", engine.OpenOptions{})
+	b, _ := m.Acquire(ctx, "b", engine.OpenOptions{})
+	c, err := m.Acquire(ctx, "c", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if _, cl := f.counts(dbPath(dir, id)); cl != 0 {
+			t.Fatalf("%s closed while referenced", id)
+		}
+	}
+	a.Release()
+	b.Release()
+	c.Release()
+}
+
+func TestRemoveWhileReferenced(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	h, _ := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err := m.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("closed while referenced")
+	}
+	h.Release()
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatal("not closed after last release")
+	}
+	h2, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.Release()
+	if o, _ := f.counts(dbPath(dir, "a")); o != 2 {
+		t.Fatalf("opens = %d, want 2", o)
+	}
+}
+
+func TestRemoveUnreferencedAndUnknown(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	h, _ := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	h.Release()
+	if err := m.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatal("not closed")
+	}
+	if err := m.Remove("nope"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Remove("../x"); !errors.Is(err, meta.ErrInvalidID) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAcquireWaitsForRemovedToClose(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	h, _ := m.Acquire(ctx, "a", engine.OpenOptions{})
+	m.Remove("a")
+	type result struct {
+		h   *Handle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h2, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+		done <- result{h2, err}
+	}()
+	// The second Acquire must stay blocked while the first handle is held.
+	select {
+	case <-done:
+		t.Fatal("Acquire returned before removed db closed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.Release()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		r.h.Release()
+	case <-time.After(5 * time.Second):
+		t.Fatal("Acquire did not unblock")
+	}
+	f.checkFaults(t)
+}
+
+func TestInvalidID(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{})
+	_, err := m.Acquire(context.Background(), "../x", engine.OpenOptions{})
+	if !errors.Is(err, meta.ErrInvalidID) {
+		t.Fatalf("err = %v", err)
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 0 {
+		t.Fatalf("created %v", ents)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "..", "x")); err == nil {
+		t.Fatal("escaped")
+	}
+}
+
+func TestOpenErrorNotCached(t *testing.T) {
+	f := newFake()
+	f.openErr = errors.New("boom")
+	m, _ := newMgr(t, f, Options{})
+	if _, err := m.Acquire(context.Background(), "a", engine.OpenOptions{}); err == nil {
+		t.Fatal("expected error")
+	}
+	if m.OpenCount() != 0 {
+		t.Fatal("failed open cached")
+	}
+	f.mu.Lock()
+	f.openErr = nil
+	f.mu.Unlock()
+	h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+}
+
+func TestHandleAfterRelease(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	h, _ := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	h.Release()
+	h.Release() // idempotent
+	if _, err := h.Connect(); !errors.Is(err, ErrReleased) {
+		t.Fatalf("err = %v", err)
+	}
+	h2, _ := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	h2.Release()
+}
+
+func TestManagerClose(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	m := New(f, dir, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	a, _ := m.Acquire(ctx, "a", engine.OpenOptions{})
+	b, _ := m.Acquire(ctx, "b", engine.OpenOptions{})
+	b.Release()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, c := f.counts(dbPath(dir, "b")); c != 1 {
+		t.Fatal("b not closed")
+	}
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("a closed while referenced")
+	}
+	a.Release()
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatal("a not closed on release")
+	}
+	if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAcquireContextCanceled(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRealEnginePersistence(t *testing.T) {
+	m := New(turso.New(), t.TempDir(), Options{IdleTimeout: time.Hour})
+	defer m.Close()
+	ctx := context.Background()
+	h, err := m.Acquire(ctx, "real", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := h.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"CREATE TABLE t(x)", "INSERT INTO t VALUES (42)"} {
+		if _, err := c.Execute(ctx, engine.Stmt{SQL: q}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Close()
+	h.Release()
+	if err := m.Remove("real"); err != nil {
+		t.Fatal(err)
+	}
+	if m.OpenCount() != 0 {
+		t.Fatal("still open")
+	}
+
+	h, err = m.Acquire(ctx, "real", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	c, err = h.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	sink := &collect{}
+	if _, err := c.Execute(ctx, engine.Stmt{SQL: "SELECT x FROM t", WantRows: true}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.rows) != 1 || sink.rows[0][0].Int != 42 {
+		t.Fatalf("rows = %+v", sink.rows)
+	}
+}
+
+type collect struct{ rows [][]engine.Value }
+
+func (c *collect) Begin([]engine.Col) error { return nil }
+func (c *collect) Row(r []engine.Value) error {
+	c.rows = append(c.rows, append([]engine.Value(nil), r...))
+	return nil
+}
+
+func newGated() *fakeEngine {
+	f := newFake()
+	f.gate = make(chan struct{})
+	f.entered = make(chan struct{}, 1000)
+	return f
+}
+
+func waitEntered(t *testing.T, f *fakeEngine) {
+	t.Helper()
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open not entered")
+	}
+}
+
+type acqResult struct {
+	h   *Handle
+	err error
+}
+
+func acquireAsync(m *Manager, ctx context.Context, id string) chan acqResult {
+	ch := make(chan acqResult, 1)
+	go func() {
+		h, err := m.Acquire(ctx, id, engine.OpenOptions{})
+		ch <- acqResult{h, err}
+	}()
+	return ch
+}
+
+func waitResult(t *testing.T, ch chan acqResult) acqResult {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("Acquire did not return")
+		return acqResult{}
+	}
+}
+
+// waitRefs polls until the entry for id has n references.
+func waitRefs(t *testing.T, m *Manager, id string, n int) {
+	t.Helper()
+	eventually(t, "refs", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		e := m.entries[id]
+		return e != nil && e.refs == n
+	})
+}
+
+func TestInflightOpenWaitersShareDB(t *testing.T) {
+	f := newGated()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	first := acquireAsync(m, ctx, "a")
+	waitEntered(t, f)
+	var chs []chan acqResult
+	for i := 0; i < 5; i++ {
+		chs = append(chs, acquireAsync(m, ctx, "a"))
+	}
+	waitRefs(t, m, "a", 6)
+	close(f.gate)
+	r0 := waitResult(t, first)
+	if r0.err != nil {
+		t.Fatal(r0.err)
+	}
+	hs := []*Handle{r0.h}
+	for _, ch := range chs {
+		r := waitResult(t, ch)
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.h.e.db != r0.h.e.db {
+			t.Fatal("waiter got a different DB")
+		}
+		hs = append(hs, r.h)
+	}
+	if o, _ := f.counts(dbPath(dir, "a")); o != 1 {
+		t.Fatalf("opens = %d", o)
+	}
+	for _, h := range hs {
+		h.Release()
+	}
+	f.checkFaults(t)
+}
+
+func TestCtxCancelWhileWaitingOnOpen(t *testing.T) {
+	f := newGated()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	first := acquireAsync(m, context.Background(), "a")
+	waitEntered(t, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	w := acquireAsync(m, ctx, "a")
+	waitRefs(t, m, "a", 2)
+	cancel()
+	if r := waitResult(t, w); !errors.Is(r.err, context.Canceled) || r.h != nil {
+		t.Fatalf("got %+v", r)
+	}
+	waitRefs(t, m, "a", 1)
+	close(f.gate)
+	r := waitResult(t, first)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	waitRefs(t, m, "a", 1)
+	r.h.Release()
+	m.mu.Lock()
+	e := m.entries["a"]
+	ok := e.refs == 0 && e.elem != nil
+	m.mu.Unlock()
+	if !ok {
+		t.Fatal("entry not idle with zero refs")
+	}
+	f.checkFaults(t)
+}
+
+func TestOpenFailureWithWaiters(t *testing.T) {
+	f := newGated()
+	f.openErr = errors.New("boom")
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	first := acquireAsync(m, ctx, "a")
+	waitEntered(t, f)
+	var chs []chan acqResult
+	for i := 0; i < 4; i++ {
+		chs = append(chs, acquireAsync(m, ctx, "a"))
+	}
+	waitRefs(t, m, "a", 5)
+	close(f.gate)
+	for _, ch := range append(chs, first) {
+		if r := waitResult(t, ch); r.err == nil || r.h != nil {
+			t.Fatalf("got %+v", r)
+		}
+	}
+	if m.OpenCount() != 0 {
+		t.Fatal("failed entry remains")
+	}
+	f.mu.Lock()
+	f.openErr = nil
+	f.mu.Unlock()
+	r := waitResult(t, acquireAsync(m, ctx, "a"))
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	r.h.Release()
+}
+
+func TestRemoveDuringOpen(t *testing.T) {
+	f := newGated()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	first := acquireAsync(m, context.Background(), "a")
+	waitEntered(t, f)
+	if err := m.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	close(f.gate)
+	r := waitResult(t, first)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if _, err := r.h.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("closed while referenced")
+	}
+	r.h.Release()
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatal("not closed after release")
+	}
+	f.checkFaults(t)
+}
+
+func TestManagerCloseDuringOpen(t *testing.T) {
+	f := newGated()
+	dir := t.TempDir()
+	m := New(f, dir, Options{IdleTimeout: time.Hour})
+	first := acquireAsync(m, context.Background(), "a")
+	waitEntered(t, f)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(f.gate)
+	r := waitResult(t, first)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("closed while referenced")
+	}
+	r.h.Release()
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatal("not closed after release")
+	}
+	f.checkFaults(t)
+}
+
+func TestAcquireRacingClose(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		f := newFake()
+		m := New(f, t.TempDir(), Options{IdleTimeout: time.Hour})
+		var wg sync.WaitGroup
+		for j := 0; j < 8; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+				if err != nil {
+					if !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+					return
+				}
+				if _, err := h.Connect(); err != nil {
+					t.Error(err)
+				}
+				h.Release()
+			}()
+		}
+		m.Close()
+		wg.Wait()
+		f.mu.Lock()
+		live := f.live
+		f.mu.Unlock()
+		for p, n := range live {
+			if n != 0 {
+				t.Fatalf("%s still live: %d", p, n)
+			}
+		}
+		f.checkFaults(t)
+	}
+}
+
+func TestStress(t *testing.T) {
+	f := newFake()
+	m := New(f, t.TempDir(), Options{IdleTimeout: 2 * time.Millisecond, MaxOpen: 2})
+	ids := []string{"a", "b", "c", "d", "e"}
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(seed))
+			for i := 0; i < 400; i++ {
+				id := ids[rng.Intn(len(ids))]
+				switch rng.Intn(6) {
+				case 0:
+					m.Remove(id)
+				default:
+					h, err := m.Acquire(context.Background(), id, engine.OpenOptions{})
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if _, err := h.Connect(); err != nil {
+						t.Error(err)
+					}
+					if rng.Intn(3) == 0 {
+						time.Sleep(time.Duration(rng.Intn(3)) * time.Millisecond)
+					}
+					h.Release()
+				}
+			}
+		}(int64(g))
+	}
+	wg.Wait()
+	m.Close()
+	f.checkFaults(t)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for p, n := range f.live {
+		if n != 0 {
+			t.Fatalf("%s still live: %d", p, n)
+		}
+	}
+}
