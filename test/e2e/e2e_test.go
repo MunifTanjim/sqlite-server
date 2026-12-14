@@ -11,10 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,7 +251,18 @@ func TestNodeClients(t *testing.T) {
 	e.createDB(t, "nodedb", 1<<30)
 	rw := e.token(t, "nodedb", "rw")
 	ro := e.token(t, "nodedb", "ro")
-	_, port, _ := net.SplitHostPort(e.client)
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	target, _ := url.Parse("http://" + e.client)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.Method+" "+r.URL.Path] = true
+		mu.Unlock()
+		proxy.ServeHTTP(w, r)
+	}))
+	defer front.Close()
+	_, port, _ := net.SplitHostPort(front.Listener.Addr().String())
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -261,5 +276,13 @@ func TestNodeClients(t *testing.T) {
 	t.Logf("node output:\n%s", out)
 	if err != nil {
 		t.Fatalf("node compat: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// @libsql/client uses v2; @tursodatabase/serverless uses v3.
+	for _, want := range []string{"POST /db/nodedb/v2/pipeline", "POST /db/nodedb/v3/pipeline", "POST /db/nodedb/v3/cursor"} {
+		if !seen[want] {
+			t.Errorf("no %q request seen; got %v", want, seen)
+		}
 	}
 }

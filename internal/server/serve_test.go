@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -51,5 +52,26 @@ func TestServeOnProvidedListeners(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return")
+	}
+}
+
+func TestVersionProbeWithoutAuth(t *testing.T) {
+	f := newFixture(t)
+	get := func(path string) int {
+		rec := httptest.NewRecorder()
+		f.s.ClientHandler().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec.Code
+	}
+	for _, p := range []string{"/db/unknown/v3", "/db/unknown/v2"} {
+		if c := get(p); c != 200 {
+			t.Fatalf("GET %s: status %d", p, c)
+		}
+	}
+	if c := get("/db/unknown/v3-protobuf"); c != 401 {
+		t.Fatalf("v3-protobuf: status %d", c)
+	}
+	f.createDB("abc")
+	if rec := f.post("/db/abc/v3/pipeline", ""); rec.Code != 401 {
+		t.Fatalf("pipeline without token: status %d", rec.Code)
 	}
 }

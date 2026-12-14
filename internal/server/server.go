@@ -139,6 +139,11 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	// Hrana clients probe GET /v2 and /v3 without credentials to pick a protocol version.
+	if r.Method == http.MethodGet && (rest == "/v2" || rest == "/v3") {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	tok, ok := bearerToken(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "missing bearer token")
