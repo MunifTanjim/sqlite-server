@@ -1,0 +1,193 @@
+// Package policy rejects statements that could escape a tenant's database or
+// change engine modes. It must be applied to every statement before it
+// reaches the engine.
+package policy
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+)
+
+// readPragmas may be used in read form. argPragmas is the subset that also
+// accepts an argument in call form without changing state.
+var readPragmas = setOf(
+	"table_info", "table_xinfo", "table_list", "index_list", "index_info",
+	"index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check",
+	"quick_check", "user_version", "schema_version", "page_count", "page_size",
+	"freelist_count", "data_version", "foreign_keys", "defer_foreign_keys",
+	"function_list", "pragma_list",
+)
+
+var argPragmas = setOf(
+	"table_info", "table_xinfo", "table_list", "index_list", "index_info",
+	"index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check",
+	"quick_check",
+)
+
+// readFormOnly pragmas may be read but never assigned or called with a value.
+var readFormOnly = setOf(
+	"journal_mode", "synchronous", "busy_timeout", "cache_size", "encoding", "auto_vacuum",
+)
+
+// writePragmas may be assigned when the stream is not read-only.
+var writePragmas = setOf("foreign_keys", "defer_foreign_keys", "user_version")
+
+// pragmaFuncs are the pragma_<name> table-valued functions allowed in queries.
+// Pragmas that can be assigned or that take a value argument are excluded.
+var pragmaFuncs = func() map[string]bool {
+	m := map[string]bool{}
+	for k := range readPragmas {
+		if !writePragmas[k] && k != "page_size" && k != "schema_version" {
+			m[k] = true
+		}
+	}
+	return m
+}()
+
+func setOf(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+func blocked(format string, args ...any) error {
+	return &engine.Error{Code: "BLOCKED", Message: fmt.Sprintf(format, args...)}
+}
+
+// Check validates the text of a single statement.
+func Check(sql string, readOnly bool) error {
+	if err := scanAll(sql); err != nil {
+		return err
+	}
+	l := &lexer{s: sql}
+	t := l.next()
+	for t.isPunct(";") {
+		t = l.next()
+	}
+	if t.kind == tokWord && t.text == "explain" {
+		t = l.next()
+		if t.kind == tokWord && t.text == "query" {
+			if p := l.next(); p.kind == tokWord && p.text == "plan" {
+				t = l.next()
+			} else {
+				return blocked("statement blocked: malformed EXPLAIN")
+			}
+		}
+	}
+
+	if t.kind == tokWord || t.kind == tokQuoted {
+		switch strings.ToLower(t.text) {
+		case "vacuum", "attach", "detach":
+			return blocked("%s is not allowed", strings.ToUpper(t.text))
+		case "pragma":
+			if t.kind == tokWord {
+				return checkPragma(l, readOnly)
+			}
+		}
+	}
+	return nil
+}
+
+// scanAll walks every token of the text. It rejects any content after a
+// top-level ';' (so only one statement is accepted) and pragma_<name>
+// table-valued functions outside the allowlist.
+//
+// CREATE [TEMP] TRIGGER bodies contain ';' and cannot be split reliably
+// without a full parser (BEGIN/END can be identifiers). For triggers, any
+// VACUUM/ATTACH/DETACH/PRAGMA word is rejected (none is legal in a trigger
+// body) and the text must end with "; END" plus an optional ';'.
+func scanAll(sql string) error {
+	l := &lexer{s: sql}
+	var head []string
+	seenStmt, afterSemi := false, false
+	// last significant tokens, oldest first
+	var tail [3]token
+	for t := l.next(); t.kind != tokEOF; t = l.next() {
+		trigger := isTrigger(head)
+		if t.isPunct(";") {
+			if seenStmt && !trigger {
+				afterSemi = true
+			}
+		} else {
+			if afterSemi {
+				return blocked("multiple statements are not allowed")
+			}
+			seenStmt = true
+			if t.kind == tokWord && len(head) < 3 {
+				head = append(head, t.text)
+			}
+			if trigger && (t.kind == tokWord || t.kind == tokQuoted) {
+				switch strings.ToLower(t.text) {
+				case "vacuum", "attach", "detach", "pragma":
+					return blocked("%s is not allowed in a trigger", strings.ToUpper(t.text))
+				}
+			}
+			if t.isName() && strings.HasPrefix(strings.ToLower(t.text), "pragma_") {
+				name := strings.ToLower(t.text)[len("pragma_"):]
+				if !pragmaFuncs[name] {
+					return blocked("pragma function %q is not allowed", t.text)
+				}
+			}
+		}
+		tail[0], tail[1], tail[2] = tail[1], tail[2], t
+	}
+	if isTrigger(head) {
+		isEnd := func(t token) bool { return t.kind == tokWord && t.text == "end" }
+		ok := (isEnd(tail[2]) && tail[1].isPunct(";")) ||
+			(tail[2].isPunct(";") && isEnd(tail[1]) && tail[0].isPunct(";"))
+		if !ok {
+			return blocked("multiple statements are not allowed")
+		}
+	}
+	return nil
+}
+
+func isTrigger(head []string) bool {
+	if len(head) < 2 || head[0] != "create" {
+		return false
+	}
+	if head[1] == "trigger" {
+		return true
+	}
+	return len(head) == 3 && (head[1] == "temp" || head[1] == "temporary") && head[2] == "trigger"
+}
+
+func checkPragma(l *lexer, readOnly bool) error {
+	name := l.next()
+	if !name.isName() {
+		return blocked("PRAGMA blocked: cannot identify pragma name")
+	}
+	nxt := l.next()
+	if nxt.isPunct(".") {
+		name = l.next()
+		if !name.isName() {
+			return blocked("PRAGMA blocked: cannot identify pragma name")
+		}
+		nxt = l.next()
+	}
+	pragma := strings.ToLower(name.text)
+
+	switch {
+	case nxt.kind == tokEOF || nxt.isPunct(";"):
+		if readPragmas[pragma] || readFormOnly[pragma] {
+			return nil
+		}
+		return blocked("PRAGMA %s is not allowed", pragma)
+	case nxt.isPunct("=") || nxt.isPunct("("):
+		if writePragmas[pragma] {
+			if readOnly {
+				return blocked("PRAGMA %s cannot be changed on a read-only stream", pragma)
+			}
+			return nil
+		}
+		if nxt.isPunct("(") && argPragmas[pragma] {
+			return nil
+		}
+		return blocked("PRAGMA %s cannot be set", pragma)
+	}
+	return blocked("PRAGMA %s is not allowed in this form", pragma)
+}

@@ -1,0 +1,141 @@
+package policy
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+)
+
+func TestCheck(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		readOnly bool
+		blocked  bool
+	}{
+		{"vacuum into", "VACUUM INTO '/tmp/x'", false, true},
+		{"vacuum comments", "/*a*/vacuum/**/into 'x'", false, true},
+		{"explain vacuum", "EXPLAIN VACUUM INTO 'x'", false, true},
+		{"explain query plan vacuum", "EXPLAIN QUERY PLAN VACUUM INTO 'x'", false, true},
+		{"bare vacuum", "VACUUM", false, true},
+		{"vacuum newline", "\n\t VACUUM\n\tINTO\t'x'", false, true},
+		{"vacuum after line comment", "-- hi\nVACUUM", false, true},
+		{"vacuum after unterminated-looking nested comment", "/* /* */ VACUUM INTO 'x'", false, true},
+		{"vacuum quoted", `"VACUUM" INTO 'x'`, false, true},
+		{"vacuum leading semicolon", "; VACUUM INTO 'x'", false, true},
+		{"attach", "ATTACH 'x' AS y", false, true},
+		{"attach database", "attach database 'x' as y", false, true},
+		{"detach", "DETACH y", false, true},
+		{"explain attach", "explain attach 'x' as y", false, true},
+
+		{"journal_mode", "PRAGMA journal_mode=delete", false, true},
+		{"schema journal_mode", "PRAGMA main.journal_mode = wal", false, true},
+		{"writable_schema", "pragma WRITABLE_SCHEMA=1", false, true},
+		{"query_only rw", "PRAGMA query_only = 0", false, true},
+		{"query_only ro", "PRAGMA query_only = 0", true, true},
+		{"query_only read", "PRAGMA query_only", true, true},
+		{"mmap_size", "PRAGMA mmap_size=1", false, true},
+		{"quoted journal_mode", `PRAGMA "journal_mode" = delete`, false, true},
+		{"bracket query_only", "PRAGMA [query_only]=0", true, true},
+		{"backtick query_only", "PRAGMA `query_only`=0", true, true},
+		{"string pragma name", "PRAGMA 'query_only'=0", true, true},
+		{"quoted schema", `PRAGMA "main"."journal_mode"=wal`, false, true},
+		{"quoted schema bracket", `PRAGMA [main].[query_only](0)`, true, true},
+		{"tabs newlines pragma", "PRAGMA\n\tquery_only\n=\t0", true, true},
+		{"comment between pragma tokens", "PRAGMA/**/query_only/**/=/**/0", true, true},
+		{"explain pragma", "EXPLAIN PRAGMA journal_mode=wal", false, true},
+		{"explain qp pragma", "explain query plan pragma query_only=0", true, true},
+		{"mixed case", "PrAgMa Query_Only = 0", true, true},
+		{"call form blocked name", "PRAGMA query_only(0)", true, true},
+		{"unknown pragma", "PRAGMA not_a_pragma", false, true},
+		{"pragma no name", "PRAGMA", false, true},
+		{"pragma only schema", "PRAGMA main.", false, true},
+		{"pragma name is number", "PRAGMA 1=2", false, true},
+		{"pragma unterminated quote", `PRAGMA "journal_mode`, false, true},
+		{"pragma unterminated comment name", "PRAGMA /* journal_mode", false, true},
+		{"page_size assignment", "PRAGMA page_size = 8192", false, true},
+		{"page_size call", "PRAGMA page_size(8192)", false, true},
+		{"schema_version assignment", "PRAGMA schema_version = 5", false, true},
+		{"table_info assignment", "PRAGMA table_info = 1", false, true},
+		{"trailing junk after read pragma", "PRAGMA user_version 5", false, true},
+		{"pragma_ function unsafe", "SELECT * FROM pragma_journal_mode('wal')", false, true},
+		{"pragma_ function quoted", `SELECT * FROM "pragma_query_only"`, false, true},
+
+		{"pragma_ string table", "SELECT * FROM 'pragma_journal_mode'", false, true},
+		{"pragma_ string table schema", "SELECT * FROM main.'pragma_journal_mode'", false, true},
+		{"multi select vacuum", "SELECT 1; VACUUM INTO '/x'", false, true},
+		{"multi pragma", "PRAGMA user_version; PRAGMA query_only=0", true, true},
+		{"multi after semicolon only comment ok then stmt", "SELECT 1; /* c */ SELECT 2", false, true},
+		{"journal_mode assign still blocked", "PRAGMA journal_mode=delete", true, true},
+		{"journal_mode call blocked", "PRAGMA journal_mode(delete)", false, true},
+		{"synchronous assign blocked", "PRAGMA synchronous=0", false, true},
+		{"cache_size call blocked", "PRAGMA cache_size(1)", false, true},
+
+		{"journal_mode read", "PRAGMA journal_mode", false, false},
+		{"synchronous read", "PRAGMA synchronous", true, false},
+		{"busy_timeout read", "PRAGMA busy_timeout", true, false},
+		{"cache_size read", "PRAGMA cache_size", true, false},
+		{"encoding read", "PRAGMA encoding", true, false},
+		{"auto_vacuum read", "PRAGMA main.auto_vacuum", true, false},
+		{"trailing semicolon", "SELECT 1;", false, false},
+		{"trailing semicolon comment", "SELECT 1; -- c", false, false},
+		{"semicolon in string", "SELECT ';VACUUM'", false, false},
+		{"semicolon in quoted ident", `SELECT 1 AS "a;b"`, false, false},
+		{"semicolon in comment", "SELECT 1 /* ; x */", false, false},
+		{"trigger body", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (1); UPDATE u SET a = CASE WHEN 1 THEN 2 END; END", false, false},
+		{"trigger body trailing semi", "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;", false, false},
+		{"trigger begin identifier bypass", "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1 AS begin; END; VACUUM INTO 'x'", false, true},
+		{"trigger begin identifier", "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1 AS begin; END;", false, false},
+		{"trigger end column", `CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE y SET "end" = 1; END`, false, false},
+		{"trigger then select", "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END; SELECT 2", false, true},
+		{"trigger then select as end", "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END; SELECT 1 AS end", false, true},
+		{"trigger body pragma", "CREATE TRIGGER t AFTER INSERT ON x BEGIN PRAGMA query_only=0; END", false, true},
+		{"trigger then stmt", "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; VACUUM", false, true},
+		{"table_info", "PRAGMA table_info(t)", false, false},
+		{"table_info ro", "PRAGMA table_info(t)", true, false},
+		{"schema table_info", `PRAGMA "main".table_info("t")`, true, false},
+		{"table_list", "PRAGMA table_list", true, false},
+		{"integrity_check", "PRAGMA integrity_check;", true, false},
+		{"integrity_check arg", "PRAGMA integrity_check(5)", true, false},
+		{"foreign_keys on rw", "PRAGMA foreign_keys = ON", false, false},
+		{"foreign_keys on ro", "PRAGMA foreign_keys = ON", true, true},
+		{"foreign_keys call rw", "PRAGMA foreign_keys(1)", false, false},
+		{"foreign_keys call ro", "PRAGMA foreign_keys(1)", true, true},
+		{"foreign_keys read ro", "PRAGMA foreign_keys", true, false},
+		{"defer_foreign_keys rw", "PRAGMA defer_foreign_keys=1", false, false},
+		{"user_version", "PRAGMA user_version", false, false},
+		{"user_version ro", "PRAGMA user_version", true, false},
+		{"user_version set rw", "PRAGMA user_version = 3", false, false},
+		{"user_version set ro", "PRAGMA user_version = 3", true, true},
+		{"page_count", "PRAGMA page_count", true, false},
+		{"explain table_info", "EXPLAIN PRAGMA table_info(t)", false, false},
+
+		{"select string vacuum", "SELECT 'VACUUM INTO x'", false, false},
+		{"select string comment opener", "SELECT '/*' , 1 -- */", false, false},
+		{"line comment vacuum", "-- VACUUM\nSELECT 1", false, false},
+		{"create table vacuum", "CREATE TABLE vacuum(a)", false, false},
+		{"select", "SELECT 1", true, false},
+		{"insert ro (engine handles)", "INSERT INTO t VALUES (1)", true, false},
+		{"pragma_table_info function", "SELECT * FROM pragma_table_info('t')", true, false},
+		{"empty", "", false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Check(tc.sql, tc.readOnly)
+			if !tc.blocked {
+				if err != nil {
+					t.Fatalf("Check(%q, %v) = %v, want nil", tc.sql, tc.readOnly, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Check(%q, %v) = nil, want BLOCKED", tc.sql, tc.readOnly)
+			}
+			var ee *engine.Error
+			if !errors.As(err, &ee) || ee.Code != "BLOCKED" || ee.Message == "" {
+				t.Fatalf("Check(%q) = %#v, want *engine.Error BLOCKED", tc.sql, err)
+			}
+		})
+	}
+}
