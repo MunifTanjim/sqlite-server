@@ -523,6 +523,9 @@ func mapError(err error) error {
 	}
 	native := nativeMessage(msg, ffi.ErrGeneric)
 	switch {
+	// Turso reports writes under PRAGMA query_only as a parse error.
+	case strings.Contains(native, "in query_only mode"):
+		return &engine.Error{Code: "SQLITE_READONLY", Message: strings.TrimPrefix(native, "Parse error: ")}
 	case strings.HasPrefix(native, "Parse error"), strings.Contains(native, "syntax error"):
 		return &engine.Error{Code: "SQL_PARSE_ERROR", Message: native}
 	case strings.Contains(strings.ToLower(native), "datatype mismatch"):

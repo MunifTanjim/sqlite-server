@@ -96,6 +96,15 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("QueryOnlyWriteIsReadonly", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE q(a)")
+		exec(t, c, "PRAGMA query_only = 1")
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO q VALUES (1)"}, &collector{})
+		wantCode(t, err, "SQLITE_READONLY", "")
+	})
+
 	t.Run("RoundTripValues", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
