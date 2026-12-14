@@ -2,3 +2,4 @@
 *.db
 *.db-wal
 /tmp
+test/e2e/node/node_modules

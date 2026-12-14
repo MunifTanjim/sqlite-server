@@ -1,0 +1,265 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	_ "github.com/tursodatabase/libsql-client-go/libsql"
+
+	"github.com/MunifTanjim/sqlite-server/internal/config"
+	"github.com/MunifTanjim/sqlite-server/internal/server"
+)
+
+const adminToken = "e2e-admin-token-0123456789abcdef0123456789"
+
+type env struct {
+	client string // host:port
+	admin  string
+}
+
+func startServer(t *testing.T) *env {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := server.New(config.Config{
+		Listen:           "127.0.0.1:0",
+		AdminListen:      "127.0.0.1:0",
+		DataDir:          dir,
+		AdminToken:       adminToken,
+		KeyFile:          filepath.Join(dir, "token-key.pem"),
+		IdleTimeout:      time.Minute,
+		StreamTimeout:    10 * time.Second,
+		ShutdownTimeout:  5 * time.Second,
+		MaxRequestBytes:  10 << 20,
+		MaxResponseBytes: 10 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, cl, al) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	return &env{client: cl.Addr().String(), admin: al.Addr().String()}
+}
+
+func (e *env) adminPost(t *testing.T, path string, body any) map[string]any {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", "http://"+e.admin+path, bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 201 {
+		t.Fatalf("POST %s: status %d: %v", path, resp.StatusCode, out)
+	}
+	return out
+}
+
+func (e *env) createDB(t *testing.T, id string, maxSize int64) {
+	t.Helper()
+	e.adminPost(t, "/v1/databases", map[string]any{"id": id, "tenant_id": "t1", "max_size_bytes": maxSize})
+}
+
+func (e *env) token(t *testing.T, db, access string) string {
+	t.Helper()
+	out := e.adminPost(t, "/v1/tokens", map[string]any{"database_id": db, "access": access, "expires_in_seconds": 3600})
+	return out["token"].(string)
+}
+
+func (e *env) open(t *testing.T, db, token string) *sql.DB {
+	t.Helper()
+	d, err := sql.Open("libsql", fmt.Sprintf("http://%s/db/%s?authToken=%s", e.client, db, token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+func count(t *testing.T, d *sql.DB, q string) int {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(q).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return n
+}
+
+func TestGoClient(t *testing.T) {
+	e := startServer(t)
+	e.createDB(t, "godb", 1<<30)
+	e.createDB(t, "other", 1<<30)
+	rw := e.token(t, "godb", "rw")
+	ro := e.token(t, "godb", "ro")
+	otherTok := e.token(t, "other", "rw")
+	d := e.open(t, "godb", rw)
+	ctx := context.Background()
+
+	t.Run("basic", func(t *testing.T) {
+		if _, err := d.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec("INSERT INTO t (id, name) VALUES (?, ?)", 1, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		var name string
+		if err := d.QueryRow("SELECT name FROM t WHERE id = ?", 1).Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		if name != "alice" {
+			t.Fatalf("name %q", name)
+		}
+	})
+
+	t.Run("transaction commit and rollback", func(t *testing.T) {
+		tx, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("INSERT INTO t (id, name) VALUES (2, 'bob')"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
+			t.Fatalf("after commit: %d rows", n)
+		}
+		tx, err = d.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("INSERT INTO t (id, name) VALUES (3, 'carol')"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
+			t.Fatalf("after rollback: %d rows", n)
+		}
+	})
+
+	t.Run("read-only token", func(t *testing.T) {
+		rod := e.open(t, "godb", ro)
+		if n := count(t, rod, "SELECT COUNT(*) FROM t"); n != 2 {
+			t.Fatalf("ro select: %d rows", n)
+		}
+		if _, err := rod.Exec("INSERT INTO t (id, name) VALUES (9, 'x')"); err == nil {
+			t.Fatal("read-only insert succeeded")
+		}
+		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
+			t.Fatalf("rows after ro insert: %d", n)
+		}
+	})
+
+	t.Run("token for another database", func(t *testing.T) {
+		bad := e.open(t, "godb", otherTok)
+		if _, err := bad.Exec("SELECT 1"); err == nil {
+			t.Fatal("token for another database accepted")
+		}
+	})
+
+	t.Run("VACUUM INTO blocked", func(t *testing.T) {
+		_, err := d.Exec("VACUUM INTO '/tmp/e2e-escape.db'")
+		// The Go client reports only the error message, not the code.
+		if err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("want 'not allowed' error, got %v", err)
+		}
+		body := `{"requests":[{"type":"execute","stmt":{"sql":"VACUUM INTO '/tmp/e2e-escape.db'"}},{"type":"close"}]}`
+		req, _ := http.NewRequest("POST", "http://"+e.client+"/db/godb/v2/pipeline", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+rw)
+		resp, herr := http.DefaultClient.Do(req)
+		if herr != nil {
+			t.Fatal(herr)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(raw), `"BLOCKED"`) {
+			t.Fatalf("want BLOCKED code in response, got %s", raw)
+		}
+		if _, statErr := os.Stat("/tmp/e2e-escape.db"); statErr == nil {
+			os.Remove("/tmp/e2e-escape.db")
+			t.Fatal("file was created outside the data dir")
+		}
+	})
+}
+
+func TestGoClientSizeLimit(t *testing.T) {
+	e := startServer(t)
+	e.createDB(t, "small", 65536)
+	d := e.open(t, "small", e.token(t, "small", "rw"))
+	if _, err := d.Exec("CREATE TABLE blobs (b BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	var lastErr error
+	for i := 0; i < 200; i++ {
+		if _, lastErr = d.Exec("INSERT INTO blobs VALUES (zeroblob(4096))"); lastErr != nil {
+			break
+		}
+	}
+	if lastErr == nil {
+		t.Fatal("size limit never reached")
+	}
+	if !strings.Contains(strings.ToLower(lastErr.Error()), "full") {
+		t.Fatalf("want a 'full' error, got %v", lastErr)
+	}
+}
+
+func TestNodeClients(t *testing.T) {
+	if os.Getenv("E2E_NODE") != "1" {
+		t.Skip("set E2E_NODE=1 to run the Node client tests (requires docker)")
+	}
+	e := startServer(t)
+	e.createDB(t, "nodedb", 1<<30)
+	rw := e.token(t, "nodedb", "rw")
+	ro := e.token(t, "nodedb", "ro")
+	_, port, _ := net.SplitHostPort(e.client)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("docker", "run", "--rm", "--network", "host",
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-e", "HOME=/tmp",
+		"-e", "URL=http://127.0.0.1:"+port+"/db/nodedb/", "-e", "TOKEN="+rw, "-e", "RO_TOKEN="+ro,
+		"-v", filepath.Join(wd, "node")+":/app", "-w", "/app",
+		"node:22", "sh", "-c", "npm ci && node compat.mjs")
+	out, err := cmd.CombinedOutput()
+	t.Logf("node output:\n%s", out)
+	if err != nil {
+		t.Fatalf("node compat: %v", err)
+	}
+}

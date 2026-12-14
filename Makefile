@@ -7,4 +7,7 @@ test:
 lint:
 	go vet -unsafeptr=false ./...
 
-.PHONY: build test lint
+e2e:
+	E2E_NODE=1 go test -tags e2e ./test/e2e/ -v
+
+.PHONY: build test lint e2e
