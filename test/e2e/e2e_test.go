@@ -182,8 +182,10 @@ func TestGoClient(t *testing.T) {
 		if n := count(t, rod, "SELECT COUNT(*) FROM t"); n != 2 {
 			t.Fatalf("ro select: %d rows", n)
 		}
-		if _, err := rod.Exec("INSERT INTO t (id, name) VALUES (9, 'x')"); err == nil {
-			t.Fatal("read-only insert succeeded")
+		_, err := rod.Exec("INSERT INTO t (id, name) VALUES (9, 'x')")
+		// The Go client reports only the error message, not the code.
+		if err == nil || !strings.Contains(err.Error(), "query_only mode") {
+			t.Fatalf("want read-only error, got %v", err)
 		}
 		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
 			t.Fatalf("rows after ro insert: %d", n)
@@ -192,18 +194,20 @@ func TestGoClient(t *testing.T) {
 
 	t.Run("token for another database", func(t *testing.T) {
 		bad := e.open(t, "godb", otherTok)
-		if _, err := bad.Exec("SELECT 1"); err == nil {
-			t.Fatal("token for another database accepted")
+		_, err := bad.Exec("SELECT 1")
+		if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("want 403 forbidden, got %v", err)
 		}
 	})
 
 	t.Run("VACUUM INTO blocked", func(t *testing.T) {
-		_, err := d.Exec("VACUUM INTO '/tmp/e2e-escape.db'")
+		escape := filepath.Join(t.TempDir(), "e2e-escape.db")
+		_, err := d.Exec(fmt.Sprintf("VACUUM INTO '%s'", escape))
 		// The Go client reports only the error message, not the code.
 		if err == nil || !strings.Contains(err.Error(), "not allowed") {
 			t.Fatalf("want 'not allowed' error, got %v", err)
 		}
-		body := `{"requests":[{"type":"execute","stmt":{"sql":"VACUUM INTO '/tmp/e2e-escape.db'"}},{"type":"close"}]}`
+		body := fmt.Sprintf(`{"requests":[{"type":"execute","stmt":{"sql":"VACUUM INTO '%s'"}},{"type":"close"}]}`, escape)
 		req, _ := http.NewRequest("POST", "http://"+e.client+"/db/godb/v2/pipeline", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+rw)
 		resp, herr := http.DefaultClient.Do(req)
@@ -215,8 +219,7 @@ func TestGoClient(t *testing.T) {
 		if !strings.Contains(string(raw), `"BLOCKED"`) {
 			t.Fatalf("want BLOCKED code in response, got %s", raw)
 		}
-		if _, statErr := os.Stat("/tmp/e2e-escape.db"); statErr == nil {
-			os.Remove("/tmp/e2e-escape.db")
+		if _, statErr := os.Stat(escape); statErr == nil {
 			t.Fatal("file was created outside the data dir")
 		}
 	})

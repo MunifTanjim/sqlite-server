@@ -74,4 +74,14 @@ func TestVersionProbeWithoutAuth(t *testing.T) {
 	if rec := f.post("/db/abc/v3/pipeline", ""); rec.Code != 401 {
 		t.Fatalf("pipeline without token: status %d", rec.Code)
 	}
+	for _, p := range []string{"/db/abc/v2", "/db/unknown/v2"} {
+		rec := httptest.NewRecorder()
+		f.s.ClientHandler().ServeHTTP(rec, httptest.NewRequest("POST", p, strings.NewReader("{}")))
+		if rec.Code != 401 {
+			t.Fatalf("POST %s without token: status %d", p, rec.Code)
+		}
+	}
+	if c := get("/db/abc/v2/foo"); c != 401 {
+		t.Fatalf("GET /v2/foo without token: status %d", c)
+	}
 }

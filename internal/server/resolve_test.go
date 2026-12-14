@@ -25,6 +25,10 @@ func TestResolveDB(t *testing.T) {
 		{"invalid label", "db.example.com", "-x.db.example.com", "/v2", "", "", false},
 		{"no db prefix", "", "localhost", "/v2/pipeline", "", "", false},
 		{"dbx prefix", "", "localhost", "/dbx/abc/v2", "", "", false},
+		{"host trailing dot", "db.example.com", "abc.db.example.com.", "/v2", "abc", "/v2", true},
+		{"host trailing dot with port", "db.example.com", "abc.db.example.com.:443", "/v2", "abc", "/v2", true},
+		{"base trailing dot", "db.example.com.", "abc.db.example.com", "/v2", "abc", "/v2", true},
+		{"both trailing dots", "db.example.com.", "abc.db.example.com.", "/v2", "abc", "/v2", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

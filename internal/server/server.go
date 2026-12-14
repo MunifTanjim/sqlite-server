@@ -221,14 +221,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseSlot()
-	pages := db.MaxSizeBytes / pageSize
-	if pages < 0 {
-		pages = 0
-	}
-	if pages > math.MaxUint32 {
-		pages = math.MaxUint32
-	}
-	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{MaxPageCount: uint32(pages)})
+	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{MaxPageCount: maxPageCount(db.MaxSizeBytes)})
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrClosed) {
 			writeErr(w, http.StatusServiceUnavailable, "server shutting down")
@@ -241,6 +234,19 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, ReadOnly: readOnly, Handle: h}))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
 	s.hrana.ServeHTTP(w, r2)
+}
+
+// maxPageCount converts a size limit to pages. A positive limit smaller than
+// one page yields 1, because 0 means unlimited.
+func maxPageCount(maxSizeBytes int64) uint32 {
+	if maxSizeBytes <= 0 {
+		return 0
+	}
+	pages := max(maxSizeBytes/pageSize, 1)
+	if pages > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(pages)
 }
 
 // Run binds the configured addresses and serves both listeners until ctx is canceled or one fails.

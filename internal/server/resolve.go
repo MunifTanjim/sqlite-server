@@ -14,11 +14,14 @@ import (
 // path must be /db/<id>/<rest>.
 func ResolveDB(r *http.Request, baseDomain string) (id string, rest string, ok bool) {
 	p := path.Clean("/" + r.URL.Path)
+	// A fully qualified name may end with a dot; compare without it.
+	baseDomain = strings.TrimSuffix(baseDomain, ".")
 	if baseDomain != "" {
 		host := strings.ToLower(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+		host = strings.TrimSuffix(host, ".")
 		if label, found := strings.CutSuffix(host, "."+strings.ToLower(baseDomain)); found {
 			if !meta.ValidID(label) {
 				return "", "", false

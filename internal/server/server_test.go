@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -209,5 +210,18 @@ func TestClientServerTimeouts(t *testing.T) {
 	f := newFixture(t)
 	if f.s.client.ReadTimeout != 30*time.Second || f.s.client.IdleTimeout != 120*time.Second || f.s.client.ReadHeaderTimeout != 10*time.Second {
 		t.Fatalf("read=%v idle=%v header=%v", f.s.client.ReadTimeout, f.s.client.IdleTimeout, f.s.client.ReadHeaderTimeout)
+	}
+}
+
+func TestMaxPageCount(t *testing.T) {
+	for _, tc := range []struct {
+		size int64
+		want uint32
+	}{
+		{0, 0}, {-5, 0}, {1, 1}, {4095, 1}, {4096, 1}, {8192, 2}, {1 << 30, 1 << 18}, {math.MaxInt64, math.MaxUint32},
+	} {
+		if got := maxPageCount(tc.size); got != tc.want {
+			t.Errorf("maxPageCount(%d) = %d, want %d", tc.size, got, tc.want)
+		}
 	}
 }
