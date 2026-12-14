@@ -1,0 +1,202 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schema string
+
+var (
+	ErrNotFound  = errors.New("not found")
+	ErrExists    = errors.New("already exists")
+	ErrInvalidID = errors.New("invalid database id")
+)
+
+type Database struct {
+	ID, TenantID string
+	CreatedAt    time.Time
+	DeletedAt    *time.Time
+	MaxSizeBytes int64
+}
+
+type Token struct {
+	JTI, DatabaseID, TenantID, Access string // Access: "rw" | "ro"
+	CreatedAt                         time.Time
+	ExpiresAt                         *time.Time
+	RevokedAt                         *time.Time
+}
+
+type Store struct{ db *sql.DB }
+
+func Open(path string) (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	dsn := (&url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath(), RawQuery: q.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("meta: apply schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func msPtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+func toTime(v int64) time.Time { return time.UnixMilli(v) }
+
+func toTimePtr(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := toTime(v.Int64)
+	return &t
+}
+
+func isConstraint(err error) bool {
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		c := se.Code()
+		return c == 1555 || c == 2067 // PRIMARYKEY, UNIQUE
+	}
+	return false
+}
+
+func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
+	if !ValidID(d.ID) {
+		return ErrInvalidID
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes) VALUES (?, ?, ?, ?, ?)`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes)
+	if isConstraint(err) {
+		return ErrExists
+	}
+	return err
+}
+
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes`
+
+func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
+	var d Database
+	var created int64
+	var deleted sql.NullInt64
+	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes); err != nil {
+		return Database{}, err
+	}
+	d.CreatedAt = toTime(created)
+	d.DeletedAt = toTimePtr(deleted)
+	return d, nil
+}
+
+func (s *Store) GetDatabase(ctx context.Context, id string) (Database, error) {
+	if !ValidID(id) {
+		return Database{}, ErrNotFound
+	}
+	d, err := scanDatabase(s.db.QueryRowContext(ctx,
+		`SELECT `+dbCols+` FROM databases WHERE id = ? AND deleted_at IS NULL`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Database{}, ErrNotFound
+	}
+	return d, err
+}
+
+func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database, error) {
+	q := `SELECT ` + dbCols + ` FROM databases WHERE deleted_at IS NULL`
+	var args []any
+	if tenantID != "" {
+		q += ` AND tenant_id = ?`
+		args = append(args, tenantID)
+	}
+	q += ` ORDER BY created_at, id`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Database
+	for rows.Next() {
+		d, err := scanDatabase(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), id)
+	return requireAffected(res, err)
+}
+
+func requireAffected(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateToken(ctx context.Context, t Token) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.JTI, t.DatabaseID, t.TenantID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt))
+	if isConstraint(err) {
+		return ErrExists
+	}
+	return err
+}
+
+func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
+	var t Token
+	var created int64
+	var exp, rev sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT jti, database_id, tenant_id, access, created_at, expires_at, revoked_at FROM tokens WHERE jti = ?`, jti).
+		Scan(&t.JTI, &t.DatabaseID, &t.TenantID, &t.Access, &created, &exp, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Token{}, ErrNotFound
+	}
+	if err != nil {
+		return Token{}, err
+	}
+	t.CreatedAt = toTime(created)
+	t.ExpiresAt = toTimePtr(exp)
+	t.RevokedAt = toTimePtr(rev)
+	return t, nil
+}
+
+func (s *Store) RevokeToken(ctx context.Context, jti string, now time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
+	return requireAffected(res, err)
+}
