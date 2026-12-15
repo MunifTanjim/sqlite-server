@@ -51,6 +51,10 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   database size limit. This also rejects a table alias or CTE named `temp` used
   as a qualifier.
 
+## Development
+
+Rust is needed only to build the engine library (`libturso_sqlite3`, built from upstream Turso source). Run `make engine` once, then `make build`; the library is copied next to `bin/sqlite-server`.
+
 ## End-to-end tests
 
 `go test -tags e2e ./test/e2e/` runs the Go client tests. `make e2e` also runs

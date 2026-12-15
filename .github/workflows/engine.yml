@@ -1,0 +1,45 @@
+name: engine
+
+on:
+  push:
+  pull_request:
+
+env:
+  TURSO_REF: v0.8.4
+
+jobs:
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux_amd64
+          - os: ubuntu-24.04-arm
+            platform: linux_arm64
+          - os: macos-15
+            platform: darwin_arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            .cache/turso-src
+          key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
+      - run: make engine
+      - run: REQUIRE_ENGINE_LIB=1 go test ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libturso_sqlite3-${{ matrix.platform }}
+          path: lib/${{ matrix.platform }}/

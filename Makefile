@@ -1,5 +1,13 @@
+HOST_PLATFORM := $(shell go env GOOS)_$(shell go env GOARCH)
+
 build:
 	CGO_ENABLED=0 go build -o bin/sqlite-server ./cmd/sqlite-server
+	@for f in lib/$(HOST_PLATFORM)/libturso_sqlite3.*; do \
+		[ -f "$$f" ] && cp "$$f" bin/; \
+	done; true
+
+engine:
+	./scripts/build-engine.sh
 
 test:
 	go test ./...
@@ -10,4 +18,4 @@ lint:
 e2e:
 	E2E_NODE=1 go test -tags e2e ./test/e2e/ -v -count=1
 
-.PHONY: build test lint e2e
+.PHONY: build engine test lint e2e
