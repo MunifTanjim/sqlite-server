@@ -1,0 +1,572 @@
+package capi
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"runtime"
+	"strings"
+	"unsafe"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+)
+
+const (
+	defaultBusyTimeoutMs = 5000
+
+	openReadWrite = 0x2
+	openCreate    = 0x4
+
+	rcOK         = 0
+	rcError      = 1
+	rcBusy       = 5
+	rcLocked     = 6
+	rcReadOnly   = 8
+	rcInterrupt  = 9
+	rcCorrupt    = 11
+	rcFull       = 13
+	rcCantOpen   = 14
+	rcConstraint = 19
+	rcMismatch   = 20
+	rcMisuse     = 21
+	rcNotADB     = 26
+	rcRow        = 100
+	rcDone       = 101
+
+	typeInteger = 1
+	typeFloat   = 2
+	typeText    = 3
+	typeBlob    = 4
+
+	// sqliteTransient makes the library copy bound text and blobs.
+	sqliteTransient = ^uintptr(0)
+)
+
+// New returns an engine backed by lib.
+func New(lib *Lib) engine.Engine { return capiEngine{lib: lib} }
+
+type capiEngine struct{ lib *Lib }
+
+func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error) {
+	timeout := opts.BusyTimeout.Milliseconds()
+	if timeout <= 0 {
+		timeout = defaultBusyTimeoutMs
+	}
+	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout}
+	if err := d.verifyDurability(); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+type db struct {
+	lib      *Lib
+	path     string
+	maxPages uint32
+	busyMs   int64
+}
+
+func (d *db) verifyDurability() error {
+	c, err := d.Connect()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	for _, p := range []struct {
+		pragma string
+		ok     func(engine.Value) bool
+		want   string
+	}{
+		{"PRAGMA journal_mode", func(v engine.Value) bool { return v.Kind == engine.KindText && strings.EqualFold(v.Text, "wal") }, "wal"},
+		{"PRAGMA synchronous", func(v engine.Value) bool { return v.Kind == engine.KindInt && v.Int == 2 }, "2 (FULL)"},
+	} {
+		var got []engine.Value
+		sink := &firstRowSink{dst: &got}
+		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: p.pragma, WantRows: true}, sink); err != nil {
+			return err
+		}
+		if len(got) != 1 || !p.ok(got[0]) {
+			return fmt.Errorf("capi: %s is %+v, want %s", p.pragma, got, p.want)
+		}
+	}
+	return nil
+}
+
+type firstRowSink struct {
+	dst  *[]engine.Value
+	seen bool
+}
+
+func (s *firstRowSink) Begin([]engine.Col) error { return nil }
+func (s *firstRowSink) Row(r []engine.Value) error {
+	if !s.seen {
+		s.seen = true
+		*s.dst = append([]engine.Value(nil), r...)
+	}
+	return nil
+}
+
+// Connect opens a new handle on the database file. Handles on the same path
+// share one database instance inside the engine library.
+func (d *db) Connect() (engine.Conn, error) {
+	var h uintptr
+	rc := d.lib.open(d.path, &h, openReadWrite|openCreate, 0)
+	if rc != rcOK {
+		err := openError(d.lib, h, rc)
+		if h != 0 {
+			d.lib.closeDB(h)
+		}
+		return nil, err
+	}
+	d.lib.busyTimeout(h, int32(d.busyMs))
+	c := &conn{lib: d.lib, h: h}
+	if d.maxPages > 0 {
+		sql := fmt.Sprintf("PRAGMA max_page_count = %d", d.maxPages)
+		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, nil); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+func openError(lib *Lib, h uintptr, rc int32) error {
+	msg := ""
+	if h != 0 {
+		msg = lib.errmsg(h)
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("cannot open database (code %d)", rc)
+	}
+	return mapError(rc, msg)
+}
+
+// Close releases nothing shared; each Conn owns its handle.
+func (d *db) Close() error { return nil }
+
+type conn struct {
+	lib    *Lib
+	h      uintptr
+	closed bool
+}
+
+func (c *conn) IsAutocommit() bool {
+	return c.closed || c.lib.getAutocommit(c.h) != 0
+}
+
+func (c *conn) Close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if c.lib.getAutocommit(c.h) == 0 {
+		if st, _, err := c.prepare("ROLLBACK"); err == nil && st != 0 {
+			c.lib.step(st)
+			c.lib.finalize(st)
+		}
+	}
+	if rc := c.lib.closeDB(c.h); rc != rcOK {
+		return mapError(rc, "cannot close connection")
+	}
+	return nil
+}
+
+// cstring returns s as a NUL-terminated buffer and its address. The caller
+// must keep the buffer alive (runtime.KeepAlive) while the address is used.
+func cstring(s string) ([]byte, uintptr) {
+	b := make([]byte, len(s)+1)
+	copy(b, s)
+	return b, uintptr(unsafe.Pointer(&b[0]))
+}
+
+// prepare compiles the first statement of sql. It returns a zero statement
+// when sql holds none, and the byte offset just past the statement.
+func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
+	buf, p := cstring(sql)
+	var tail uintptr
+	rc := c.lib.prepare(c.h, p, -1, &st, &tail)
+	runtime.KeepAlive(buf)
+	if rc != rcOK {
+		return 0, 0, c.errorFor(rc)
+	}
+	off = int(tail - p)
+	if off < 0 || off > len(sql) {
+		off = len(sql)
+	}
+	return st, off, nil
+}
+
+// takeString copies the NUL-terminated string at p and frees it. It is only
+// for results the library allocates per call and never frees itself.
+//
+// OWNERSHIP: at TURSO_REF v0.8.4, lib.rs returns CString::into_raw() from
+// sqlite3_column_name and sqlite3_column_decltype (NULL for an empty name or
+// no decltype), and sqlite3_free is libc::free, so the caller must free them.
+// Recheck lib.rs on every TURSO_REF bump: if either becomes library-owned,
+// this free is a double free.
+func (c *conn) takeString(p uintptr) (string, bool) {
+	if p == 0 {
+		return "", false
+	}
+	n := 0
+	for *(*byte)(unsafe.Add(*(*unsafe.Pointer)(unsafe.Pointer(&p)), n)) != 0 {
+		n++
+	}
+	s := string(bytesAt(p, n))
+	c.lib.free(p)
+	return s, true
+}
+
+func (c *conn) release(st uintptr) { c.lib.finalize(st) }
+
+func (c *conn) errorFor(rc int32) error {
+	msg := ""
+	if ext := c.lib.extendedErrcode(c.h); ext&0xff == rc&0xff {
+		msg = c.lib.errmsg(c.h)
+	}
+	return mapError(rc, msg)
+}
+
+func closedErr() error {
+	return &engine.Error{Code: "SQLITE_MISUSE", Message: "connection is closed"}
+}
+
+func interruptErr(err error) error {
+	return &engine.Error{Code: "SQLITE_INTERRUPT", Message: "interrupted: " + err.Error()}
+}
+
+// step advances the statement. ctx is checked between steps.
+func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, interruptErr(err)
+	}
+	rc := c.lib.step(st)
+	if rc == rcRow || rc == rcDone {
+		return rc, nil
+	}
+	return 0, c.errorFor(rc)
+}
+
+func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) (engine.ExecResult, error) {
+	if c.closed {
+		return engine.ExecResult{}, closedErr()
+	}
+	st, off, err := c.prepare(s.SQL)
+	if err != nil {
+		return engine.ExecResult{}, err
+	}
+	if st == 0 {
+		return engine.ExecResult{}, &engine.Error{Code: "SQL_PARSE_ERROR", Message: "SQL string does not contain any statement"}
+	}
+	defer c.release(st)
+
+	next, _, terr := c.prepare(s.SQL[off:])
+	if terr != nil || next != 0 {
+		if next != 0 {
+			c.release(next)
+		}
+		return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement"}
+	}
+
+	if err := c.bindArgs(st, s); err != nil {
+		return engine.ExecResult{}, err
+	}
+	return c.run(ctx, st, isDML(s.SQL), s.WantRows, sink)
+}
+
+// run steps st to completion. isDML says whether the statement is an INSERT,
+// UPDATE, DELETE or REPLACE: sqlite3_changes keeps the count of the last such
+// statement, so it is meaningless for any other statement.
+func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink engine.RowSink) (engine.ExecResult, error) {
+	ncols := int(c.lib.columnCount(st))
+	if wantRows && sink != nil {
+		if err := sink.Begin(c.columns(st, ncols)); err != nil {
+			return engine.ExecResult{}, err
+		}
+	}
+	peeker, _ := sink.(engine.RowPeeker)
+	var hdr []engine.ValueHeader
+	if wantRows && peeker != nil {
+		hdr = make([]engine.ValueHeader, ncols)
+	}
+	for {
+		rc, err := c.step(ctx, st)
+		if err != nil {
+			return engine.ExecResult{}, err
+		}
+		if rc != rcRow {
+			break
+		}
+		if wantRows && sink != nil {
+			if peeker != nil && !peeker.PeekRow(c.readHeaders(st, hdr)) {
+				continue
+			}
+			row := make([]engine.Value, ncols)
+			for i := range row {
+				row[i] = c.readValue(st, int32(i))
+			}
+			if err := sink.Row(row); err != nil {
+				return engine.ExecResult{}, err
+			}
+		}
+	}
+	var res engine.ExecResult
+	if dml && c.lib.stmtReadonly(st) == 0 {
+		res.AffectedRowCount = uint64(max(c.lib.changes(c.h), 0))
+	}
+	if res.AffectedRowCount > 0 {
+		id := c.lib.lastInsertRowid(c.h)
+		res.LastInsertRowID = &id
+	}
+	return res, nil
+}
+
+func (c *conn) columns(st uintptr, n int) []engine.Col {
+	cols := make([]engine.Col, n)
+	for i := range cols {
+		cols[i].Name, _ = c.takeString(c.lib.columnName(st, int32(i)))
+		if dt, ok := c.takeString(c.lib.columnDecltype(st, int32(i))); ok && dt != "" {
+			cols[i].Decltype = &dt
+		}
+	}
+	return cols
+}
+
+// readHeaders fills hdr with the kind and, for text and blob, the byte
+// length of each value of the current row, without copying the values.
+func (c *conn) readHeaders(st uintptr, hdr []engine.ValueHeader) []engine.ValueHeader {
+	for i := range hdr {
+		h := engine.ValueHeader{}
+		switch c.lib.columnType(st, int32(i)) {
+		case typeInteger:
+			h.Kind = engine.KindInt
+		case typeFloat:
+			h.Kind = engine.KindFloat
+		case typeText:
+			h.Kind = engine.KindText
+			h.Len = int(max(c.lib.columnBytes(st, int32(i)), 0))
+		case typeBlob:
+			h.Kind = engine.KindBlob
+			h.Len = int(max(c.lib.columnBytes(st, int32(i)), 0))
+		}
+		hdr[i] = h
+	}
+	return hdr
+}
+
+// bytesAt copies n bytes at address p, which is owned by the engine library.
+func bytesAt(p uintptr, n int) []byte {
+	if p == 0 || n <= 0 {
+		return []byte{}
+	}
+	// Converting through a pointer-typed variable keeps go vet quiet about
+	// uintptr to unsafe.Pointer conversions of non-Go memory.
+	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&p))
+	return append([]byte(nil), unsafe.Slice((*byte)(ptr), n)...)
+}
+
+func (c *conn) readValue(st uintptr, i int32) engine.Value {
+	switch c.lib.columnType(st, i) {
+	case typeInteger:
+		return engine.Value{Kind: engine.KindInt, Int: c.lib.columnInt64(st, i)}
+	case typeFloat:
+		return engine.Value{Kind: engine.KindFloat, Float: c.lib.columnDouble(st, i)}
+	case typeText:
+		p := c.lib.columnText(st, i)
+		n := int(c.lib.columnBytes(st, i))
+		return engine.Value{Kind: engine.KindText, Text: string(bytesAt(p, n))}
+	case typeBlob:
+		p := c.lib.columnBlob(st, i)
+		n := int(c.lib.columnBytes(st, i))
+		return engine.Value{Kind: engine.KindBlob, Blob: bytesAt(p, n)}
+	default:
+		return engine.Value{Kind: engine.KindNull}
+	}
+}
+
+func (c *conn) bindArgs(st uintptr, s engine.Stmt) error {
+	for i, v := range s.Args {
+		if err := c.bindValue(st, i+1, v); err != nil {
+			return err
+		}
+	}
+	for name, v := range s.NamedArgs {
+		pos := c.namedPosition(st, name)
+		if pos <= 0 {
+			return &engine.Error{Code: "SQL_INPUT_ERROR", Message: fmt.Sprintf("named argument %q not found in statement", name)}
+		}
+		if err := c.bindValue(st, pos, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *conn) namedPosition(st uintptr, name string) int {
+	if strings.ContainsRune(name, 0) {
+		return 0
+	}
+	if strings.HasPrefix(name, ":") || strings.HasPrefix(name, "@") || strings.HasPrefix(name, "$") {
+		return int(c.lib.bindParamIndex(st, name))
+	}
+	for _, prefix := range []string{":", "@", "$"} {
+		if pos := c.lib.bindParamIndex(st, prefix+name); pos > 0 {
+			return int(pos)
+		}
+	}
+	return 0
+}
+
+func (c *conn) bindValue(st uintptr, pos int, v engine.Value) error {
+	var rc int32
+	i := int32(pos)
+	switch v.Kind {
+	case engine.KindInt:
+		rc = c.lib.bindInt64(st, i, v.Int)
+	case engine.KindFloat:
+		rc = c.lib.bindDouble(st, i, v.Float)
+	case engine.KindText:
+		// The buffer is never empty, so empty text binds as '' and not NULL.
+		buf, p := cstring(v.Text)
+		rc = c.lib.bindText(st, i, p, int32(len(v.Text)), sqliteTransient)
+		runtime.KeepAlive(buf)
+	case engine.KindBlob:
+		buf, p := cstring(string(v.Blob))
+		rc = c.lib.bindBlob(st, i, p, int32(len(v.Blob)), sqliteTransient)
+		runtime.KeepAlive(buf)
+	default:
+		rc = c.lib.bindNull(st, i)
+	}
+	if rc != rcOK {
+		return &engine.Error{Code: "SQL_INPUT_ERROR", Message: fmt.Sprintf("cannot bind parameter %d: code %d", pos, rc)}
+	}
+	return nil
+}
+
+func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) error {
+	if c.closed {
+		return closedErr()
+	}
+	rest := sql
+	for {
+		st, off, err := c.prepare(rest)
+		if err != nil {
+			return err
+		}
+		if st == 0 {
+			return nil
+		}
+		text := rest[:off]
+		rest = rest[off:]
+		if check != nil {
+			if err := check(text); err != nil {
+				c.release(st)
+				return err
+			}
+		}
+		_, err = c.run(ctx, st, false, false, nil)
+		c.release(st)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (c *conn) Describe(ctx context.Context, sql string) (engine.DescribeResult, error) {
+	if c.closed {
+		return engine.DescribeResult{}, closedErr()
+	}
+	if err := ctx.Err(); err != nil {
+		return engine.DescribeResult{}, interruptErr(err)
+	}
+	st, _, err := c.prepare(sql)
+	if err != nil {
+		return engine.DescribeResult{}, err
+	}
+	if st == 0 {
+		return engine.DescribeResult{}, &engine.Error{Code: "SQL_PARSE_ERROR", Message: "SQL string does not contain any statement"}
+	}
+	defer c.release(st)
+
+	n := int(c.lib.bindParamCount(st))
+	params := make([]*string, n)
+	for i := range params {
+		if name := c.lib.bindParamName(st, int32(i+1)); name != "" {
+			params[i] = &name
+		}
+	}
+	words := sqlWords(sql)
+	first := ""
+	if len(words) > 0 {
+		first = words[0]
+	}
+	return engine.DescribeResult{
+		Params:     params,
+		Cols:       c.columns(st, int(c.lib.columnCount(st))),
+		IsExplain:  first == "EXPLAIN",
+		IsReadonly: isReadonly(sql, words),
+	}, nil
+}
+
+var constraintKinds = map[string]string{
+	"UNIQUE":      "SQLITE_CONSTRAINT_UNIQUE",
+	"NOT NULL":    "SQLITE_CONSTRAINT_NOTNULL",
+	"PRIMARY KEY": "SQLITE_CONSTRAINT_PRIMARYKEY",
+	"FOREIGN KEY": "SQLITE_CONSTRAINT_FOREIGNKEY",
+	"CHECK":       "SQLITE_CONSTRAINT_CHECK",
+}
+
+// constraintRe matches the leading "<KIND> constraint failed" phrase only, so
+// identifiers later in the message cannot change the classification.
+var constraintRe = regexp.MustCompile(`(?i)\b(UNIQUE|NOT NULL|PRIMARY KEY|FOREIGN KEY|CHECK) constraint failed`)
+
+// mapError converts a result code and the connection's error message to
+// *engine.Error. msg may be empty.
+func mapError(rc int32, msg string) error {
+	primary := rc & 0xff
+	orDefault := func(def string) string {
+		if msg != "" {
+			return msg
+		}
+		return def
+	}
+	switch primary {
+	case rcBusy:
+		return &engine.Error{Code: "SQLITE_BUSY", Message: orDefault("database is busy")}
+	case rcLocked:
+		return &engine.Error{Code: "SQLITE_LOCKED", Message: orDefault("database table is locked")}
+	case rcConstraint:
+		e := &engine.Error{Code: "SQLITE_CONSTRAINT", Message: orDefault("constraint failed")}
+		if m := constraintRe.FindStringSubmatch(msg); m != nil {
+			e.ExtendedCode = constraintKinds[strings.ToUpper(m[1])]
+		}
+		return e
+	case rcReadOnly:
+		return &engine.Error{Code: "SQLITE_READONLY", Message: orDefault("database is readonly")}
+	case rcFull:
+		return &engine.Error{Code: "SQLITE_FULL", Message: orDefault("database is full")}
+	case rcNotADB:
+		return &engine.Error{Code: "SQLITE_NOTADB", Message: orDefault("not a database")}
+	case rcCorrupt:
+		return &engine.Error{Code: "SQLITE_CORRUPT", Message: orDefault("database is corrupt")}
+	case rcMisuse:
+		return &engine.Error{Code: "SQLITE_MISUSE", Message: orDefault("API misuse")}
+	case rcInterrupt:
+		return &engine.Error{Code: "SQLITE_INTERRUPT", Message: orDefault("interrupted")}
+	case rcCantOpen:
+		return &engine.Error{Code: "SQLITE_CANTOPEN", Message: orDefault("unable to open database")}
+	case rcMismatch:
+		return &engine.Error{Code: "SQLITE_MISMATCH", Message: orDefault("datatype mismatch")}
+	}
+	native := orDefault(fmt.Sprintf("error code %d", rc))
+	switch {
+	// Turso reports writes under PRAGMA query_only as a parse error.
+	case strings.Contains(native, "in query_only mode"):
+		return &engine.Error{Code: "SQLITE_READONLY", Message: strings.TrimPrefix(native, "Parse error: ")}
+	case strings.HasPrefix(native, "Parse error"), strings.Contains(native, "syntax error"):
+		return &engine.Error{Code: "SQL_PARSE_ERROR", Message: native}
+	case strings.Contains(strings.ToLower(native), "datatype mismatch"):
+		return &engine.Error{Code: "SQLITE_MISMATCH", Message: native}
+	}
+	return &engine.Error{Code: "SQLITE_UNKNOWN", Message: native}
+}
