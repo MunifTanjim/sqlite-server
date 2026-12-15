@@ -3,7 +3,6 @@ package meta
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,9 +10,6 @@ import (
 
 	"modernc.org/sqlite"
 )
-
-//go:embed schema.sql
-var schema string
 
 var (
 	ErrNotFound  = errors.New("not found")
@@ -26,6 +22,9 @@ type Database struct {
 	CreatedAt    time.Time
 	DeletedAt    *time.Time
 	MaxSizeBytes int64
+
+	RowsReadQuota, RowsWrittenQuota, StorageBytes int64
+	StorageSampledAt                              *time.Time
 }
 
 type Token struct {
@@ -47,9 +46,9 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrate(context.Background(), db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("meta: apply schema: %w", err)
+		return nil, fmt.Errorf("meta: migrate: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -97,17 +96,19 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	return err
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
 	var created int64
-	var deleted sql.NullInt64
-	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes); err != nil {
+	var deleted, sampled sql.NullInt64
+	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
+		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled); err != nil {
 		return Database{}, err
 	}
 	d.CreatedAt = toTime(created)
 	d.DeletedAt = toTimePtr(deleted)
+	d.StorageSampledAt = toTimePtr(sampled)
 	return d, nil
 }
 

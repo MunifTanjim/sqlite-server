@@ -1,0 +1,177 @@
+package meta
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+const month = "2026-12"
+
+func mkDB(t *testing.T, s *Store, id, tenant string) {
+	t.Helper()
+	if err := s.CreateDatabase(context.Background(), Database{ID: id, TenantID: tenant, CreatedAt: time.UnixMilli(1000)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApplyUsageAdds(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	d := UsageDelta{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 10, RowsWritten: 3}
+	if err := s.ApplyUsage(ctx, []UsageDelta{d}, time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	d.Active = true
+	if err := s.ApplyUsage(ctx, []UsageDelta{d}, time.UnixMilli(6000)); err != nil {
+		t.Fatal(err)
+	}
+	// a later inactive delta must not clear active
+	d.Active = false
+	if err := s.ApplyUsage(ctx, []UsageDelta{d}, time.UnixMilli(7000)); err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.GetUsage(ctx, "a", month)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.RowsRead != 30 || u.RowsWritten != 9 || u.QuotaRowsRead != 30 || u.QuotaRowsWritten != 9 || !u.Active || u.TenantID != "t1" || !u.UpdatedAt.Equal(time.UnixMilli(7000)) {
+		t.Fatalf("got %+v", u)
+	}
+}
+
+func TestResetQuotaUsage(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	s.ApplyUsage(ctx, []UsageDelta{{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 10, RowsWritten: 3, Active: true}}, time.UnixMilli(5000))
+	if err := s.ResetQuotaUsage(ctx, "a", month); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := s.GetUsage(ctx, "a", month)
+	if u.RowsRead != 10 || u.RowsWritten != 3 || u.QuotaRowsRead != 0 || u.QuotaRowsWritten != 0 || !u.Active {
+		t.Fatalf("got %+v", u)
+	}
+	if err := s.ResetQuotaUsage(ctx, "a", "2000-01"); err != nil {
+		t.Fatalf("reset with no row: %v", err)
+	}
+}
+
+func TestGetUsageNoRow(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	if err := s.SetStorage(ctx, "a", 777, time.UnixMilli(1)); err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.GetUsage(ctx, "a", month)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DatabaseID != "a" || u.Month != month || u.TenantID != "t1" || u.StorageBytes != 777 || u.RowsRead != 0 || u.Active {
+		t.Fatalf("got %+v", u)
+	}
+	u, err = s.GetUsage(ctx, "ghost", month)
+	if err != nil || u.DatabaseID != "ghost" || u.Month != month || u.TenantID != "" {
+		t.Fatalf("got %+v, %v", u, err)
+	}
+}
+
+func TestListUsage(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	mkDB(t, s, "b", "t1")
+	mkDB(t, s, "c", "t2")
+	mkDB(t, s, "dead-used", "t1")
+	mkDB(t, s, "dead-unused", "t1")
+	s.SetStorage(ctx, "b", 42, time.UnixMilli(1))
+	s.ApplyUsage(ctx, []UsageDelta{
+		{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 1, Active: true},
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-11", RowsRead: 100},
+		{DatabaseID: "dead-used", TenantID: "t1", Month: month, RowsWritten: 2, Active: true},
+	}, time.UnixMilli(5000))
+	s.DeleteDatabase(ctx, "dead-used", time.UnixMilli(6000))
+	s.DeleteDatabase(ctx, "dead-unused", time.UnixMilli(6000))
+
+	got, err := s.ListUsage(ctx, month, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := ""
+	for _, u := range got {
+		ids += u.DatabaseID + ","
+	}
+	if ids != "a,b,c,dead-used," {
+		t.Fatalf("ids = %s", ids)
+	}
+	if got[0].RowsRead != 1 || !got[0].Active || got[0].TenantID != "t1" {
+		t.Fatalf("a: %+v", got[0])
+	}
+	if got[1].RowsRead != 0 || got[1].Active || got[1].StorageBytes != 42 || got[1].TenantID != "t1" || got[1].Month != month {
+		t.Fatalf("b: %+v", got[1])
+	}
+
+	got, err = s.ListUsage(ctx, month, "t1")
+	if err != nil || len(got) != 3 {
+		t.Fatalf("t1: %+v, %v", got, err)
+	}
+	got, err = s.ListUsage(ctx, month, "nobody")
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty: %#v, %v", got, err)
+	}
+	got, err = s.ListUsage(ctx, "2026-11", "")
+	if err != nil || len(got) != 3 { // a (usage) + b, c (zeros); dead-used has no Nov row
+		t.Fatalf("nov: %+v, %v", got, err)
+	}
+}
+
+func TestUpdateLimits(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if err := s.CreateDatabase(ctx, Database{ID: "a", CreatedAt: time.UnixMilli(1), MaxSizeBytes: 100000}); err != nil {
+		t.Fatal(err)
+	}
+	rr, rw := int64(50), int64(7)
+	d, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.RowsReadQuota != 50 || d.RowsWrittenQuota != 0 || d.MaxSizeBytes != 100000 {
+		t.Fatalf("got %+v", d)
+	}
+	d, err = s.UpdateLimits(ctx, "a", Limits{RowsWrittenQuota: &rw})
+	if err != nil || d.RowsReadQuota != 50 || d.RowsWrittenQuota != 7 {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	zero := int64(0)
+	d, _ = s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &zero})
+	if d.RowsReadQuota != 0 || d.RowsWrittenQuota != 7 {
+		t.Fatalf("got %+v", d)
+	}
+	if _, err := s.UpdateLimits(ctx, "ghost", Limits{RowsReadQuota: &rr}); err != ErrNotFound {
+		t.Fatalf("err = %v", err)
+	}
+	s.DeleteDatabase(ctx, "a", time.UnixMilli(2))
+	if _, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr}); err != ErrNotFound {
+		t.Fatalf("deleted err = %v", err)
+	}
+}
+
+func TestSetStorage(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "")
+	at := time.UnixMilli(123456)
+	if err := s.SetStorage(ctx, "a", 4096, at); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := s.GetDatabase(ctx, "a")
+	if d.StorageBytes != 4096 || d.StorageSampledAt == nil || !d.StorageSampledAt.Equal(at) {
+		t.Fatalf("got %+v", d)
+	}
+	if err := s.SetStorage(ctx, "ghost", 1, at); err != ErrNotFound {
+		t.Fatalf("err = %v", err)
+	}
+}

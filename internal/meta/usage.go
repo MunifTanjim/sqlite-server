@@ -1,0 +1,143 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // nil = unchanged
+
+func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits) (Database, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases SET
+			max_size_bytes = COALESCE(?, max_size_bytes),
+			rows_read_quota = COALESCE(?, rows_read_quota),
+			rows_written_quota = COALESCE(?, rows_written_quota)
+		WHERE id = ? AND deleted_at IS NULL`,
+		l.MaxSizeBytes, l.RowsReadQuota, l.RowsWrittenQuota, id)
+	if err := requireAffected(res, err); err != nil {
+		return Database{}, err
+	}
+	return s.GetDatabase(ctx, id)
+}
+
+func (s *Store) SetStorage(ctx context.Context, id string, bytes int64, at time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`,
+		bytes, ms(at), id)
+	return requireAffected(res, err)
+}
+
+type UsageDelta struct {
+	DatabaseID, TenantID, Month string
+	RowsRead, RowsWritten       uint64
+	Active                      bool
+}
+
+type Usage struct {
+	DatabaseID, TenantID, Month                            string
+	RowsRead, RowsWritten, QuotaRowsRead, QuotaRowsWritten uint64
+	Active                                                 bool
+	UpdatedAt                                              time.Time
+	StorageBytes                                           int64
+}
+
+func (s *Store) ApplyUsage(ctx context.Context, deltas []UsageDelta, now time.Time) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO usage (database_id, month, tenant_id, rows_read, rows_written, quota_rows_read, quota_rows_written, active, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(database_id, month) DO UPDATE SET
+			rows_read = rows_read + excluded.rows_read,
+			rows_written = rows_written + excluded.rows_written,
+			quota_rows_read = quota_rows_read + excluded.quota_rows_read,
+			quota_rows_written = quota_rows_written + excluded.quota_rows_written,
+			active = MAX(active, excluded.active),
+			updated_at = excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, d := range deltas {
+		active := 0
+		if d.Active {
+			active = 1
+		}
+		if _, err := stmt.ExecContext(ctx, d.DatabaseID, d.Month, d.TenantID,
+			int64(d.RowsRead), int64(d.RowsWritten), int64(d.RowsRead), int64(d.RowsWritten), active, ms(now)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const usageSelect = `SELECT d.id, d.tenant_id, d.storage_bytes,
+	COALESCE(u.rows_read, 0), COALESCE(u.rows_written, 0),
+	COALESCE(u.quota_rows_read, 0), COALESCE(u.quota_rows_written, 0),
+	COALESCE(u.active, 0), u.updated_at
+	FROM databases d LEFT JOIN usage u ON u.database_id = d.id AND u.month = ?`
+
+func scanUsage(r interface{ Scan(...any) error }, month string) (Usage, error) {
+	u := Usage{Month: month}
+	var rr, rw, qr, qw, active int64
+	var updated sql.NullInt64
+	if err := r.Scan(&u.DatabaseID, &u.TenantID, &u.StorageBytes, &rr, &rw, &qr, &qw, &active, &updated); err != nil {
+		return Usage{}, err
+	}
+	u.RowsRead, u.RowsWritten, u.QuotaRowsRead, u.QuotaRowsWritten = uint64(rr), uint64(rw), uint64(qr), uint64(qw)
+	u.Active = active != 0
+	if t := toTimePtr(updated); t != nil {
+		u.UpdatedAt = *t
+	}
+	return u, nil
+}
+
+// GetUsage returns zero counters when the database has no usage row for the month.
+func (s *Store) GetUsage(ctx context.Context, id, month string) (Usage, error) {
+	u, err := scanUsage(s.db.QueryRowContext(ctx, usageSelect+` WHERE d.id = ?`, month, id), month)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Usage{DatabaseID: id, Month: month}, nil
+	}
+	return u, err
+}
+
+// ListUsage returns every non-deleted database plus deleted databases that have usage in the month.
+func (s *Store) ListUsage(ctx context.Context, month, tenantID string) ([]Usage, error) {
+	q := usageSelect + ` WHERE (d.deleted_at IS NULL OR u.database_id IS NOT NULL)`
+	args := []any{month}
+	if tenantID != "" {
+		q += ` AND d.tenant_id = ?`
+		args = append(args, tenantID)
+	}
+	q += ` ORDER BY d.id`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Usage{}
+	for rows.Next() {
+		u, err := scanUsage(rows, month)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// ResetQuotaUsage zeroes the quota counters only; billing counters are kept.
+func (s *Store) ResetQuotaUsage(ctx context.Context, id, month string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE usage SET quota_rows_read = 0, quota_rows_written = 0 WHERE database_id = ? AND month = ?`, id, month)
+	return err
+}
