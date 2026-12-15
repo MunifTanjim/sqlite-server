@@ -356,13 +356,32 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("SequenceRejectWrites", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE sr (x)")
+		reject := func(string) (bool, error) { return true, nil }
+		if _, err := c.ExecuteSequence(context.Background(),
+			"BEGIN; SELECT count(*) FROM sr; COMMIT; SELECT 1", reject); err != nil {
+			t.Fatalf("read-only sequence with rejectWrites: %v", err)
+		}
+		_, err := c.ExecuteSequence(context.Background(),
+			"SELECT 1; INSERT INTO sr VALUES (1); INSERT INTO sr VALUES (2)", reject)
+		if !errors.Is(err, engine.ErrWriteRejected) {
+			t.Fatalf("err = %v, want ErrWriteRejected", err)
+		}
+		if n := query(t, c, "SELECT count(*) FROM sr").rows[0][0].Int; n != 0 {
+			t.Errorf("count = %d, want 0", n)
+		}
+	})
+
 	t.Run("SequenceRunsAllAndChecks", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
 		var seen []string
 		_, err := c.ExecuteSequence(context.Background(),
 			"CREATE TABLE s (x); INSERT INTO s VALUES (1);\n INSERT INTO s VALUES (2) -- end",
-			func(sql string) error { seen = append(seen, strings.TrimSpace(sql)); return nil })
+			func(sql string) (bool, error) { seen = append(seen, strings.TrimSpace(sql)); return false, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -379,12 +398,12 @@ func Run(t *testing.T, e engine.Engine) {
 		calls := 0
 		_, err = c.ExecuteSequence(context.Background(),
 			"INSERT INTO s VALUES (3); INSERT INTO s VALUES (4); INSERT INTO s VALUES (5)",
-			func(string) error {
+			func(string) (bool, error) {
 				calls++
 				if calls == 2 {
-					return stop
+					return false, stop
 				}
-				return nil
+				return false, nil
 			})
 		if !errors.Is(err, stop) {
 			t.Fatalf("err = %v, want check error", err)

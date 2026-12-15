@@ -28,7 +28,10 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
+	"github.com/MunifTanjim/sqlite-server/internal/metering"
 )
+
+var _ hrana.Meter = (*metering.Meter)(nil)
 
 const pageSize = 4096
 
@@ -43,6 +46,7 @@ type Server struct {
 	admin    *http.Server
 	limiter  *dbLimiter
 	slotWait time.Duration
+	meter    *metering.Meter
 }
 
 func New(cfg config.Config) (*Server, error) {
@@ -98,6 +102,7 @@ func New(cfg config.Config) (*Server, error) {
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		slotWait: defaultSlotWait,
+		meter:    metering.New(store, nil, metering.Options{}),
 	}
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
@@ -263,10 +268,46 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, ReadOnly: readOnly, Handle: h}))
+	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, ReadOnly: readOnly, Handle: h, Meter: s.meter}))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
-	s.hrana.ServeHTTP(w, r2)
+	sw := &statusWriter{ResponseWriter: w}
+	s.hrana.ServeHTTP(sw, r2)
+	if r.Method == http.MethodPost && sw.ok() && isStreamPath(rest) {
+		s.meter.MarkActive(id)
+	}
 }
+
+func isStreamPath(p string) bool {
+	return p == "/v2/pipeline" || p == "/v3/pipeline" || p == "/v3/cursor"
+}
+
+// statusWriter captures the response status. It exposes the wrapped writer
+// through Unwrap so http.ResponseController still reaches Flush and deadlines.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// ok reports whether the response status is 200; no write means an implicit 200.
+func (w *statusWriter) ok() bool { return w.status == 0 || w.status == http.StatusOK }
 
 // maxPageCount converts a size limit to pages. A positive limit smaller than
 // one page yields 1, because 0 means unlimited.

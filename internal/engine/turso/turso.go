@@ -362,7 +362,7 @@ func bindValue(st ffi.Statement, pos int, v engine.Value) error {
 	return nil
 }
 
-func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (engine.ExecResult, error) {
+func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.SequenceCheck) (engine.ExecResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -381,7 +381,11 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtS
 		text := rest[:off]
 		rest = rest[off:]
 		if check != nil {
-			if err := check(text); err != nil {
+			reject, err := check(text)
+			if err == nil && reject && !isReadonlyOrTxControl(text) {
+				err = engine.ErrWriteRejected
+			}
+			if err != nil {
 				release(st)
 				return total, err
 			}

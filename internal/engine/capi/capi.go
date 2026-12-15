@@ -529,7 +529,7 @@ func (c *conn) bindValue(st uintptr, pos int, v engine.Value) error {
 	return nil
 }
 
-func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (engine.ExecResult, error) {
+func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.SequenceCheck) (engine.ExecResult, error) {
 	if c.closed {
 		return engine.ExecResult{}, closedErr()
 	}
@@ -546,7 +546,11 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtS
 		text := rest[:off]
 		rest = rest[off:]
 		if check != nil {
-			if err := check(text); err != nil {
+			reject, err := check(text)
+			if err == nil && reject && c.lib.stmtReadonly(st) == 0 {
+				err = engine.ErrWriteRejected
+			}
+			if err != nil {
 				c.release(st)
 				return total, err
 			}

@@ -46,6 +46,9 @@ type Stmt struct {
 // Stmt.RejectWrites is set.
 var ErrWriteRejected = errors.New("engine: statement would write")
 
+// SequenceCheck is called by ExecuteSequence before each statement.
+type SequenceCheck func(stmtSQL string) (rejectWrites bool, err error)
+
 type ExecResult struct {
 	AffectedRowCount uint64
 	LastInsertRowID  *int64
@@ -103,9 +106,11 @@ type Conn interface {
 	Execute(ctx context.Context, s Stmt, sink RowSink) (ExecResult, error)
 	// ExecuteSequence runs every statement in sql in order. check is called
 	// with each statement's text before it runs; an error from check stops
-	// execution and is returned unchanged. The result sums the counters of the
-	// statements that ran.
-	ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (ExecResult, error)
+	// execution and is returned unchanged. When check returns rejectWrites,
+	// the statement is treated as with Stmt.RejectWrites and a write stops
+	// execution with ErrWriteRejected. Statements that already ran keep their
+	// effect. The result sums the counters of the statements that ran.
+	ExecuteSequence(ctx context.Context, sql string, check SequenceCheck) (ExecResult, error)
 	Describe(ctx context.Context, sql string) (DescribeResult, error)
 	IsAutocommit() bool
 	// Close rolls back any open transaction.

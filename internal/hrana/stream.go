@@ -26,6 +26,10 @@ type StreamOptions struct {
 	// StatementTimeout bounds one statement: an execute request, each batch
 	// or cursor step, and a whole sequence. Zero means no limit.
 	StatementTimeout time.Duration
+	// DBID and Meter enable usage recording and quota checks. A nil Meter
+	// disables both.
+	DBID  string
+	Meter Meter
 }
 
 // Stream is the state of one Hrana stream: a connection and its stored SQL.
@@ -65,7 +69,21 @@ func (s *Stream) HasState() bool {
 
 func (s *Stream) Close() error { return s.conn.Close() }
 
+const (
+	readQuotaMessage  = "rows read quota exceeded for this month"
+	writeQuotaMessage = "rows written quota exceeded for this month"
+)
+
+// errQuotaGate stops a sequence when the quota gate fails a statement; the
+// gate's *Error is returned to the client.
+var errQuotaGate = errors.New("hrana: quota gate")
+
+func quotaError(msg string) *Error { return &Error{Code: "QUOTA_EXCEEDED", Message: msg} }
+
 func toError(err error) *Error {
+	if errors.Is(err, engine.ErrWriteRejected) {
+		return quotaError(writeQuotaMessage)
+	}
 	var ee *engine.Error
 	if errors.As(err, &ee) {
 		return &Error{Message: ee.Message, Code: ee.Code, ExtendedCode: ee.ExtendedCode}
@@ -150,9 +168,26 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		}
 		sctx, cancel, convert := s.stmtContext(ctx)
 		defer cancel()
-		_, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) error {
-			return policy.Check(stmt, s.opts.ReadOnly)
+		// The quota gate runs per statement, as for execute: COMMIT, END and
+		// ROLLBACK always run, and under a write block only writes fail.
+		var gateErr *Error
+		res, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) (bool, error) {
+			if err := policy.Check(stmt, s.opts.ReadOnly); err != nil {
+				return false, err
+			}
+			reject, herr := s.quotaGate(ctx, stmt)
+			if herr != nil {
+				gateErr = herr
+				return false, errQuotaGate
+			}
+			return reject, nil
 		})
+		if res.RowsRead > 0 || res.RowsWritten > 0 {
+			s.record(res)
+		}
+		if gateErr != nil && errors.Is(err, errQuotaGate) {
+			return nil, gateErr
+		}
 		if err != nil {
 			return nil, convert(err)
 		}
@@ -193,8 +228,36 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 	return nil, inputError("unknown request type %q", req.Type)
 }
 
-// prepare resolves, converts and policy-checks a statement.
-func (s *Stream) prepare(st Stmt) (engine.Stmt, *Error) {
+func (s *Stream) record(res engine.ExecResult) {
+	if s.opts.Meter != nil {
+		s.opts.Meter.Record(s.opts.DBID, res.RowsRead, res.RowsWritten)
+	}
+}
+
+// quotaGate consults the meter before a statement. It fails the statement
+// when reads are blocked (COMMIT, END and ROLLBACK are exempt) and reports
+// whether writes must be rejected.
+func (s *Stream) quotaGate(ctx context.Context, sql string) (rejectWrites bool, herr *Error) {
+	if s.opts.Meter == nil {
+		return false, nil
+	}
+	st, err := s.opts.Meter.Status(ctx, s.opts.DBID)
+	if err != nil {
+		return false, &Error{Code: "INTERNAL_ERROR", Message: err.Error()}
+	}
+	if st.ReadBlocked {
+		switch policy.FirstKeyword(sql) {
+		case "COMMIT", "END", "ROLLBACK":
+		default:
+			return false, quotaError(readQuotaMessage)
+		}
+	}
+	return st.WriteBlocked, nil
+}
+
+// prepare resolves, converts and policy-checks a statement, then applies the
+// quota gate.
+func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
 	sql, herr := s.resolveSQL(st.SQL, st.SQLID)
 	if herr != nil {
 		return engine.Stmt{}, herr
@@ -206,6 +269,11 @@ func (s *Stream) prepare(st Stmt) (engine.Stmt, *Error) {
 	if err != nil {
 		return engine.Stmt{}, inputError("%v", err)
 	}
+	reject, herr := s.quotaGate(ctx, sql)
+	if herr != nil {
+		return engine.Stmt{}, herr
+	}
+	es.RejectWrites = reject
 	return es, nil
 }
 
@@ -364,7 +432,7 @@ func (c *collectSink) Row(row []engine.Value) error {
 }
 
 func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
-	es, herr := s.prepare(st)
+	es, herr := s.prepare(ctx, st)
 	if herr != nil {
 		return nil, herr
 	}
@@ -374,6 +442,7 @@ func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
 	start := nowFunc()
 	res, err := s.conn.Execute(sctx, es, sink)
 	elapsed := nowFunc().Sub(start)
+	s.record(res)
 	if err != nil {
 		return nil, convert(err)
 	}
@@ -389,8 +458,8 @@ func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
 		Rows:             sink.rows,
 		AffectedRowCount: res.AffectedRowCount,
 		LastInsertRowID:  lastInsertID(res),
-		RowsRead:         0,
-		RowsWritten:      0,
+		RowsRead:         res.RowsRead,
+		RowsWritten:      res.RowsWritten,
 		QueryDurationMs:  float64(elapsed.Microseconds()) / 1000,
 	}, nil
 }

@@ -142,7 +142,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 		if !ok {
 			continue
 		}
-		es, herr := s.prepare(step.Stmt)
+		es, herr := s.prepare(ctx, step.Stmt)
 		if herr != nil {
 			if e := stepErr(i, herr); e != nil {
 				return e
@@ -153,6 +153,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 		sctx, cancel, convert := s.stmtContext(ctx)
 		res, err := s.conn.Execute(sctx, es, sink)
 		cancel()
+		s.record(res)
 		if sink.emitErr != nil {
 			return sink.emitErr
 		}

@@ -1,0 +1,286 @@
+package hrana
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
+	"github.com/MunifTanjim/sqlite-server/internal/metering"
+)
+
+type fakeMeter struct {
+	mu            sync.Mutex
+	status        metering.Status
+	statusErr     error
+	read, written uint64
+	records       int
+}
+
+func (m *fakeMeter) Status(context.Context, string) (metering.Status, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status, m.statusErr
+}
+
+func (m *fakeMeter) Record(_ string, r, w uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.read += r
+	m.written += w
+	m.records++
+}
+
+func (m *fakeMeter) set(s metering.Status) {
+	m.mu.Lock()
+	m.status = s
+	m.mu.Unlock()
+}
+
+func (m *fakeMeter) counts() (uint64, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.read, m.written
+}
+
+func newQuotaStream(t *testing.T, m Meter) *Stream {
+	t.Helper()
+	lib, err := capi.Load(enginetest.LibPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "q.db"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := StreamOptions{DBID: "db1"}
+	if m != nil {
+		o.Meter = m
+	}
+	s, err := NewStream(conn, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func wantQuota(t *testing.T, r StreamResult, msg string) {
+	t.Helper()
+	wantErrCode(t, r, "QUOTA_EXCEEDED")
+	if r.Error.Message != msg {
+		t.Fatalf("message = %q, want %q", r.Error.Message, msg)
+	}
+}
+
+func TestQuotaRecordsPerStatementKind(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+
+	_, base := m.counts()
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES (1),(2),(3)")))
+	if _, w := m.counts(); w-base != 3 {
+		t.Fatalf("execute wrote %d, want 3", w-base)
+	}
+
+	_, base = m.counts()
+	mustOK(t, s.Handle(ctx, batchReq(step("INSERT INTO t VALUES (4)", nil), step("INSERT INTO t VALUES (5)", nil))))
+	if _, w := m.counts(); w-base != 2 {
+		t.Fatalf("batch wrote %d, want 2", w-base)
+	}
+
+	_, base = m.counts()
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("INSERT INTO t VALUES (6),(7)", nil)}}, func(CursorEntry) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, w := m.counts(); w-base != 2 {
+		t.Fatalf("cursor wrote %d, want 2", w-base)
+	}
+
+	_, base = m.counts()
+	sql := "INSERT INTO t VALUES (8); INSERT INTO t VALUES (9)"
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &sql}))
+	if _, w := m.counts(); w-base != 2 {
+		t.Fatalf("sequence wrote %d, want 2", w-base)
+	}
+
+	r0, _ := m.counts()
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+	if r, _ := m.counts(); r == r0 {
+		t.Fatal("select recorded no rows read")
+	}
+}
+
+func TestQuotaRecordsOnFailure(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE u(x UNIQUE)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO u VALUES (1)")))
+	n := m.records
+	wantErrCode(t, s.Handle(ctx, execReq("INSERT INTO u VALUES (2),(1)")), "SQLITE_CONSTRAINT")
+	if m.records != n+1 {
+		t.Fatalf("failed statement was not recorded")
+	}
+}
+
+func TestQuotaWriteBlockedMidTransaction(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES (1)")))
+	m.set(metering.Status{WriteBlocked: true})
+	wantQuota(t, s.Handle(ctx, execReq("INSERT INTO t VALUES (2)")), "rows written quota exceeded for this month")
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+	mustOK(t, s.Handle(ctx, execReq("COMMIT")))
+	if !s.conn.IsAutocommit() {
+		t.Fatal("still in a transaction")
+	}
+	if got := count(t, s, "SELECT count(*) FROM t"); got != "1" {
+		t.Fatalf("count = %s, want 1", got)
+	}
+}
+
+func TestQuotaReadBlockedAllowsRollback(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	m.set(metering.Status{ReadBlocked: true})
+	wantQuota(t, s.Handle(ctx, execReq("SELECT 1")), "rows read quota exceeded for this month")
+	wantQuota(t, s.Handle(ctx, execReq("INSERT INTO nope VALUES (1)")), "rows read quota exceeded for this month")
+	mustOK(t, s.Handle(ctx, execReq("/* c */ rollback")))
+	if !s.conn.IsAutocommit() {
+		t.Fatal("rollback did not leave the transaction")
+	}
+}
+
+func TestQuotaBlockedStatementsAreNotRecorded(t *testing.T) {
+	m := &fakeMeter{status: metering.Status{ReadBlocked: true}}
+	s := newQuotaStream(t, m)
+	wantQuota(t, s.Handle(context.Background(), execReq("SELECT 1")), "rows read quota exceeded for this month")
+	if m.records != 0 {
+		t.Fatalf("records = %d, want 0", m.records)
+	}
+}
+
+func TestQuotaBatchAndCursorBlocked(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	m.set(metering.Status{WriteBlocked: true})
+	res := mustOK(t, s.Handle(ctx, batchReq(step("INSERT INTO t VALUES (1)", nil), step("SELECT 1", nil)))).Result.(BatchResult)
+	if res.StepErrors[0] == nil || res.StepErrors[0].Code != "QUOTA_EXCEEDED" || res.StepResults[1] == nil {
+		t.Fatalf("batch: %+v", res)
+	}
+	var types []string
+	var code string
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("INSERT INTO t VALUES (1)", nil), step("SELECT 1", nil)}}, func(e CursorEntry) error {
+		types = append(types, e.Type)
+		if e.Error != nil {
+			code = e.Error.Code
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != "QUOTA_EXCEEDED" || types[0] != "step_error" {
+		t.Fatalf("cursor entries %v code %q", types, code)
+	}
+}
+
+func seqReq(sql string) StreamRequest { return StreamRequest{Type: "sequence", SQL: &sql} }
+
+func TestQuotaSequenceReadBlocked(t *testing.T) {
+	m := &fakeMeter{status: metering.Status{ReadBlocked: true}}
+	s := newQuotaStream(t, m)
+	wantQuota(t, s.Handle(context.Background(), seqReq("SELECT 1; SELECT 2")), "rows read quota exceeded for this month")
+	if m.records != 0 {
+		t.Fatalf("records = %d, want 0", m.records)
+	}
+}
+
+// COMMIT, END and ROLLBACK always run, including inside a sequence.
+func TestQuotaSequenceReadBlockedAllowsTxEnd(t *testing.T) {
+	for _, end := range []string{"ROLLBACK", "COMMIT", "END"} {
+		t.Run(end, func(t *testing.T) {
+			m := &fakeMeter{}
+			s := newQuotaStream(t, m)
+			ctx := context.Background()
+			mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+			m.set(metering.Status{ReadBlocked: true})
+			mustOK(t, s.Handle(ctx, seqReq(end)))
+			if !s.conn.IsAutocommit() {
+				t.Fatalf("%s did not leave the transaction", end)
+			}
+		})
+	}
+}
+
+func TestQuotaSequenceReadBlockedStopsAtFirstBlocked(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	m.set(metering.Status{ReadBlocked: true})
+	wantQuota(t, s.Handle(ctx, seqReq("ROLLBACK; SELECT 1")), "rows read quota exceeded for this month")
+	if !s.conn.IsAutocommit() {
+		t.Fatal("ROLLBACK before the blocked statement did not run")
+	}
+}
+
+func TestQuotaSequenceWriteBlocked(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	m.set(metering.Status{WriteBlocked: true})
+	wantQuota(t, s.Handle(ctx, seqReq("SELECT 1; INSERT INTO t VALUES (1)")), "rows written quota exceeded for this month")
+	m.set(metering.Status{})
+	if got := count(t, s, "SELECT count(*) FROM t"); got != "0" {
+		t.Fatalf("count = %s, want 0", got)
+	}
+}
+
+func TestQuotaSequenceWriteBlockedAllowsReads(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStream(t, m)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	m.set(metering.Status{WriteBlocked: true})
+	mustOK(t, s.Handle(ctx, seqReq("SELECT 1; SELECT count(*) FROM t")))
+	mustOK(t, s.Handle(ctx, seqReq("BEGIN; SELECT * FROM t; COMMIT")))
+	if !s.conn.IsAutocommit() {
+		t.Fatal("still in a transaction")
+	}
+}
+
+func TestQuotaStatusError(t *testing.T) {
+	m := &fakeMeter{statusErr: errors.New("boom")}
+	s := newQuotaStream(t, m)
+	wantErrCode(t, s.Handle(context.Background(), execReq("SELECT 1")), "INTERNAL_ERROR")
+}
+
+func TestQuotaNilMeter(t *testing.T) {
+	s := newQuotaStream(t, nil)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES (1)")))
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+}
