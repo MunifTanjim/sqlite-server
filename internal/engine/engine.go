@@ -3,6 +3,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -35,7 +36,15 @@ type Stmt struct {
 	Args      []Value
 	NamedArgs map[string]Value
 	WantRows  bool
+	// RejectWrites makes Execute fail with ErrWriteRejected, before stepping,
+	// when the statement is not read-only. Transaction control statements
+	// (BEGIN, COMMIT, END, ROLLBACK) are always allowed.
+	RejectWrites bool
 }
+
+// ErrWriteRejected is returned for a non-read-only statement when
+// Stmt.RejectWrites is set.
+var ErrWriteRejected = errors.New("engine: statement would write")
 
 type ExecResult struct {
 	AffectedRowCount uint64
@@ -89,11 +98,14 @@ type DB interface {
 }
 
 type Conn interface {
+	// Execute runs one statement. ExecResult counters are valid even when
+	// err != nil: they cover the work done before the failure.
 	Execute(ctx context.Context, s Stmt, sink RowSink) (ExecResult, error)
 	// ExecuteSequence runs every statement in sql in order. check is called
 	// with each statement's text before it runs; an error from check stops
-	// execution and is returned unchanged.
-	ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) error
+	// execution and is returned unchanged. The result sums the counters of the
+	// statements that ran.
+	ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (ExecResult, error)
 	Describe(ctx context.Context, sql string) (DescribeResult, error)
 	IsAutocommit() bool
 	// Close rolls back any open transaction.

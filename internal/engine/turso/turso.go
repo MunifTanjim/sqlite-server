@@ -197,7 +197,22 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 	if err := bindArgs(st, s); err != nil {
 		return engine.ExecResult{}, err
 	}
+	if s.RejectWrites && !isReadonlyOrTxControl(s.SQL) {
+		return engine.ExecResult{}, engine.ErrWriteRejected
+	}
 	return c.run(ctx, st, s.WantRows, sink)
+}
+
+// isReadonlyOrTxControl reports whether sql may run when writes are rejected.
+func isReadonlyOrTxControl(sql string) bool {
+	words := sqlWords(sql)
+	if len(words) > 0 {
+		switch words[0] {
+		case "BEGIN", "COMMIT", "END", "ROLLBACK":
+			return true
+		}
+	}
+	return isReadonly(sql, words)
 }
 
 func (c *conn) run(ctx context.Context, st ffi.Statement, wantRows bool, sink engine.RowSink) (engine.ExecResult, error) {
@@ -347,34 +362,37 @@ func bindValue(st ffi.Statement, pos int, v engine.Value) error {
 	return nil
 }
 
-func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) error {
+func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (engine.ExecResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return &engine.Error{Code: "SQLITE_MISUSE", Message: "connection is closed"}
+		return engine.ExecResult{}, &engine.Error{Code: "SQLITE_MISUSE", Message: "connection is closed"}
 	}
+	var total engine.ExecResult
 	rest := sql
 	for {
 		st, off, err := ffi.ConnectionPrepareFirst(c.h, rest)
 		if err != nil {
-			return mapError(err)
+			return total, mapError(err)
 		}
 		if st == nil {
-			return nil
+			return total, nil
 		}
 		text := rest[:off]
 		rest = rest[off:]
 		if check != nil {
 			if err := check(text); err != nil {
 				release(st)
-				return err
+				return total, err
 			}
 		}
-		_, err = c.run(ctx, st, false, nil)
+		res, err := c.run(ctx, st, false, nil)
 		release(st)
 		if err != nil {
-			return err
+			return total, err
 		}
+		total.RowsRead += res.RowsRead
+		total.RowsWritten += res.RowsWritten
 	}
 }
 

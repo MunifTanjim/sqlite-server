@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -32,6 +33,10 @@ const (
 	rcNotADB     = 26
 	rcRow        = 100
 	rcDone       = 101
+
+	// sqlite3_stmt_status counters.
+	stmtStatusRowsRead    = 1025
+	stmtStatusRowsWritten = 1026
 
 	typeInteger = 1
 	typeFloat   = 2
@@ -231,11 +236,22 @@ func closedErr() error {
 	return &engine.Error{Code: "SQLITE_MISUSE", Message: "connection is closed"}
 }
 
-func interruptErr(err error) error {
-	return &engine.Error{Code: "SQLITE_INTERRUPT", Message: "interrupted: " + err.Error()}
+// interruptError is an engine.Error with code SQLITE_INTERRUPT that also
+// unwraps to the context error that caused it.
+type interruptError struct {
+	err *engine.Error
+	ctx error
 }
 
-// step advances the statement. ctx is checked between steps.
+func (e *interruptError) Error() string   { return e.err.Error() }
+func (e *interruptError) Unwrap() []error { return []error{e.err, e.ctx} }
+
+func interruptErr(ctxErr error) error {
+	return &interruptError{err: &engine.Error{Code: "SQLITE_INTERRUPT", Message: ctxErr.Error()}, ctx: ctxErr}
+}
+
+// step advances the statement. ctx is checked between steps. A step interrupted
+// through the context returns the context's error.
 func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, interruptErr(err)
@@ -244,7 +260,35 @@ func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 	if rc == rcRow || rc == rcDone {
 		return rc, nil
 	}
+	if rc&0xff == rcInterrupt {
+		if err := ctx.Err(); err != nil {
+			return 0, interruptErr(err)
+		}
+	}
 	return 0, c.errorFor(rc)
+}
+
+// watch interrupts the connection when ctx ends, for as long as the returned
+// function has not been called. After done returns, no interrupt can be issued
+// for this watch. fired reports whether an interrupt was issued.
+func (c *conn) watch(ctx context.Context) (done func() (fired bool)) {
+	var mu sync.Mutex
+	active, fired := true, false
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if active {
+			fired = true
+			c.lib.interrupt(c.h)
+		}
+	})
+	return func() bool {
+		stop()
+		mu.Lock()
+		defer mu.Unlock()
+		active = false
+		return fired
+	}
 }
 
 func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) (engine.ExecResult, error) {
@@ -268,6 +312,9 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 		return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement"}
 	}
 
+	if s.RejectWrites && c.lib.stmtReadonly(st) == 0 {
+		return engine.ExecResult{}, engine.ErrWriteRejected
+	}
 	if err := c.bindArgs(st, s); err != nil {
 		return engine.ExecResult{}, err
 	}
@@ -289,10 +336,57 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 	if wantRows && peeker != nil {
 		hdr = make([]engine.ValueHeader, ncols)
 	}
+	done := c.watch(ctx)
+	err := c.stepAll(ctx, st, ncols, wantRows, sink, peeker, hdr)
+	// The counters are valid after an error too.
+	res := engine.ExecResult{
+		RowsRead:    uint64(max(c.lib.stmtStatus(st, stmtStatusRowsRead, 0), 0)),
+		RowsWritten: uint64(max(c.lib.stmtStatus(st, stmtStatusRowsWritten, 0), 0)),
+	}
+	if done() {
+		// An interrupt may land just as the last step finishes. The engine then
+		// leaves its interrupt flag set, which would fail the connection's next
+		// statement. Finishing another statement clears it.
+		c.clearInterrupt()
+		if err == nil {
+			// The call still fails so the outcome does not depend on the race.
+			err = interruptErr(ctx.Err())
+		}
+	}
+	if err != nil {
+		return res, err
+	}
+	if dml && c.lib.stmtReadonly(st) == 0 {
+		res.AffectedRowCount = uint64(max(c.lib.changes(c.h), 0))
+	}
+	if res.AffectedRowCount > 0 {
+		id := c.lib.lastInsertRowid(c.h)
+		res.LastInsertRowID = &id
+	}
+	return res, nil
+}
+
+// clearInterrupt runs a trivial statement to completion and ignores its
+// result. At TURSO_REF v0.8.4, the engine clears a pending interrupt when the
+// last active statement of the connection is released (statement.rs,
+// clear_interrupt_if_idle), but Connection::interrupt (connection.rs) checks
+// for an active statement and sets the flag without a lock, so an interrupt
+// racing with the final step can leave the flag set on an idle connection.
+func (c *conn) clearInterrupt() {
+	st, _, err := c.prepare("SELECT 1")
+	if err != nil || st == 0 {
+		return
+	}
+	for c.lib.step(st) == rcRow {
+	}
+	c.lib.finalize(st)
+}
+
+func (c *conn) stepAll(ctx context.Context, st uintptr, ncols int, wantRows bool, sink engine.RowSink, peeker engine.RowPeeker, hdr []engine.ValueHeader) error {
 	for {
 		rc, err := c.step(ctx, st)
 		if err != nil {
-			return engine.ExecResult{}, err
+			return err
 		}
 		if rc != rcRow {
 			break
@@ -306,19 +400,11 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 				row[i] = c.readValue(st, int32(i))
 			}
 			if err := sink.Row(row); err != nil {
-				return engine.ExecResult{}, err
+				return err
 			}
 		}
 	}
-	var res engine.ExecResult
-	if dml && c.lib.stmtReadonly(st) == 0 {
-		res.AffectedRowCount = uint64(max(c.lib.changes(c.h), 0))
-	}
-	if res.AffectedRowCount > 0 {
-		id := c.lib.lastInsertRowid(c.h)
-		res.LastInsertRowID = &id
-	}
-	return res, nil
+	return nil
 }
 
 func (c *conn) columns(st uintptr, n int) []engine.Col {
@@ -443,31 +529,34 @@ func (c *conn) bindValue(st uintptr, pos int, v engine.Value) error {
 	return nil
 }
 
-func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) error {
+func (c *conn) ExecuteSequence(ctx context.Context, sql string, check func(stmtSQL string) error) (engine.ExecResult, error) {
 	if c.closed {
-		return closedErr()
+		return engine.ExecResult{}, closedErr()
 	}
+	var total engine.ExecResult
 	rest := sql
 	for {
 		st, off, err := c.prepare(rest)
 		if err != nil {
-			return err
+			return total, err
 		}
 		if st == 0 {
-			return nil
+			return total, nil
 		}
 		text := rest[:off]
 		rest = rest[off:]
 		if check != nil {
 			if err := check(text); err != nil {
 				c.release(st)
-				return err
+				return total, err
 			}
 		}
-		_, err = c.run(ctx, st, false, false, nil)
+		res, err := c.run(ctx, st, false, false, nil)
 		c.release(st)
+		total.RowsRead += res.RowsRead
+		total.RowsWritten += res.RowsWritten
 		if err != nil {
-			return err
+			return total, err
 		}
 	}
 }

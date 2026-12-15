@@ -325,11 +325,42 @@ func Run(t *testing.T, e engine.Engine) {
 		wantCode(t, last, "SQLITE_FULL", "")
 	})
 
+	t.Run("SequenceInserts", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE q (x)")
+		if _, err := c.ExecuteSequence(context.Background(),
+			"INSERT INTO q VALUES (1); INSERT INTO q VALUES (2);", nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := query(t, c, "SELECT count(*) FROM q").rows[0][0].Int; n != 2 {
+			t.Errorf("count = %d, want 2", n)
+		}
+	})
+
+	t.Run("RejectWrites", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE rw (x)")
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO rw VALUES (1)", RejectWrites: true}, &collector{})
+		if !errors.Is(err, engine.ErrWriteRejected) {
+			t.Fatalf("err = %v, want ErrWriteRejected", err)
+		}
+		if n := query(t, c, "SELECT count(*) FROM rw").rows[0][0].Int; n != 0 {
+			t.Errorf("count = %d, want 0", n)
+		}
+		for _, sql := range []string{"SELECT 1", "BEGIN", "SELECT count(*) FROM rw", "COMMIT", "BEGIN", "ROLLBACK"} {
+			if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, RejectWrites: true, WantRows: true}, &collector{}); err != nil {
+				t.Errorf("%s with RejectWrites: %v", sql, err)
+			}
+		}
+	})
+
 	t.Run("SequenceRunsAllAndChecks", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
 		var seen []string
-		err := c.ExecuteSequence(context.Background(),
+		_, err := c.ExecuteSequence(context.Background(),
 			"CREATE TABLE s (x); INSERT INTO s VALUES (1);\n INSERT INTO s VALUES (2) -- end",
 			func(sql string) error { seen = append(seen, strings.TrimSpace(sql)); return nil })
 		if err != nil {
@@ -346,7 +377,7 @@ func Run(t *testing.T, e engine.Engine) {
 
 		stop := errors.New("blocked")
 		calls := 0
-		err = c.ExecuteSequence(context.Background(),
+		_, err = c.ExecuteSequence(context.Background(),
 			"INSERT INTO s VALUES (3); INSERT INTO s VALUES (4); INSERT INTO s VALUES (5)",
 			func(string) error {
 				calls++

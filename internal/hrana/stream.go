@@ -114,7 +114,7 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		if herr != nil {
 			return nil, herr
 		}
-		err := s.conn.ExecuteSequence(ctx, sql, func(stmt string) error {
+		_, err := s.conn.ExecuteSequence(ctx, sql, func(stmt string) error {
 			return policy.Check(stmt, s.opts.ReadOnly)
 		})
 		if err != nil {
