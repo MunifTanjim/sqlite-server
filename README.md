@@ -61,8 +61,9 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   adapter and logs a warning at startup.
 - `--engine-lib PATH` (env `SQLITE_SERVER_ENGINE_LIB`): the library for `capi`.
   Default: `libturso_sqlite3.so` (`.dylib` on macOS) next to the executable.
-  Startup fails if the library is missing or lacks a required symbol; build it
-  with `make engine`.
+  Startup fails if the library is missing, lacks a required symbol, or is not
+  the Turso library (a stock SQLite library is refused); build it with
+  `make engine`.
 - `--statement-timeout DURATION` (default `30s`, env
   `SQLITE_SERVER_STATEMENT_TIMEOUT`): a statement that runs longer is interrupted
   and fails with code `SQLITE_INTERRUPT` and message

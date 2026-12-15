@@ -61,12 +61,21 @@ func DefaultLibPath() string {
 	return filepath.Join(filepath.Dir(exe), "libturso_sqlite3."+ext)
 }
 
+// tursoMarkerSymbol is exported by libturso_sqlite3 and not by stock SQLite.
+// Every sqlite3_* symbol below also exists in stock SQLite, which passes the
+// symbol check but owns column_name strings (freeing them aborts the process)
+// and reports no row counters. Load requires the marker to refuse it.
+const tursoMarkerSymbol = "turso_enable_experimental"
+
 // Load opens the library at path and resolves every required symbol. The
 // error names the path and, when a symbol is missing, the first one.
 func Load(path string) (*Lib, error) {
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
 		return nil, fmt.Errorf("capi: load %s: %w", path, err)
+	}
+	if _, err := purego.Dlsym(h, tursoMarkerSymbol); err != nil {
+		return nil, fmt.Errorf("capi: load %s: missing symbol %s, not a Turso library: %w", path, tursoMarkerSymbol, err)
 	}
 	l := &Lib{}
 	for _, s := range []struct {

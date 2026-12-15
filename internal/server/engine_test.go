@@ -79,6 +79,43 @@ func TestEngineLibMissing(t *testing.T) {
 	}
 }
 
+// stockSQLitePaths lists common locations of a stock (non-Turso) libsqlite3.
+var stockSQLitePaths = []string{
+	"/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
+	"/usr/lib/aarch64-linux-gnu/libsqlite3.so.0",
+	"/usr/lib64/libsqlite3.so.0",
+	"/usr/lib/libsqlite3.so.0",
+	"/lib/x86_64-linux-gnu/libsqlite3.so.0",
+	"/home/linuxbrew/.linuxbrew/lib/libsqlite3.so.0",
+	"/usr/lib/libsqlite3.dylib",
+	"/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+}
+
+// A stock SQLite exports every sqlite3_* symbol capi uses but is not the
+// Turso library; startup must refuse it rather than crash on the first open.
+func TestEngineLibStockSQLite(t *testing.T) {
+	var p string
+	for _, c := range stockSQLitePaths {
+		if _, err := os.Stat(c); err == nil {
+			p = c
+			break
+		}
+	}
+	if p == "" {
+		t.Skip("no system libsqlite3 found")
+	}
+	s, err := New(engineCfg(t, "capi", p))
+	if err == nil {
+		s.closeResources()
+		t.Fatal("want error")
+	}
+	for _, want := range []string{p, "turso_enable_experimental", "make engine"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
+	}
+}
+
 func TestUnknownEngine(t *testing.T) {
 	if s, err := New(engineCfg(t, "sqlite", "")); err == nil {
 		s.closeResources()
