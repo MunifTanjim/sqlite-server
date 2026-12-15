@@ -21,6 +21,8 @@ type HandlerOptions struct {
 	// response and before each cursor entry, so a peer that stops reading
 	// cannot hold a stream lease indefinitely. Default 30s.
 	WriteTimeout time.Duration
+	// StatementTimeout is passed to each stream. Zero means no limit.
+	StatementTimeout time.Duration
 }
 
 type handler struct {
@@ -135,7 +137,7 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes})
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, StatementTimeout: h.opts.StatementTimeout})
 	if err != nil {
 		conn.Close()
 		release()

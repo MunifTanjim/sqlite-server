@@ -150,7 +150,9 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 			continue
 		}
 		sink := &cursorSink{step: uint32(i), emit: emit, maxRow: s.opts.MaxResponseBytes}
-		res, err := s.conn.Execute(ctx, es, sink)
+		sctx, cancel, convert := s.stmtContext(ctx)
+		res, err := s.conn.Execute(sctx, es, sink)
+		cancel()
 		if sink.emitErr != nil {
 			return sink.emitErr
 		}
@@ -166,7 +168,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 			continue
 		}
 		if err != nil {
-			if e := stepErr(i, toError(err)); e != nil {
+			if e := stepErr(i, convert(err)); e != nil {
 				return e
 			}
 			continue

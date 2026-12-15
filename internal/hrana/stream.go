@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -22,6 +23,9 @@ type StreamOptions struct {
 	// whole, but each cursor row is limited to MaxResponseBytes. Zero means
 	// 10 MiB.
 	MaxResponseBytes int
+	// StatementTimeout bounds one statement: an execute request, each batch
+	// or cursor step, and a whole sequence. Zero means no limit.
+	StatementTimeout time.Duration
 }
 
 // Stream is the state of one Hrana stream: a connection and its stored SQL.
@@ -69,6 +73,36 @@ func toError(err error) *Error {
 	return &Error{Message: err.Error(), Code: "SQLITE_UNKNOWN"}
 }
 
+// stmtContext derives the context for one statement. The returned function
+// converts an error from that statement: when the statement deadline expired
+// while the parent was still live, it becomes the in-band timeout error.
+func (s *Stream) stmtContext(ctx context.Context) (context.Context, context.CancelFunc, func(error) *Error) {
+	if s.opts.StatementTimeout <= 0 {
+		return ctx, func() {}, toError
+	}
+	sctx, cancel := context.WithTimeout(ctx, s.opts.StatementTimeout)
+	convert := func(err error) *Error {
+		if isInterrupt(err) && errors.Is(sctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return &Error{
+				Code:    "SQLITE_INTERRUPT",
+				Message: fmt.Sprintf("statement timed out after %s", s.opts.StatementTimeout),
+			}
+		}
+		return toError(err)
+	}
+	return sctx, cancel, convert
+}
+
+// isInterrupt reports whether err is a statement interrupt: a context
+// deadline, or an engine SQLITE_INTERRUPT (the turso adapter's form).
+func isInterrupt(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ee *engine.Error
+	return errors.As(err, &ee) && ee.Code == "SQLITE_INTERRUPT"
+}
+
 func inputError(format string, args ...any) *Error {
 	return &Error{Message: fmt.Sprintf(format, args...), Code: "SQL_INPUT_ERROR"}
 }
@@ -114,11 +148,13 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		if herr != nil {
 			return nil, herr
 		}
-		_, err := s.conn.ExecuteSequence(ctx, sql, func(stmt string) error {
+		sctx, cancel, convert := s.stmtContext(ctx)
+		defer cancel()
+		_, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) error {
 			return policy.Check(stmt, s.opts.ReadOnly)
 		})
 		if err != nil {
-			return nil, toError(err)
+			return nil, convert(err)
 		}
 		return &StreamResponse{Type: "sequence"}, nil
 	case "describe":
@@ -333,11 +369,13 @@ func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
 		return nil, herr
 	}
 	sink := &collectSink{budget: &s.budget}
+	sctx, cancel, convert := s.stmtContext(ctx)
+	defer cancel()
 	start := nowFunc()
-	res, err := s.conn.Execute(ctx, es, sink)
+	res, err := s.conn.Execute(sctx, es, sink)
 	elapsed := nowFunc().Sub(start)
 	if err != nil {
-		return nil, toError(err)
+		return nil, convert(err)
 	}
 	if sink.exceeded {
 		return nil, &Error{

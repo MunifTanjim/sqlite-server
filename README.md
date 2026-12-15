@@ -39,17 +39,35 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 
 ## Known limitations
 
-- A running statement cannot be cancelled. The Turso C ABI has no interrupt
-  call, so a client deadline or disconnect is honored only between result rows;
-  a single long step (for example `count(*)` over a large recursive CTE) runs
-  to completion. To bound the impact, each database admits at most
-  `--max-concurrent-per-db` (default 8) client requests at once; a request
-  that waits more than 5 seconds for a slot gets HTTP 503
-  `{"error":"too many concurrent requests for this database"}`.
+- With `--engine turso`, a running statement cannot be cancelled. The Turso C
+  ABI has no interrupt call, so a client deadline or disconnect is honored only
+  between result rows; a single long step (for example `count(*)` over a large
+  recursive CTE) runs to completion, `--statement-timeout` cannot stop it, and
+  rows read/written are not metered. To bound the impact, each database admits
+  at most `--max-concurrent-per-db` (default 8) client requests at once; a
+  request that waits more than 5 seconds for a slot gets HTTP 503
+  `{"error":"too many concurrent requests for this database"}`. The default
+  `--engine capi` interrupts running statements.
 - The `temp` schema is not available: `CREATE TEMP ...` and `temp.`-qualified
   names are rejected with `BLOCKED`, because TEMP storage is not bounded by the
   database size limit. This also rejects a table alias or CTE named `temp` used
   as a qualifier.
+
+## Engine and statement timeout
+
+- `--engine capi|turso` (default `capi`, env `SQLITE_SERVER_ENGINE`). `capi`
+  loads upstream's `libturso_sqlite3` at runtime, supports interrupting
+  statements and counts rows read and written. `turso` is the previous
+  adapter and logs a warning at startup.
+- `--engine-lib PATH` (env `SQLITE_SERVER_ENGINE_LIB`): the library for `capi`.
+  Default: `libturso_sqlite3.so` (`.dylib` on macOS) next to the executable.
+  Startup fails if the library is missing or lacks a required symbol; build it
+  with `make engine`.
+- `--statement-timeout DURATION` (default `30s`, env
+  `SQLITE_SERVER_STATEMENT_TIMEOUT`): a statement that runs longer is interrupted
+  and fails with code `SQLITE_INTERRUPT` and message
+  `statement timed out after 30s`. It applies to each execute, batch step,
+  cursor step and to a whole sequence.
 
 ## Development
 
@@ -57,5 +75,6 @@ Rust is needed only to build the engine library (`libturso_sqlite3`, built from 
 
 ## End-to-end tests
 
-`go test -tags e2e ./test/e2e/` runs the Go client tests. `make e2e` also runs
+`go test -tags e2e ./test/e2e/` runs the Go client tests, on the `capi` engine
+when the library is built (`make engine`) and on `turso` otherwise. `make e2e` also runs
 `@libsql/client` and `@tursodatabase/serverless` in a `node:22` Docker container.

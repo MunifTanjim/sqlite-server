@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 )
 
 const minAdminTokenLen = 32
@@ -34,6 +36,12 @@ type Config struct {
 	ReadTimeout time.Duration
 	// HTTPIdleTimeout bounds how long an idle keep-alive client connection stays open.
 	HTTPIdleTimeout time.Duration
+	// Engine selects the database engine adapter: "capi" or "turso".
+	Engine string
+	// EngineLib is the path of the turso_sqlite3 library used by the capi engine.
+	EngineLib string
+	// StatementTimeout interrupts a statement that runs longer.
+	StatementTimeout time.Duration
 }
 
 const defaultMaxBytes = 10 << 20
@@ -45,6 +53,8 @@ const (
 	DefaultMaxStreams         = 10000
 	DefaultReadTimeout        = 30 * time.Second
 	DefaultHTTPIdleTimeout    = 120 * time.Second
+	DefaultEngine             = "capi"
+	DefaultStatementTimeout   = 30 * time.Second
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -68,6 +78,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxStreams:         DefaultMaxStreams,
 		ReadTimeout:        DefaultReadTimeout,
 		HTTPIdleTimeout:    DefaultHTTPIdleTimeout,
+		Engine:             DefaultEngine,
+		EngineLib:          capi.DefaultLibPath(),
+		StatementTimeout:   DefaultStatementTimeout,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -86,6 +99,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
 	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
+	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "capi" or "turso"`)
+	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the turso_sqlite3 library used by the capi engine")
+	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
 
 	// Apply env values as defaults, so explicit flags override them.
 	var envErr error
@@ -119,6 +135,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 }
 
 func (c Config) validateLimits() error {
+	if c.Engine != "capi" && c.Engine != "turso" {
+		return fmt.Errorf("config: engine must be capi or turso, got %q", c.Engine)
+	}
 	for _, d := range []struct {
 		name string
 		v    time.Duration
@@ -128,6 +147,7 @@ func (c Config) validateLimits() error {
 		{"shutdown-timeout", c.ShutdownTimeout},
 		{"read-timeout", c.ReadTimeout},
 		{"http-idle-timeout", c.HTTPIdleTimeout},
+		{"statement-timeout", c.StatementTimeout},
 	} {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)

@@ -24,6 +24,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/config"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -75,7 +76,13 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, fmt.Errorf("server: create registry: %w", err)
 	}
-	mgr := dbmanager.New(turso.New(), cfg.DataDir, dbmanager.Options{IdleTimeout: cfg.IdleTimeout})
+	eng, err := newEngine(cfg)
+	if err != nil {
+		reg.Close()
+		store.Close()
+		return nil, err
+	}
+	mgr := dbmanager.New(eng, cfg.DataDir, dbmanager.Options{IdleTimeout: cfg.IdleTimeout})
 
 	s := &Server{
 		cfg:      cfg,
@@ -87,6 +94,7 @@ func New(cfg config.Config) (*Server, error) {
 			MaxRequestBytes:  cfg.MaxRequestBytes,
 			MaxResponseBytes: cfg.MaxResponseBytes,
 			WriteTimeout:     2 * cfg.StreamTimeout,
+			StatementTimeout: cfg.StatementTimeout,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		slotWait: defaultSlotWait,
@@ -111,6 +119,21 @@ func New(cfg config.Config) (*Server, error) {
 	return s, nil
 }
 
+func newEngine(cfg config.Config) (engine.Engine, error) {
+	switch cfg.Engine {
+	case "capi":
+		lib, err := capi.Load(cfg.EngineLib)
+		if err != nil {
+			return nil, fmt.Errorf("server: load engine library %s: %w (build it with \"make engine\")", cfg.EngineLib, err)
+		}
+		return capi.New(lib), nil
+	case "turso":
+		slog.Warn("engine turso: rows read and rows written are not metered, and running statements cannot be interrupted")
+		return turso.New(), nil
+	}
+	return nil, fmt.Errorf("server: unknown engine %q (want capi or turso)", cfg.Engine)
+}
+
 // withDefaults fills limits left zero by callers that build Config directly.
 func withDefaults(cfg config.Config) config.Config {
 	if cfg.MaxConcurrentPerDB <= 0 {
@@ -127,6 +150,15 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.HTTPIdleTimeout <= 0 {
 		cfg.HTTPIdleTimeout = config.DefaultHTTPIdleTimeout
+	}
+	if cfg.Engine == "" {
+		cfg.Engine = config.DefaultEngine
+	}
+	if cfg.EngineLib == "" {
+		cfg.EngineLib = capi.DefaultLibPath()
+	}
+	if cfg.StatementTimeout <= 0 {
+		cfg.StatementTimeout = config.DefaultStatementTimeout
 	}
 	return cfg
 }

@@ -25,6 +25,7 @@ import (
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
 
 	"github.com/MunifTanjim/sqlite-server/internal/config"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/server"
 )
 
@@ -35,9 +36,24 @@ type env struct {
 	admin  string
 }
 
+// e2eEngine picks capi when the engine library is available (same lookup as
+// enginetest.LibPath) and falls back to the turso adapter otherwise. With
+// REQUIRE_ENGINE_LIB=1 a missing library fails the run.
+func e2eEngine() (string, string) {
+	if lib := enginetest.FindLib(); lib != "" {
+		return "capi", lib
+	}
+	if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
+		panic("engine library missing and REQUIRE_ENGINE_LIB=1")
+	}
+	return "turso", ""
+}
+
 func startServer(t *testing.T) *env {
 	t.Helper()
 	dir := t.TempDir()
+	engineName, engineLib := e2eEngine()
+	t.Logf("e2e engine: %s", engineName)
 	s, err := server.New(config.Config{
 		Listen:           "127.0.0.1:0",
 		AdminListen:      "127.0.0.1:0",
@@ -49,6 +65,8 @@ func startServer(t *testing.T) *env {
 		ShutdownTimeout:  5 * time.Second,
 		MaxRequestBytes:  10 << 20,
 		MaxResponseBytes: 10 << 20,
+		Engine:           engineName,
+		EngineLib:        engineLib,
 	})
 	if err != nil {
 		t.Fatal(err)

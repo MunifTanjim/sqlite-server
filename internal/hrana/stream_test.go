@@ -8,8 +8,11 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 )
 
@@ -516,5 +519,134 @@ func TestCursorRowCap(t *testing.T) {
 	}
 	if count(t, s, "SELECT count(*) FROM c") != "0" {
 		t.Fatal("delete should have run to completion")
+	}
+}
+
+const longCount = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
+
+func newCapiStream(t *testing.T, o StreamOptions) *Stream {
+	t.Helper()
+	lib, err := capi.Load(enginetest.LibPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStream(conn, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+const timeoutMsg = "statement timed out after 200ms"
+
+func wantTimeout(t *testing.T, e *Error) {
+	t.Helper()
+	if e == nil || e.Code != "SQLITE_INTERRUPT" || e.Message != timeoutMsg {
+		t.Fatalf("want timeout error, got %+v", e)
+	}
+}
+
+func TestStatementTimeout(t *testing.T) {
+	s := newCapiStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond})
+	ctx := context.Background()
+	start := time.Now()
+	r := s.Handle(ctx, execReq(longCount))
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("took %s, want under 1s", d)
+	}
+	if r.Type != "error" {
+		t.Fatalf("want error, got %+v", r)
+	}
+	wantTimeout(t, r.Error)
+	if got := count(t, s, "SELECT 1"); got != "1" {
+		t.Errorf("next statement = %s", got)
+	}
+}
+
+func TestStatementTimeoutBatchSequenceCursor(t *testing.T) {
+	s := newCapiStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond})
+	ctx := context.Background()
+
+	br := mustOK(t, s.Handle(ctx, batchReq(step("SELECT 1", nil), step(longCount, nil), step("SELECT 2", nil)))).Result.(BatchResult)
+	if br.StepResults[0] == nil || br.StepResults[2] == nil {
+		t.Errorf("steps around the timeout must succeed: %+v", br)
+	}
+	wantTimeout(t, br.StepErrors[1])
+
+	seq := longCount + "; SELECT 1"
+	r := s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq})
+	if r.Type != "error" {
+		t.Fatalf("sequence: want error, got %+v", r)
+	}
+	wantTimeout(t, r.Error)
+
+	var entries []CursorEntry
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step(longCount, nil), step("SELECT 3", nil)}}, func(e CursorEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawTimeout, sawEnd bool
+	for _, e := range entries {
+		if e.Type == "step_error" && e.Error != nil && e.Error.Code == "SQLITE_INTERRUPT" && e.Error.Message == timeoutMsg {
+			sawTimeout = true
+		}
+		if e.Type == "step_end" {
+			sawEnd = true
+		}
+	}
+	if !sawTimeout || !sawEnd {
+		t.Errorf("cursor entries: timeout=%v end=%v: %+v", sawTimeout, sawEnd, entries)
+	}
+}
+
+func TestParentCancelIsNotTimeout(t *testing.T) {
+	s := newCapiStream(t, StreamOptions{StatementTimeout: time.Minute})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	r := s.Handle(ctx, execReq(longCount))
+	if r.Type != "error" || r.Error == nil {
+		t.Fatalf("want error, got %+v", r)
+	}
+	if strings.Contains(r.Error.Message, "timed out") {
+		t.Errorf("client cancel reported as timeout: %+v", r.Error)
+	}
+}
+
+// lateConn runs the statement, then waits for the context deadline before
+// returning, so the error reaches the caller after the deadline has passed.
+type lateConn struct{ engine.Conn }
+
+func (c lateConn) Execute(ctx context.Context, st engine.Stmt, sink engine.RowSink) (engine.ExecResult, error) {
+	res, err := c.Conn.Execute(context.Background(), st, sink)
+	<-ctx.Done()
+	return res, err
+}
+
+func TestTimeoutNotReportedForOtherErrors(t *testing.T) {
+	base := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, base.Handle(ctx, execReq("CREATE TABLE u(v TEXT UNIQUE)")))
+	mustOK(t, base.Handle(ctx, execReq("INSERT INTO u VALUES ('a')")))
+	s := &Stream{conn: lateConn{base.conn}, opts: StreamOptions{StatementTimeout: 20 * time.Millisecond, MaxResponseBytes: 1 << 20},
+		storedSQL: map[int32]string{}, budget: 1 << 20}
+	r := s.Handle(ctx, execReq("INSERT INTO u VALUES ('a')"))
+	if r.Type != "error" || r.Error == nil {
+		t.Fatalf("want error, got %+v", r)
+	}
+	if strings.Contains(r.Error.Message, "timed out") || r.Error.Code == "SQLITE_INTERRUPT" {
+		t.Fatalf("constraint error mislabeled as timeout: %+v", r.Error)
 	}
 }

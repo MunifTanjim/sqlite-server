@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 )
 
 var tok = strings.Repeat("a", 32)
@@ -24,6 +26,9 @@ func TestDefaults(t *testing.T) {
 	if c.MaxConcurrentPerDB != 8 || c.MaxStreamsPerDB != 128 || c.MaxStreams != 10000 ||
 		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected limit defaults: %+v", c)
+	}
+	if c.Engine != "capi" || c.EngineLib != capi.DefaultLibPath() || c.StatementTimeout != 30*time.Second {
+		t.Fatalf("unexpected engine defaults: %+v", c)
 	}
 	if c.KeyFile != filepath.Join("./data", "token-key.pem") {
 		t.Fatalf("KeyFile = %q", c.KeyFile)
@@ -96,7 +101,7 @@ func TestLimitFlags(t *testing.T) {
 
 func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
-		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout",
+		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
 	} {
 		for _, v := range []string{"0s", "-1s"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -112,5 +117,26 @@ func TestRejectsNonPositive(t *testing.T) {
 				t.Errorf("%s=%s accepted", flag, v)
 			}
 		}
+	}
+}
+
+func TestEngineFlags(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--engine", "turso", "--engine-lib", "/x/lib.so", "--statement-timeout", "5s"},
+		envOf(map[string]string{"SQLITE_SERVER_ENGINE": "capi", "SQLITE_SERVER_STATEMENT_TIMEOUT": "9s"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Engine != "turso" || c.EngineLib != "/x/lib.so" || c.StatementTimeout != 5*time.Second {
+		t.Fatalf("%+v", c)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_ENGINE": "turso", "SQLITE_SERVER_ENGINE_LIB": "/y.so"}))
+	if err != nil || c.Engine != "turso" || c.EngineLib != "/y.so" {
+		t.Fatalf("env: %v %+v", err, c)
+	}
+}
+
+func TestRejectsUnknownEngine(t *testing.T) {
+	if _, err := Load([]string{"--admin-token", tok, "--engine", "sqlite"}, envOf(nil)); err == nil {
+		t.Error("unknown engine accepted")
 	}
 }

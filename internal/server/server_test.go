@@ -36,6 +36,7 @@ func newFixture(t *testing.T) *fixture {
 		ShutdownTimeout:  time.Second,
 		MaxRequestBytes:  10 << 20,
 		MaxResponseBytes: 10 << 20,
+		Engine:           "turso",
 	})
 	if err != nil {
 		t.Fatal(err)
