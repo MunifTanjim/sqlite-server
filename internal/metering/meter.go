@@ -15,12 +15,16 @@ import (
 )
 
 type Record struct {
-	DatabaseID, TenantID, Month     string
-	RowsReadDelta, RowsWrittenDelta uint64 // since the previous flush
-	RowsRead, RowsWritten           uint64 // month totals after this flush
-	Active                          bool
-	StorageBytes                    int64
-	Time                            time.Time
+	DatabaseID       string    `json:"database_id"`
+	TenantID         string    `json:"tenant_id"`
+	Month            string    `json:"month"`
+	RowsReadDelta    uint64    `json:"rows_read_delta"` // since the previous flush
+	RowsWrittenDelta uint64    `json:"rows_written_delta"`
+	RowsRead         uint64    `json:"rows_read"` // month totals after this flush
+	RowsWritten      uint64    `json:"rows_written"`
+	Active           bool      `json:"active"`
+	StorageBytes     int64     `json:"storage_bytes"`
+	Time             time.Time `json:"time"`
 }
 
 type Sink interface {
