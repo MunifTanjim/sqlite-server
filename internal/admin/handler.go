@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
+	"github.com/MunifTanjim/sqlite-server/internal/metering"
 )
 
 const (
@@ -30,6 +32,7 @@ type Deps struct {
 	Issuer   *auth.Issuer
 	Manager  *dbmanager.Manager
 	Registry *hrana.Registry
+	Meter    *metering.Meter
 	Now      func() time.Time
 }
 
@@ -46,7 +49,11 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 	mux.HandleFunc("POST /v1/databases", h.createDatabase)
 	mux.HandleFunc("GET /v1/databases", h.listDatabases)
 	mux.HandleFunc("GET /v1/databases/{id}", h.getDatabase)
+	mux.HandleFunc("PATCH /v1/databases/{id}", h.updateDatabase)
 	mux.HandleFunc("DELETE /v1/databases/{id}", h.deleteDatabase)
+	mux.HandleFunc("GET /v1/databases/{id}/usage", h.getDatabaseUsage)
+	mux.HandleFunc("POST /v1/databases/{id}/usage/reset", h.resetUsage)
+	mux.HandleFunc("GET /v1/usage", h.listUsage)
 	mux.HandleFunc("POST /v1/tokens", h.createToken)
 	mux.HandleFunc("DELETE /v1/tokens/{jti}", h.revokeToken)
 
@@ -95,6 +102,10 @@ type databaseJSON struct {
 	TenantID     string `json:"tenant_id"`
 	CreatedAt    string `json:"created_at"`
 	MaxSizeBytes int64  `json:"max_size_bytes"`
+
+	RowsReadQuota    int64 `json:"rows_read_quota"`
+	RowsWrittenQuota int64 `json:"rows_written_quota"`
+	StorageBytes     int64 `json:"storage_bytes"`
 }
 
 func toJSON(d meta.Database) databaseJSON {
@@ -103,6 +114,10 @@ func toJSON(d meta.Database) databaseJSON {
 		TenantID:     d.TenantID,
 		CreatedAt:    d.CreatedAt.UTC().Format(time.RFC3339Nano),
 		MaxSizeBytes: d.MaxSizeBytes,
+
+		RowsReadQuota:    d.RowsReadQuota,
+		RowsWrittenQuota: d.RowsWrittenQuota,
+		StorageBytes:     d.StorageBytes,
 	}
 }
 
@@ -251,4 +266,165 @@ func (h *handler) revokeToken(w http.ResponseWriter, r *http.Request) {
 	default:
 		internalErr(w, r, err)
 	}
+}
+
+var monthRE = regexp.MustCompile(`^\d{4}-(0[1-9]|1[0-2])$`)
+
+// month returns the requested month, defaulting to the current UTC month.
+func (h *handler) month(w http.ResponseWriter, r *http.Request) (string, bool) {
+	m := r.URL.Query().Get("month")
+	if m == "" {
+		return h.d.Now().UTC().Format("2006-01"), true
+	}
+	if !monthRE.MatchString(m) {
+		writeErr(w, http.StatusBadRequest, "month must be YYYY-MM")
+		return "", false
+	}
+	return m, true
+}
+
+func (h *handler) updateDatabase(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		MaxSizeBytes     *int64 `json:"max_size_bytes"`
+		RowsReadQuota    *int64 `json:"rows_read_quota"`
+		RowsWrittenQuota *int64 `json:"rows_written_quota"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.MaxSizeBytes != nil && *req.MaxSizeBytes < minMaxSize {
+		writeErr(w, http.StatusBadRequest, "max_size_bytes must be at least 65536")
+		return
+	}
+	if (req.RowsReadQuota != nil && *req.RowsReadQuota < 0) || (req.RowsWrittenQuota != nil && *req.RowsWrittenQuota < 0) {
+		writeErr(w, http.StatusBadRequest, "quotas must not be negative")
+		return
+	}
+	if !meta.ValidID(id) {
+		writeErr(w, http.StatusNotFound, "database not found")
+		return
+	}
+	old, err := h.d.Store.GetDatabase(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+		} else {
+			internalErr(w, r, err)
+		}
+		return
+	}
+	d, err := h.d.Store.UpdateLimits(r.Context(), id, meta.Limits{
+		MaxSizeBytes: req.MaxSizeBytes, RowsReadQuota: req.RowsReadQuota, RowsWrittenQuota: req.RowsWrittenQuota,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, meta.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "database not found")
+		return
+	default:
+		internalErr(w, r, err)
+		return
+	}
+	h.d.Meter.Invalidate(id)
+	if req.MaxSizeBytes != nil && *req.MaxSizeBytes != old.MaxSizeBytes {
+		if err := h.d.Manager.Remove(id); err != nil {
+			slog.Error("admin: close database after size change", "db", id, "err", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, toJSON(d))
+}
+
+type usageJSON struct {
+	DatabaseID       string `json:"database_id"`
+	TenantID         string `json:"tenant_id"`
+	Month            string `json:"month"`
+	RowsRead         uint64 `json:"rows_read"`
+	RowsWritten      uint64 `json:"rows_written"`
+	QuotaRowsRead    uint64 `json:"quota_rows_read"`
+	QuotaRowsWritten uint64 `json:"quota_rows_written"`
+	Active           bool   `json:"active"`
+	StorageBytes     int64  `json:"storage_bytes"`
+}
+
+func toUsageJSON(u meta.Usage) usageJSON {
+	return usageJSON{
+		DatabaseID: u.DatabaseID, TenantID: u.TenantID, Month: u.Month,
+		RowsRead: u.RowsRead, RowsWritten: u.RowsWritten,
+		QuotaRowsRead: u.QuotaRowsRead, QuotaRowsWritten: u.QuotaRowsWritten,
+		Active: u.Active, StorageBytes: u.StorageBytes,
+	}
+}
+
+func (h *handler) getDatabaseUsage(w http.ResponseWriter, r *http.Request) {
+	month, ok := h.month(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	d, err := h.d.Store.GetDatabase(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+		} else {
+			internalErr(w, r, err)
+		}
+		return
+	}
+	u, err := h.d.Meter.Snapshot(r.Context(), id, month)
+	if err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	u.TenantID = d.TenantID
+	u.StorageBytes = d.StorageBytes
+	writeJSON(w, http.StatusOK, toUsageJSON(u))
+}
+
+func (h *handler) listUsage(w http.ResponseWriter, r *http.Request) {
+	month, ok := h.month(w, r)
+	if !ok {
+		return
+	}
+	if err := h.d.Meter.Flush(r.Context()); err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	us, err := h.d.Store.ListUsage(r.Context(), month, r.URL.Query().Get("tenant_id"))
+	if err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	out := make([]usageJSON, 0, len(us))
+	active := 0
+	for _, u := range us {
+		if u.Active {
+			active++
+		}
+		out = append(out, toUsageJSON(u))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"month": month, "active_databases": active, "databases": out})
+}
+
+func (h *handler) resetUsage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := h.d.Store.GetDatabase(r.Context(), id); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+		} else {
+			internalErr(w, r, err)
+		}
+		return
+	}
+	// Flush first so unflushed counts do not re-enter the quota after the reset.
+	if err := h.d.Meter.Flush(r.Context()); err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	if err := h.d.Store.ResetQuotaUsage(r.Context(), id, h.d.Now().UTC().Format("2006-01")); err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	h.d.Meter.Invalidate(id)
+	w.WriteHeader(http.StatusNoContent)
 }

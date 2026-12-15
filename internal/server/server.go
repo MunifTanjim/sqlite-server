@@ -109,6 +109,7 @@ func New(cfg config.Config) (*Server, error) {
 		Issuer:   &auth.Issuer{Key: key, Store: store},
 		Manager:  mgr,
 		Registry: reg,
+		Meter:    s.meter,
 	}, cfg.AdminToken)
 	// ReadTimeout covers the request body. Responses get per-write deadlines
 	// in the hrana handler instead of a WriteTimeout, which would cut off

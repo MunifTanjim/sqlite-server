@@ -89,3 +89,41 @@ func TestMeterUnauthorizedNotActive(t *testing.T) {
 		t.Error("database active after a 401")
 	}
 }
+
+func (f *fixture) admin(method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+f.s.cfg.AdminToken)
+	rec := httptest.NewRecorder()
+	f.s.admin.Handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAdminQuotaPatchAndReset(t *testing.T) {
+	f := newMeteringFixture(t)
+	f.createDB("db1")
+	tok := f.token("db1")
+	mk := `{"requests":[{"type":"execute","stmt":{"sql":"CREATE TABLE t(x)"}},{"type":"close"}]}`
+	ins := `{"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO t VALUES (1),(2),(3)"}},{"type":"close"}]}`
+	if rec := f.postBody(tok, mk); rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := f.postBody(tok, ins); rec.Code != 200 || strings.Contains(rec.Body.String(), "QUOTA_EXCEEDED") {
+		t.Fatalf("unlimited write failed: %d %s", rec.Code, rec.Body)
+	}
+
+	if rec := f.admin("PATCH", "/v1/databases/db1", `{"rows_written_quota":1}`); rec.Code != 200 {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+	rec := f.postBody(tok, ins)
+	if !strings.Contains(rec.Body.String(), "QUOTA_EXCEEDED") {
+		t.Fatalf("write over quota not blocked: %d %s", rec.Code, rec.Body)
+	}
+
+	if rec := f.admin("POST", "/v1/databases/db1/usage/reset", ""); rec.Code != 204 {
+		t.Fatalf("reset: %d %s", rec.Code, rec.Body)
+	}
+	rec = f.postBody(tok, ins)
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), "QUOTA_EXCEEDED") {
+		t.Fatalf("write after reset blocked: %d %s", rec.Code, rec.Body)
+	}
+}

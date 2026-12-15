@@ -16,6 +16,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
+	"github.com/MunifTanjim/sqlite-server/internal/metering"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -26,6 +27,7 @@ type fix struct {
 	store *meta.Store
 	mgr   *dbmanager.Manager
 	reg   *hrana.Registry
+	meter *metering.Meter
 	h     http.Handler
 }
 
@@ -44,14 +46,16 @@ func newFix(t *testing.T) *fix {
 	if err != nil {
 		t.Fatal(err)
 	}
+	meter := metering.New(store, nil, metering.Options{})
 	t.Cleanup(func() { reg.Close(); mgr.Close(); store.Close() })
 	h := NewHandler(Deps{
 		Store:    store,
 		Issuer:   &auth.Issuer{Key: key, Store: store},
 		Manager:  mgr,
 		Registry: reg,
+		Meter:    meter,
 	}, adminTok)
-	return &fix{t: t, store: store, mgr: mgr, reg: reg, h: h}
+	return &fix{t: t, store: store, mgr: mgr, reg: reg, meter: meter, h: h}
 }
 
 func (f *fix) do(method, path, body string, hdr ...string) *httptest.ResponseRecorder {
@@ -302,4 +306,120 @@ func TestRevokeToken(t *testing.T) {
 func TestMethodNotAllowed(t *testing.T) {
 	f := newFix(t)
 	want(t, f.do("PUT", "/v1/databases", ""), 405)
+}
+
+func TestPatchDatabase(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+
+	m := decode(t, f.do("PATCH", "/v1/databases/abc", `{"max_size_bytes":131072,"rows_read_quota":10,"rows_written_quota":20}`))
+	if m["max_size_bytes"] != float64(131072) || m["rows_read_quota"] != float64(10) || m["rows_written_quota"] != float64(20) || m["storage_bytes"] != float64(0) {
+		t.Fatalf("body %v", m)
+	}
+
+	// absent fields are unchanged, 0 is a real value
+	m = decode(t, f.do("PATCH", "/v1/databases/abc", `{"rows_read_quota":0}`))
+	if m["max_size_bytes"] != float64(131072) || m["rows_read_quota"] != float64(0) || m["rows_written_quota"] != float64(20) {
+		t.Fatalf("body %v", m)
+	}
+
+	// empty body is a no-op
+	rec := f.do("PATCH", "/v1/databases/abc", `{}`)
+	want(t, rec, 200)
+	if m := decode(t, rec); m["rows_written_quota"] != float64(20) || m["id"] != "abc" {
+		t.Fatalf("body %v", m)
+	}
+
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"max_size_bytes":65535}`), 400)
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"rows_read_quota":-1}`), 400)
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"rows_written_quota":-1}`), 400)
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"bogus":1}`), 400)
+	want(t, f.do("PATCH", "/v1/databases/nope", `{}`), 404)
+	want(t, f.do("PATCH", "/v1/databases/Bad_ID", `{}`), 404)
+	want(t, f.do("DELETE", "/v1/databases/abc", ""), 204)
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"rows_read_quota":1}`), 404)
+}
+
+func TestPatchSizeChangeRemovesOpenDatabase(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	h, err := f.mgr.Acquire(context.Background(), "abc", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	if f.mgr.OpenCount() != 1 {
+		t.Fatalf("open count %d", f.mgr.OpenCount())
+	}
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"rows_read_quota":5,"max_size_bytes":1073741824}`), 200)
+	if f.mgr.OpenCount() != 1 {
+		t.Fatal("database removed although max_size_bytes is unchanged")
+	}
+	want(t, f.do("PATCH", "/v1/databases/abc", `{"max_size_bytes":131072}`), 200)
+	if f.mgr.OpenCount() != 0 {
+		t.Fatal("database not removed after max_size_bytes change")
+	}
+}
+
+func TestUsageEndpoints(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	want(t, f.do("POST", "/v1/databases", `{"id":"b1","tenant_id":"t2"}`), 201)
+	month := time.Now().UTC().Format("2006-01")
+
+	f.meter.Record("a1", 7, 3)
+	f.meter.MarkActive("a1")
+
+	// unflushed counts are visible
+	rec := f.do("GET", "/v1/databases/a1/usage", "")
+	want(t, rec, 200)
+	m := decode(t, rec)
+	if m["database_id"] != "a1" || m["tenant_id"] != "t1" || m["month"] != month ||
+		m["rows_read"] != float64(7) || m["rows_written"] != float64(3) ||
+		m["quota_rows_read"] != float64(7) || m["quota_rows_written"] != float64(3) ||
+		m["active"] != true || m["storage_bytes"] != float64(0) {
+		t.Fatalf("body %v", m)
+	}
+	m = decode(t, f.do("GET", "/v1/databases/b1/usage?month=2020-01", ""))
+	if m["month"] != "2020-01" || m["rows_read"] != float64(0) || m["active"] != false {
+		t.Fatalf("body %v", m)
+	}
+
+	for _, q := range []string{"2020-13", "2020-00", "202-01", "2020-1", "abc", "2020-01x"} {
+		want(t, f.do("GET", "/v1/databases/a1/usage?month="+q, ""), 400)
+		want(t, f.do("GET", "/v1/usage?month="+q, ""), 400)
+	}
+	want(t, f.do("GET", "/v1/databases/nope/usage", ""), 404)
+
+	rec = f.do("GET", "/v1/usage", "")
+	want(t, rec, 200)
+	m = decode(t, rec)
+	dbs := m["databases"].([]any)
+	if m["month"] != month || m["active_databases"] != float64(1) || len(dbs) != 2 {
+		t.Fatalf("body %v", m)
+	}
+	if first := dbs[0].(map[string]any); first["database_id"] != "a1" || first["rows_read"] != float64(7) {
+		t.Fatalf("first %v", first)
+	}
+
+	m = decode(t, f.do("GET", "/v1/usage?tenant_id=t2", ""))
+	if dbs := m["databases"].([]any); len(dbs) != 1 || m["active_databases"] != float64(0) {
+		t.Fatalf("body %v", m)
+	}
+}
+
+func TestResetUsage(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	f.meter.Record("a1", 7, 3) // unflushed
+
+	want(t, f.do("POST", "/v1/databases/a1/usage/reset", ""), 204)
+	m := decode(t, f.do("GET", "/v1/databases/a1/usage", ""))
+	if m["quota_rows_read"] != float64(0) || m["quota_rows_written"] != float64(0) {
+		t.Fatalf("quota counters not reset: %v", m)
+	}
+	if m["rows_read"] != float64(7) || m["rows_written"] != float64(3) {
+		t.Fatalf("billing counters changed: %v", m)
+	}
+	want(t, f.do("POST", "/v1/databases/nope/usage/reset", ""), 404)
 }
