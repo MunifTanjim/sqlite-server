@@ -274,7 +274,16 @@ func TestQuotaSequenceWriteBlockedAllowsReads(t *testing.T) {
 func TestQuotaStatusError(t *testing.T) {
 	m := &fakeMeter{statusErr: errors.New("boom")}
 	s := newQuotaStream(t, m)
-	wantErrCode(t, s.Handle(context.Background(), execReq("SELECT 1")), "INTERNAL_ERROR")
+	r := s.Handle(context.Background(), execReq("SELECT 1"))
+	wantErrCode(t, r, "INTERNAL_ERROR")
+	if r.Error.Message != "internal error" {
+		t.Fatalf("message = %q, want a fixed message", r.Error.Message)
+	}
+	seq := s.Handle(context.Background(), seqReq("SELECT 1"))
+	wantErrCode(t, seq, "INTERNAL_ERROR")
+	if seq.Error.Message != "internal error" {
+		t.Fatalf("sequence message = %q, want a fixed message", seq.Error.Message)
+	}
 }
 
 func TestQuotaNilMeter(t *testing.T) {

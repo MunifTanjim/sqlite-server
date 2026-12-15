@@ -39,6 +39,8 @@ jobs:
           key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
       - run: make engine
       - run: REQUIRE_ENGINE_LIB=1 go test ./...
+      - name: e2e metering
+        run: REQUIRE_ENGINE_LIB=1 go test -tags e2e ./test/e2e/ -run Metering -count=1 -v
       - uses: actions/upload-artifact@v4
         with:
           name: libturso_sqlite3-${{ matrix.platform }}

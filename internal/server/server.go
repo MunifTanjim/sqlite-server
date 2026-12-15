@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/admin"
@@ -47,7 +49,16 @@ type Server struct {
 	limiter  *dbLimiter
 	slotWait time.Duration
 	meter    *metering.Meter
+	sampler  *metering.Sampler
+
+	sinkCloser io.Closer
+	bgCancel   context.CancelFunc
+	bg         sync.WaitGroup
+	closeOnce  sync.Once
+	closeErr   error
 }
+
+const onCloseSampleTimeout = 5 * time.Second
 
 func New(cfg config.Config) (*Server, error) {
 	cfg = withDefaults(cfg)
@@ -86,9 +97,22 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, err
 	}
-	mgr := dbmanager.New(eng, cfg.DataDir, dbmanager.Options{IdleTimeout: cfg.IdleTimeout})
+	sink, sinkCloser, err := metering.ParseSink(cfg.UsageSink, cfg.UsageWebhookToken)
+	if err != nil {
+		reg.Close()
+		store.Close()
+		return nil, fmt.Errorf("server: --usage-sink: %w", err)
+	}
+	// The manager is built before the sampler; OnClose reads s.sampler, which
+	// is set below before any database can open.
+	var s *Server
+	mgr := dbmanager.New(eng, cfg.DataDir, dbmanager.Options{
+		IdleTimeout: cfg.IdleTimeout,
+		OnClose:     func(id string) { s.sampleOnClose(id) },
+	})
 
-	s := &Server{
+	meter := metering.New(store, sink, metering.Options{FlushInterval: cfg.UsageFlushInterval})
+	s = &Server{
 		cfg:      cfg,
 		store:    store,
 		manager:  mgr,
@@ -102,7 +126,14 @@ func New(cfg config.Config) (*Server, error) {
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		slotWait: defaultSlotWait,
-		meter:    metering.New(store, nil, metering.Options{}),
+		meter:    meter,
+		sampler: &metering.Sampler{
+			Store:    store,
+			Meter:    meter,
+			DataDir:  cfg.DataDir,
+			Interval: cfg.StorageSampleInterval,
+		},
+		sinkCloser: sinkCloser,
 	}
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
@@ -165,6 +196,18 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = config.DefaultStatementTimeout
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = 15 * time.Second
+	}
+	if cfg.UsageSink == "" {
+		cfg.UsageSink = config.DefaultUsageSink
+	}
+	if cfg.UsageFlushInterval <= 0 {
+		cfg.UsageFlushInterval = config.DefaultUsageFlushInterval
+	}
+	if cfg.StorageSampleInterval <= 0 {
+		cfg.StorageSampleInterval = config.DefaultStorageSampleInterval
 	}
 	return cfg
 }
@@ -345,6 +388,13 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	slog.Info("sqlite-server started", "listen", cl.Addr().String(), "admin_listen", al.Addr().String())
 
+	// The background loops outlive HTTP shutdown; closeResources stops them.
+	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
+	s.bgCancel = bgCancel
+	s.bg.Add(2)
+	go func() { defer s.bg.Done(); s.meter.Run(bgCtx) }()
+	go func() { defer s.bg.Done(); s.sampler.Run(bgCtx, s.manager.OpenIDs) }()
+
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()
 	go func() { errc <- s.admin.Serve(al) }()
@@ -374,11 +424,41 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	return runErr
 }
 
+func (s *Server) sampleOnClose(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), onCloseSampleTimeout)
+	defer cancel()
+	if err := s.sampler.SampleOne(ctx, id); err != nil && !errors.Is(err, meta.ErrNotFound) {
+		slog.Error("metering: sample storage on close", "db", id, "err", err)
+	}
+}
+
+// closeResources stops the background loops (if Serve started them), closes
+// the databases, flushes the meter and closes the sink and store. It is safe
+// to call more than once.
 func (s *Server) closeResources() error {
+	s.closeOnce.Do(func() { s.closeErr = s.doCloseResources() })
+	return s.closeErr
+}
+
+func (s *Server) doCloseResources() error {
 	s.registry.Close()
+	if s.bgCancel != nil {
+		s.bgCancel()
+		s.bg.Wait()
+	}
 	var errs []error
 	if err := s.manager.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("server: close manager: %w", err))
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	defer cancel()
+	if err := s.meter.Close(fctx); err != nil {
+		errs = append(errs, fmt.Errorf("server: flush usage: %w", err))
+	}
+	if s.sinkCloser != nil {
+		if err := s.sinkCloser.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("server: close usage sink: %w", err))
+		}
 	}
 	if err := s.store.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("server: close store: %w", err))

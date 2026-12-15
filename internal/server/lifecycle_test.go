@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 )
 
 type pipeResp struct {
@@ -157,5 +159,74 @@ func TestDeleteDBWithLiveStream(t *testing.T) {
 	}
 	if n := f.s.manager.OpenCount(); n != 0 {
 		t.Fatalf("database still open after delete: %d", n)
+	}
+}
+
+func TestShutdownFlushesUsage(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.s.cfg
+	cfg.Engine = "capi"
+	cfg.EngineLib = enginetest.LibPath(t)
+	f = rebuild(t, f, cfg)
+	f.createDB("abc")
+	tok := f.token("abc")
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+
+	body := pipe("", "CREATE TABLE t(x)", "INSERT INTO t VALUES (1),(2),(3)", "close")
+	req, _ := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+
+	s2, err := New(f.s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.closeResources()
+	u, err := s2.store.GetUsage(context.Background(), "abc", time.Now().UTC().Format("2006-01"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.RowsWritten < 3 || !u.Active {
+		t.Errorf("usage after shutdown: rows_written=%d active=%v, want >= 3 and active", u.RowsWritten, u.Active)
+	}
+	if u.StorageBytes <= 0 {
+		t.Errorf("storage_bytes = %d, want > 0", u.StorageBytes)
+	}
+}
+
+func TestNewRejectsBadUsageSink(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.s.cfg
+	cfg.UsageSink = "bogus"
+	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "--usage-sink") {
+		t.Fatalf("err = %v, want error naming --usage-sink", err)
 	}
 }

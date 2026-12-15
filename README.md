@@ -69,6 +69,63 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   `statement timed out after 30s`. It applies to each execute, batch step,
   cursor step and to a whole sequence.
 
+## Usage metering and quotas
+
+With `--engine capi`, the server counts rows read and rows written per database
+and samples each database's size on disk. Counts are per calendar month (UTC)
+and reset when the month changes. A database is active in a month if it served
+at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
+
+- `--usage-flush-interval DURATION` (default `30s`, env
+  `SQLITE_SERVER_USAGE_FLUSH_INTERVAL`): how often counters are written to the
+  metadata store and the sink. A crash loses at most one interval.
+- `--storage-sample-interval DURATION` (default `5m`, env
+  `SQLITE_SERVER_STORAGE_SAMPLE_INTERVAL`): how often open databases are sized.
+  Every database is also sized at startup, and when it closes.
+
+Row counts come from the engine's per-statement counters, which are C `int`s:
+a single statement's count saturates at 2^31-1 (2,147,483,647), so a statement
+that reads or writes more rows than that is under-counted.
+
+Quotas are set per database with `PATCH /v1/databases/{id}` and the fields
+`rows_read_quota` and `rows_written_quota`. `0` means unlimited. A quota is
+checked before each statement against the counted usage, so one statement can
+overshoot it. Over `rows_written_quota`, statements that write fail with code
+`QUOTA_EXCEEDED` and message `rows written quota exceeded for this month`;
+reads keep working. Over `rows_read_quota`, every statement fails with
+`QUOTA_EXCEEDED` except `COMMIT`, `END` and `ROLLBACK`.
+
+Admin endpoints:
+
+- `GET /v1/databases/{id}/usage`: usage for one database (`?month=YYYY-MM`).
+- `GET /v1/usage`: usage for all databases (`?month=` and `?tenant_id=`). It
+  flushes the counters first, so it also publishes to the sink.
+- `POST /v1/databases/{id}/usage/reset`: reset the quota counters for the
+  current month.
+
+### Usage sink
+
+`--usage-sink` (default `none`, env `SQLITE_SERVER_USAGE_SINK`) publishes a usage record per database on each
+flush. The metadata store stays the source of truth; a slow or failing sink
+never blocks client requests.
+
+- `none`: no publishing.
+- `stdout`: JSON lines on standard output.
+- `file:<path>`: JSON lines appended to the file.
+- `webhook:<url>`: `POST` with `Content-Type: application/json` and a JSON array
+  of records as the body. With `--usage-webhook-token TOKEN` (env
+  `SQLITE_SERVER_USAGE_WEBHOOK_TOKEN`) the request carries
+  `Authorization: Bearer TOKEN`. Network errors and server errors (5xx) are
+  retried a few times; client errors (4xx) are not retried. A batch that still
+  fails is dropped.
+
+Each record has `database_id`, `tenant_id`, `month`, `rows_read_delta` and
+`rows_written_delta` (since the previous flush), `rows_read` and `rows_written`
+(month totals), `active`, `storage_bytes` and `time`.
+
+With `--engine turso`, rows read and rows written are not counted, so row quotas
+are never reached. Storage sampling and the active flag still work.
+
 ## Development
 
 Rust is needed only to build the engine library (`libturso_sqlite3`, built from upstream Turso source). Run `make engine` once, then `make build`; the library is copied next to `bin/sqlite-server`.

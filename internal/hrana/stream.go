@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -126,6 +128,19 @@ func inputError(format string, args ...any) *Error {
 }
 
 func (s *Stream) resolveSQL(sql *string, id *int32) (string, *Error) {
+	text, herr := s.lookupSQL(sql, id)
+	if herr != nil {
+		return "", herr
+	}
+	// The engine reads SQL as a C string and would stop at a NUL, silently
+	// skipping what follows.
+	if strings.IndexByte(text, 0) >= 0 {
+		return "", inputError("SQL text contains a NUL byte")
+	}
+	return text, nil
+}
+
+func (s *Stream) lookupSQL(sql *string, id *int32) (string, *Error) {
 	switch {
 	case sql != nil && id != nil:
 		return "", inputError("both sql and sql_id are set")
@@ -243,7 +258,9 @@ func (s *Stream) quotaGate(ctx context.Context, sql string) (rejectWrites bool, 
 	}
 	st, err := s.opts.Meter.Status(ctx, s.opts.DBID)
 	if err != nil {
-		return false, &Error{Code: "INTERNAL_ERROR", Message: err.Error()}
+		// The detail may describe the metadata store; clients get a fixed message.
+		slog.Error("hrana: quota status", "db", s.opts.DBID, "err", err)
+		return false, &Error{Code: "INTERNAL_ERROR", Message: "internal error"}
 	}
 	if st.ReadBlocked {
 		switch policy.FirstKeyword(sql) {

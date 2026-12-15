@@ -42,19 +42,31 @@ type Config struct {
 	EngineLib string
 	// StatementTimeout interrupts a statement that runs longer.
 	StatementTimeout time.Duration
+	// UsageSink selects where usage records are published: "none", "stdout",
+	// "file:<path>" or "webhook:<url>".
+	UsageSink string
+	// UsageWebhookToken is sent as a Bearer token to a webhook sink.
+	UsageWebhookToken string
+	// UsageFlushInterval is how often counted usage is written to the store and sink.
+	UsageFlushInterval time.Duration
+	// StorageSampleInterval is how often the size of open databases is sampled.
+	StorageSampleInterval time.Duration
 }
 
 const defaultMaxBytes = 10 << 20
 
 // Defaults for limits that callers constructing Config directly may leave zero.
 const (
-	DefaultMaxConcurrentPerDB = 8
-	DefaultMaxStreamsPerDB    = 128
-	DefaultMaxStreams         = 10000
-	DefaultReadTimeout        = 30 * time.Second
-	DefaultHTTPIdleTimeout    = 120 * time.Second
-	DefaultEngine             = "capi"
-	DefaultStatementTimeout   = 30 * time.Second
+	DefaultMaxConcurrentPerDB    = 8
+	DefaultMaxStreamsPerDB       = 128
+	DefaultMaxStreams            = 10000
+	DefaultReadTimeout           = 30 * time.Second
+	DefaultHTTPIdleTimeout       = 120 * time.Second
+	DefaultEngine                = "capi"
+	DefaultStatementTimeout      = 30 * time.Second
+	DefaultUsageSink             = "none"
+	DefaultUsageFlushInterval    = 30 * time.Second
+	DefaultStorageSampleInterval = 5 * time.Minute
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -81,6 +93,10 @@ func Load(args []string, env func(string) string) (Config, error) {
 		Engine:             DefaultEngine,
 		EngineLib:          capi.DefaultLibPath(),
 		StatementTimeout:   DefaultStatementTimeout,
+
+		UsageSink:             DefaultUsageSink,
+		UsageFlushInterval:    DefaultUsageFlushInterval,
+		StorageSampleInterval: DefaultStorageSampleInterval,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -102,6 +118,10 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "capi" or "turso"`)
 	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the turso_sqlite3 library used by the capi engine")
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
+	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
+	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
+	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
+	fs.DurationVar(&c.StorageSampleInterval, "storage-sample-interval", c.StorageSampleInterval, "interval for sampling database sizes")
 
 	// Apply env values as defaults, so explicit flags override them.
 	var envErr error
@@ -148,6 +168,8 @@ func (c Config) validateLimits() error {
 		{"read-timeout", c.ReadTimeout},
 		{"http-idle-timeout", c.HTTPIdleTimeout},
 		{"statement-timeout", c.StatementTimeout},
+		{"usage-flush-interval", c.UsageFlushInterval},
+		{"storage-sample-interval", c.StorageSampleInterval},
 	} {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)

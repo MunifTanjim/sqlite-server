@@ -338,7 +338,9 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 	}
 	done := c.watch(ctx)
 	err := c.stepAll(ctx, st, ncols, wantRows, sink, peeker, hdr)
-	// The counters are valid after an error too.
+	// The counters are valid after an error too. sqlite3_stmt_status returns
+	// a C int, so each counter saturates at 2^31-1 per statement: a single
+	// statement that reads or writes more rows is under-counted.
 	res := engine.ExecResult{
 		RowsRead:    uint64(max(c.lib.stmtStatus(st, stmtStatusRowsRead, 0), 0)),
 		RowsWritten: uint64(max(c.lib.stmtStatus(st, stmtStatusRowsWritten, 0), 0)),
@@ -348,10 +350,12 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 		// leaves its interrupt flag set, which would fail the connection's next
 		// statement. Finishing another statement clears it.
 		c.clearInterrupt()
-		if err == nil {
-			// The call still fails so the outcome does not depend on the race.
-			err = interruptErr(ctx.Err())
-		}
+		// If stepAll returned nil, every step returned SQLITE_ROW or
+		// SQLITE_DONE: the statement ran to completion before the interrupt
+		// took effect (an interrupt that takes effect makes step return
+		// SQLITE_INTERRUPT, and step checks ctx before each call). An
+		// autocommit write has then committed, so report success; reporting
+		// an interrupt would invite a retry that duplicates the write.
 	}
 	if err != nil {
 		return res, err

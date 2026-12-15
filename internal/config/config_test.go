@@ -30,6 +30,9 @@ func TestDefaults(t *testing.T) {
 	if c.Engine != "capi" || c.EngineLib != capi.DefaultLibPath() || c.StatementTimeout != 30*time.Second {
 		t.Fatalf("unexpected engine defaults: %+v", c)
 	}
+	if c.UsageSink != "none" || c.UsageWebhookToken != "" || c.UsageFlushInterval != 30*time.Second || c.StorageSampleInterval != 5*time.Minute {
+		t.Fatalf("unexpected metering defaults: %+v", c)
+	}
 	if c.KeyFile != filepath.Join("./data", "token-key.pem") {
 		t.Fatalf("KeyFile = %q", c.KeyFile)
 	}
@@ -102,6 +105,7 @@ func TestLimitFlags(t *testing.T) {
 func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
+		"--usage-flush-interval", "--storage-sample-interval",
 	} {
 		for _, v := range []string{"0s", "-1s"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {

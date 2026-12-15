@@ -49,12 +49,14 @@ func e2eEngine() (string, string) {
 	return "turso", ""
 }
 
-func startServer(t *testing.T) *env {
+func startServer(t *testing.T) *env { return startServerWith(t, nil) }
+
+func startServerWith(t *testing.T, mod func(*config.Config)) *env {
 	t.Helper()
 	dir := t.TempDir()
 	engineName, engineLib := e2eEngine()
 	t.Logf("e2e engine: %s", engineName)
-	s, err := server.New(config.Config{
+	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
 		AdminListen:      "127.0.0.1:0",
 		DataDir:          dir,
@@ -67,7 +69,11 @@ func startServer(t *testing.T) *env {
 		MaxResponseBytes: 10 << 20,
 		Engine:           engineName,
 		EngineLib:        engineLib,
-	})
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	s, err := server.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,5 +311,72 @@ func TestNodeClients(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("no %q request seen; got %v", want, seen)
 		}
+	}
+}
+
+func (e *env) adminDo(t *testing.T, method, path string, body any) map[string]any {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, "http://"+e.admin+path, rd)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%s %s: status %d: %v", method, path, resp.StatusCode, out)
+	}
+	return out
+}
+
+func TestMetering(t *testing.T) {
+	if name, _ := e2eEngine(); name != "capi" {
+		t.Skip("metering needs the capi engine; run `make engine`")
+	}
+	sinkFile := filepath.Join(t.TempDir(), "usage.jsonl")
+	e := startServerWith(t, func(c *config.Config) { c.UsageSink = "file:" + sinkFile })
+	e.createDB(t, "meterdb", 1<<30)
+	d := e.open(t, "meterdb", e.token(t, "meterdb", "rw"))
+
+	if _, err := d.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		if _, err := d.Exec("INSERT INTO t VALUES (?)", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(t, d, "SELECT count(*) FROM t"); n != 100 {
+		t.Fatalf("count = %d", n)
+	}
+
+	u := e.adminDo(t, "GET", "/v1/databases/meterdb/usage", nil)
+	written, _ := u["rows_written"].(float64)
+	read, _ := u["rows_read"].(float64)
+	if written < 100 || read < 100 || u["active"] != true {
+		t.Fatalf("usage = %v, want rows_written >= 100, rows_read >= 100, active", u)
+	}
+
+	e.adminDo(t, "PATCH", "/v1/databases/meterdb", map[string]any{"rows_written_quota": int64(written)})
+	_, err := d.Exec("INSERT INTO t VALUES (1000)")
+	if err == nil || !strings.Contains(err.Error(), "rows written quota exceeded") {
+		t.Fatalf("insert over quota: %v", err)
+	}
+	if n := count(t, d, "SELECT count(*) FROM t"); n != 100 {
+		t.Fatalf("count after blocked insert = %d", n)
+	}
+
+	e.adminDo(t, "GET", "/v1/usage", nil)
+	b, err := os.ReadFile(sinkFile)
+	if err != nil || !strings.Contains(string(b), "meterdb") {
+		t.Fatalf("sink file %q: %v", b, err)
 	}
 }

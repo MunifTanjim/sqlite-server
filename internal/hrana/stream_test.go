@@ -650,3 +650,26 @@ func TestTimeoutNotReportedForOtherErrors(t *testing.T) {
 		t.Fatalf("constraint error mislabeled as timeout: %+v", r.Error)
 	}
 }
+
+// SQL with a NUL byte is rejected before it reaches the engine, which would
+// otherwise stop reading at the NUL and silently skip the rest.
+func TestSQLWithNULRejected(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE n(x)")))
+	bad := "INSERT INTO n VALUES (1);\x00 INSERT INTO n VALUES (2)"
+	one := "SELECT 1\x00"
+	wantErrCode(t, s.Handle(ctx, execReq(one)), "SQL_INPUT_ERROR")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &bad}), "SQL_INPUT_ERROR")
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "describe", SQL: &one}), "SQL_INPUT_ERROR")
+	br := mustOK(t, s.Handle(ctx, batchReq(step(one, nil)))).Result.(BatchResult)
+	if br.StepErrors[0] == nil || br.StepErrors[0].Code != "SQL_INPUT_ERROR" {
+		t.Fatalf("batch: %+v", br.StepErrors[0])
+	}
+	sid := int32(3)
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "store_sql", SQL: &bad, SQLID: &sid}))
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQLID: &sid}), "SQL_INPUT_ERROR")
+	if got := count(t, s, "SELECT count(*) FROM n"); got != "0" {
+		t.Fatalf("count = %s, want 0", got)
+	}
+}
