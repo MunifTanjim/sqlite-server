@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -731,4 +732,102 @@ func TestStress(t *testing.T) {
 			t.Fatalf("%s still live: %d", p, n)
 		}
 	}
+}
+
+type closeLog struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *closeLog) add(id string) {
+	c.mu.Lock()
+	c.ids = append(c.ids, id)
+	c.mu.Unlock()
+}
+
+func (c *closeLog) get() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+func TestOnCloseFiresOncePerClose(t *testing.T) {
+	f := newFake()
+	log := &closeLog{}
+	var m *Manager
+	var openInCallback atomic.Value
+	m, _ = newMgr(t, f, Options{IdleTimeout: 20 * time.Millisecond, MaxOpen: 2, OnClose: func(id string) {
+		openInCallback.Store(m.OpenIDs()) // must not deadlock
+		log.add(id)
+	}})
+	ctx := context.Background()
+	acq := func(id string) *Handle {
+		h, err := m.Acquire(ctx, id, engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	// idle close
+	acq("a").Release()
+	eventually(t, "idle close", func() bool { return len(log.get()) == 1 })
+	if got := log.get(); got[0] != "a" {
+		t.Fatalf("got %v", got)
+	}
+	// Remove
+	h := acq("b")
+	if err := m.Remove("b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(log.get()) != 1 {
+		t.Fatalf("fired while referenced: %v", log.get())
+	}
+	h.Release()
+	eventually(t, "remove close", func() bool { return len(log.get()) == 2 })
+	time.Sleep(100 * time.Millisecond)
+	if got := log.get(); len(got) != 2 {
+		t.Fatalf("want 2 closes, got %v", got)
+	}
+}
+
+func TestOnCloseOnEvictionAndManagerClose(t *testing.T) {
+	f := newFake()
+	log := &closeLog{}
+	dir := t.TempDir()
+	m := New(f, dir, Options{IdleTimeout: time.Hour, MaxOpen: 1, OnClose: log.add})
+	ctx := context.Background()
+	for _, id := range []string{"a", "b"} {
+		h, err := m.Acquire(ctx, id, engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Release()
+	}
+	if got := log.get(); len(got) != 1 || got[0] != "a" {
+		t.Fatalf("eviction: got %v", got)
+	}
+	m.Close()
+	if got := log.get(); len(got) != 2 || got[1] != "b" {
+		t.Fatalf("close: got %v", got)
+	}
+}
+
+func TestOpenIDs(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	if ids := m.OpenIDs(); len(ids) != 0 {
+		t.Fatalf("got %v", ids)
+	}
+	ha, _ := m.Acquire(ctx, "a", engine.OpenOptions{})
+	hb, _ := m.Acquire(ctx, "b", engine.OpenOptions{})
+	defer ha.Release()
+	got := m.OpenIDs()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("got %v", got)
+	}
+	m.Remove("b")
+	hb.Release()
+	eventually(t, "b gone", func() bool { return slices.Equal(m.OpenIDs(), []string{"a"}) })
 }

@@ -129,6 +129,13 @@ func (m *Meter) MarkActive(dbID string) {
 	m.add(dbID, counts{active: true})
 }
 
+// SetStorage marks the database pending for the current month so the next
+// flush emits a record for it, even with no row counts. The record's
+// StorageBytes comes from the store, so the caller stores the size first.
+func (m *Meter) SetStorage(dbID string, _ int64) {
+	m.add(dbID, counts{})
+}
+
 func (m *Meter) add(dbID string, d counts) {
 	k := key{dbID, m.month()}
 	m.mu.Lock()

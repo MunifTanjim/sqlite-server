@@ -34,6 +34,10 @@ type Options struct {
 	// databases are never closed, so the limit can be exceeded if all open
 	// databases are in use. Default 10000.
 	MaxOpen int
+	// OnClose, if set, is called once for each database after its engine
+	// handle closes. It runs outside the manager lock, so it may call
+	// Manager methods. A new Acquire of the same id waits for it to return.
+	OnClose func(id string)
 }
 
 type entry struct {
@@ -57,6 +61,7 @@ type Manager struct {
 	dataDir string
 	idleTO  time.Duration
 	maxOpen int
+	onClose func(id string)
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -79,6 +84,7 @@ func New(e engine.Engine, dataDir string, o Options) *Manager {
 		dataDir: dataDir,
 		idleTO:  o.IdleTimeout,
 		maxOpen: o.MaxOpen,
+		onClose: o.OnClose,
 		entries: map[string]*entry{},
 		idle:    list.New(),
 		stop:    make(chan struct{}),
@@ -209,6 +215,9 @@ func (m *Manager) finish(p pendingClose) {
 		if err := p.db.Close(); err != nil {
 			slog.Error("close database", "id", p.e.id, "error", err)
 		}
+		if m.onClose != nil {
+			m.onClose(p.e.id)
+		}
 	}
 	m.mu.Lock()
 	if m.entries[p.e.id] == p.e {
@@ -327,6 +336,19 @@ func (m *Manager) OpenCount() int {
 		}
 	}
 	return n
+}
+
+// OpenIDs returns the ids of databases that are open and not marked for removal or closing.
+func (m *Manager) OpenIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]string, 0, len(m.entries))
+	for id, e := range m.entries {
+		if e.db != nil && !e.removed {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // Close stops the janitor and closes all unreferenced databases. Databases
