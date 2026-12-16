@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Build SQLite engine
+        run: make engine
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -37,11 +39,12 @@ jobs:
             ~/.rustup
             .cache/turso-src
           key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
-      - run: make engine
+      - name: Build Turso engine
+        run: ENGINE=turso make engine
       - run: REQUIRE_ENGINE_LIB=1 go test ./...
       - name: e2e metering
         run: REQUIRE_ENGINE_LIB=1 go test -tags e2e ./test/e2e/ -run Metering -count=1 -v
       - uses: actions/upload-artifact@v4
         with:
-          name: libturso_sqlite3-${{ matrix.platform }}
+          name: engine-${{ matrix.platform }}
           path: lib/${{ matrix.platform }}/
