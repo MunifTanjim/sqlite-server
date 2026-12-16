@@ -106,6 +106,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
 		"--usage-flush-interval", "--storage-sample-interval",
+		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention",
 	} {
 		for _, v := range []string{"0s", "-1s"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -153,5 +154,34 @@ func TestEngineLibDefaultFollowsEngine(t *testing.T) {
 	}
 	if want := capi.DefaultLibPath(capi.ProfileTurso); c.EngineLib != want {
 		t.Errorf("EngineLib = %q, want %q", c.EngineLib, want)
+	}
+}
+
+func TestBackupDefaults(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BackupURL != "" || c.BackupSyncInterval != time.Second || c.BackupSnapshotInterval != 24*time.Hour ||
+		c.BackupRetention != 168*time.Hour || c.DeletedRetention != 168*time.Hour {
+		t.Fatalf("unexpected backup defaults: %+v", c)
+	}
+}
+
+func TestBackupFlagsAndEnv(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--backup-sync-interval", "2s"},
+		envOf(map[string]string{"SQLITE_SERVER_BACKUP_URL": "file:///b", "SQLITE_SERVER_BACKUP_RETENTION": "48h"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour || c.BackupSyncInterval != 2*time.Second {
+		t.Fatalf("got %+v", c)
+	}
+}
+
+func TestBackupRetentionBelowSnapshotInterval(t *testing.T) {
+	_, err := Load([]string{"--admin-token", tok, "--backup-retention", "1h", "--backup-snapshot-interval", "2h"}, envOf(nil))
+	if err == nil || !strings.Contains(err.Error(), "backup-retention must be at least backup-snapshot-interval") {
+		t.Fatalf("got %v", err)
 	}
 }

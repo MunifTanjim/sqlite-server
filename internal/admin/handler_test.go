@@ -423,3 +423,22 @@ func TestResetUsage(t *testing.T) {
 	}
 	want(t, f.do("POST", "/v1/databases/nope/usage/reset", ""), 404)
 }
+
+func TestBackupDisabled(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+
+	rec := f.do("GET", "/v1/databases/abc/backup", "")
+	want(t, rec, 200)
+	if m := decode(t, rec); len(m) != 1 || m["enabled"] != false {
+		t.Fatalf("body %v", m)
+	}
+	want(t, f.do("GET", "/v1/databases/nope/backup", ""), 404)
+
+	rec = f.do("POST", "/v1/databases/abc/restore", "")
+	want(t, rec, 409)
+	if decode(t, rec)["error"] != "backups are disabled" {
+		t.Fatalf("body %s", rec.Body)
+	}
+	want(t, f.do("POST", "/v1/databases/nope/restore", ""), 404)
+}

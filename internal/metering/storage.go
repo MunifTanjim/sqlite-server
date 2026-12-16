@@ -16,25 +16,20 @@ const (
 	startupSamplesPerSec  = 200
 )
 
-// DatabaseSize returns the combined size of the database file and its WAL and
-// shared-memory files. Missing files count as 0.
+// DatabaseSize returns the size of the database file. The WAL and
+// shared-memory files are not counted. A missing file counts as 0.
 func DatabaseSize(dataDir, id string) (int64, error) {
 	if !meta.ValidID(id) {
 		return 0, meta.ErrInvalidID
 	}
-	base := filepath.Join(dataDir, "dbs", id, "data.db")
-	var total int64
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		fi, err := os.Stat(base + suffix)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		total += fi.Size()
+	fi, err := os.Stat(filepath.Join(dataDir, "dbs", id, "data.db"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
 	}
-	return total, nil
+	if err != nil {
+		return 0, err
+	}
+	return fi.Size(), nil
 }
 
 // Sampler records each database's on-disk size in the store and the meter.

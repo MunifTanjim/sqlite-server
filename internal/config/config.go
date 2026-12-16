@@ -51,6 +51,16 @@ type Config struct {
 	UsageFlushInterval time.Duration
 	// StorageSampleInterval is how often the size of open databases is sampled.
 	StorageSampleInterval time.Duration
+	// BackupURL is the bucket URL backups are written to; empty disables backups.
+	BackupURL string
+	// BackupSyncInterval is how often new WAL frames are shipped.
+	BackupSyncInterval time.Duration
+	// BackupSnapshotInterval is how often a full snapshot is taken.
+	BackupSnapshotInterval time.Duration
+	// BackupRetention is how far back point-in-time restore reaches.
+	BackupRetention time.Duration
+	// DeletedRetention is how long a deleted database's backups are kept.
+	DeletedRetention time.Duration
 }
 
 const defaultMaxBytes = 10 << 20
@@ -67,6 +77,11 @@ const (
 	DefaultUsageSink             = "none"
 	DefaultUsageFlushInterval    = 30 * time.Second
 	DefaultStorageSampleInterval = 5 * time.Minute
+
+	DefaultBackupSyncInterval     = time.Second
+	DefaultBackupSnapshotInterval = 24 * time.Hour
+	DefaultBackupRetention        = 168 * time.Hour
+	DefaultDeletedRetention       = 168 * time.Hour
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -96,6 +111,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
 		StorageSampleInterval: DefaultStorageSampleInterval,
+
+		BackupSyncInterval:     DefaultBackupSyncInterval,
+		BackupSnapshotInterval: DefaultBackupSnapshotInterval,
+		BackupRetention:        DefaultBackupRetention,
+		DeletedRetention:       DefaultDeletedRetention,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -121,6 +141,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
 	fs.DurationVar(&c.StorageSampleInterval, "storage-sample-interval", c.StorageSampleInterval, "interval for sampling database sizes")
+	fs.StringVar(&c.BackupURL, "backup-url", "", "backup bucket URL (file://, s3://, gs://, azblob://); empty disables backups")
+	fs.DurationVar(&c.BackupSyncInterval, "backup-sync-interval", c.BackupSyncInterval, "interval for shipping new changes to the backup bucket")
+	fs.DurationVar(&c.BackupSnapshotInterval, "backup-snapshot-interval", c.BackupSnapshotInterval, "interval between full backup snapshots")
+	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
+	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention, "how long a deleted database's backups are kept")
 
 	// Apply env values as defaults, so explicit flags override them.
 	var envErr error
@@ -172,10 +197,17 @@ func (c Config) validateLimits() error {
 		{"statement-timeout", c.StatementTimeout},
 		{"usage-flush-interval", c.UsageFlushInterval},
 		{"storage-sample-interval", c.StorageSampleInterval},
+		{"backup-sync-interval", c.BackupSyncInterval},
+		{"backup-snapshot-interval", c.BackupSnapshotInterval},
+		{"backup-retention", c.BackupRetention},
+		{"deleted-retention", c.DeletedRetention},
 	} {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)
 		}
+	}
+	if c.BackupRetention < c.BackupSnapshotInterval {
+		return errors.New("config: backup-retention must be at least backup-snapshot-interval")
 	}
 	for _, n := range []struct {
 		name string

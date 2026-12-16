@@ -23,6 +23,7 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/admin"
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -49,6 +50,9 @@ type Server struct {
 	slotWait time.Duration
 	meter    *metering.Meter
 	sampler  *metering.Sampler
+	// backups and backupStore are nil when backups are disabled.
+	backups     *backup.Service
+	backupStore backup.Store
 
 	sinkCloser io.Closer
 	bgCancel   context.CancelFunc
@@ -102,13 +106,41 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, fmt.Errorf("server: --usage-sink: %w", err)
 	}
+	var backups *backup.Service
+	var backupStore backup.Store
+	switch {
+	case cfg.BackupURL == "":
+	case cfg.Engine == string(capi.ProfileTurso):
+		slog.Warn("backups are disabled with --engine turso")
+	default:
+		backupStore, err = backup.OpenStore(context.Background(), cfg.BackupURL)
+		if err != nil {
+			reg.Close()
+			store.Close()
+			return nil, fmt.Errorf("server: --backup-url: %w", err)
+		}
+		backups = backup.NewService(backup.Options{
+			Store:            backupStore,
+			Meta:             store,
+			Engine:           eng,
+			DataDir:          cfg.DataDir,
+			SyncInterval:     cfg.BackupSyncInterval,
+			SnapshotInterval: cfg.BackupSnapshotInterval,
+			Retention:        cfg.BackupRetention,
+		})
+	}
 	// The manager is built before the sampler; OnClose reads s.sampler, which
 	// is set below before any database can open.
 	var s *Server
-	mgr := dbmanager.New(eng, cfg.DataDir, dbmanager.Options{
+	mopts := dbmanager.Options{
 		IdleTimeout: cfg.IdleTimeout,
 		OnClose:     func(id string) { s.sampleOnClose(id) },
-	})
+	}
+	if backups != nil {
+		mopts.OnOpen = backups.Start
+		mopts.BeforeClose = func(id string, _ engine.DB) { backups.Stop(id) }
+	}
+	mgr := dbmanager.New(eng, cfg.DataDir, mopts)
 
 	meter := metering.New(store, sink, metering.Options{FlushInterval: cfg.UsageFlushInterval})
 	s = &Server{
@@ -132,7 +164,9 @@ func New(cfg config.Config) (*Server, error) {
 			DataDir:  cfg.DataDir,
 			Interval: cfg.StorageSampleInterval,
 		},
-		sinkCloser: sinkCloser,
+		sinkCloser:  sinkCloser,
+		backups:     backups,
+		backupStore: backupStore,
 	}
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
@@ -140,6 +174,9 @@ func New(cfg config.Config) (*Server, error) {
 		Manager:  mgr,
 		Registry: reg,
 		Meter:    s.meter,
+
+		Backups:         backups,
+		BackupRetention: cfg.BackupRetention,
 	}, cfg.AdminToken)
 	// ReadTimeout covers the request body. Responses get per-write deadlines
 	// in the hrana handler instead of a WriteTimeout, which would cut off
@@ -211,6 +248,18 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.StorageSampleInterval <= 0 {
 		cfg.StorageSampleInterval = config.DefaultStorageSampleInterval
+	}
+	if cfg.BackupSyncInterval <= 0 {
+		cfg.BackupSyncInterval = config.DefaultBackupSyncInterval
+	}
+	if cfg.BackupSnapshotInterval <= 0 {
+		cfg.BackupSnapshotInterval = config.DefaultBackupSnapshotInterval
+	}
+	if cfg.BackupRetention <= 0 {
+		cfg.BackupRetention = config.DefaultBackupRetention
+	}
+	if cfg.DeletedRetention <= 0 {
+		cfg.DeletedRetention = config.DefaultDeletedRetention
 	}
 	return cfg
 }
@@ -305,8 +354,16 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseSlot()
-	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{MaxPageCount: maxPageCount(db.MaxSizeBytes)})
+	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{
+		MaxPageCount:     maxPageCount(db.MaxSizeBytes),
+		ManualCheckpoint: s.backups != nil,
+	})
 	if err != nil {
+		if errors.Is(err, dbmanager.ErrUnavailable) {
+			w.Header().Set("Retry-After", "1")
+			writeErr(w, http.StatusServiceUnavailable, "database is being restored")
+			return
+		}
 		if errors.Is(err, dbmanager.ErrClosed) {
 			writeErr(w, http.StatusServiceUnavailable, "server shutting down")
 			return
@@ -450,8 +507,19 @@ func (s *Server) doCloseResources() error {
 		s.bg.Wait()
 	}
 	var errs []error
+	if s.backups != nil {
+		s.backups.SetDeadline(time.Now().Add(s.cfg.ShutdownTimeout))
+	}
 	if err := s.manager.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("server: close manager: %w", err))
+	}
+	if s.backups != nil {
+		if err := s.backups.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
+		}
+		if err := s.backupStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("server: close backup store: %w", err))
+		}
 	}
 	fctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()

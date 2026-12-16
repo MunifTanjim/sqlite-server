@@ -375,3 +375,57 @@ func TestMetering(t *testing.T) {
 		t.Fatalf("sink file %q: %v", b, err)
 	}
 }
+
+func (e *env) adminRaw(t *testing.T, method, path, body string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, "http://"+e.admin+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestBackupRestore(t *testing.T) {
+	bucket := t.TempDir()
+	e := startServerWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + bucket
+		c.BackupSyncInterval = 50 * time.Millisecond
+	})
+	e.createDB(t, "bk", 1<<30)
+	d := e.open(t, "bk", e.token(t, "bk", "rw"))
+	if _, err := d.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if _, err := d.Exec("INSERT INTO t (id, name) VALUES (?, ?)", i, fmt.Sprintf("row%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, st := e.adminRaw(t, "GET", "/v1/databases/bk/backup", "")
+	if code != 200 || st["enabled"] != true {
+		t.Fatalf("backup status: %d %v", code, st)
+	}
+
+	code, out := e.adminRaw(t, "POST", "/v1/databases/bk/restore", "")
+	if code != 200 {
+		t.Fatalf("restore: %d %v", code, out)
+	}
+	if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 3 {
+		t.Fatalf("after restore: %d rows, want 3", n)
+	}
+	var name string
+	if err := d.QueryRow("SELECT name FROM t WHERE id = 3").Scan(&name); err != nil || name != "row3" {
+		t.Fatalf("row 3: %q %v", name, err)
+	}
+	if _, err := d.Exec("INSERT INTO t (id, name) VALUES (4, 'row4')"); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 4 {
+		t.Fatalf("after write: %d rows, want 4", n)
+	}
+}

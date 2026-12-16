@@ -23,10 +23,12 @@ type fixture struct {
 	issuer  *auth.Issuer
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newFixtureWith(t, nil) }
+
+func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := New(config.Config{
+	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
 		AdminListen:      "127.0.0.1:0",
 		DataDir:          dir,
@@ -39,16 +41,20 @@ func newFixture(t *testing.T) *fixture {
 		MaxResponseBytes: 10 << 20,
 		Engine:           "sqlite",
 		EngineLib:        enginetest.LibPath(t, "sqlite"),
-	})
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.closeResources() })
-	key, err := auth.LoadPrivateKey(filepath.Join(dir, "token-key.pem"))
+	key, err := auth.LoadPrivateKey(cfg.KeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{t: t, s: s, dataDir: dir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
 }
 
 func (f *fixture) createDB(id string) {

@@ -360,6 +360,18 @@ func (m *Manager) Remove(id string) error {
 // lifts the block and returns ctx.Err() without running fn. A concurrent
 // Exclusive on the same id returns ErrUnavailable.
 func (m *Manager) Exclusive(ctx context.Context, id string, fn func() error) error {
+	return m.ExclusiveDraining(ctx, id, nil, fn)
+}
+
+// drainInterval is how often ExclusiveDraining repeats drain while waiting.
+const drainInterval = 20 * time.Millisecond
+
+// ExclusiveDraining is Exclusive that also calls drain once the id is blocked,
+// and again every drainInterval until the database has closed. drain should
+// end whatever keeps handles open (for example, client streams); a request
+// that acquired its handle before the block can still create one after the
+// first call.
+func (m *Manager) ExclusiveDraining(ctx context.Context, id string, drain func(), fn func() error) error {
 	if !meta.ValidID(id) {
 		return meta.ErrInvalidID
 	}
@@ -398,11 +410,24 @@ func (m *Manager) Exclusive(ctx context.Context, id string, fn func() error) err
 		m.finish(*pending)
 	}
 	if closed != nil {
-		select {
-		case <-closed:
-		case <-ctx.Done():
-			unblock()
-			return ctx.Err()
+		var tick <-chan time.Time
+		if drain != nil {
+			t := time.NewTicker(drainInterval)
+			defer t.Stop()
+			tick = t.C
+			drain()
+		}
+	wait:
+		for {
+			select {
+			case <-closed:
+				break wait
+			case <-ctx.Done():
+				unblock()
+				return ctx.Err()
+			case <-tick:
+				drain()
+			}
 		}
 	}
 	defer unblock()

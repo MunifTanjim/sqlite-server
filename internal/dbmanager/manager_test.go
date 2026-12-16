@@ -1007,6 +1007,41 @@ func TestExclusiveWaitsForHandles(t *testing.T) {
 	}
 }
 
+func TestExclusiveDrainingRepeatsUntilClosed(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- m.ExclusiveDraining(ctx, "a", func() {
+			// Release only on the third call: a handle that appears after the
+			// first drain must still be drained.
+			if calls.Add(1) == 3 {
+				if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, ErrUnavailable) {
+					t.Errorf("Acquire in drain: %v", err)
+				}
+				h.Release()
+			}
+		}, func() error { return nil })
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExclusiveDraining did not return")
+	}
+	if calls.Load() < 3 {
+		t.Fatalf("drain called %d times", calls.Load())
+	}
+}
+
 func TestExclusiveContextCanceled(t *testing.T) {
 	f := newFake()
 	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})

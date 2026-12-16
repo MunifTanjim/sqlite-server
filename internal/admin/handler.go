@@ -2,6 +2,8 @@
 package admin
 
 import (
+	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -33,7 +36,11 @@ type Deps struct {
 	Manager  *dbmanager.Manager
 	Registry *hrana.Registry
 	Meter    *metering.Meter
-	Now      func() time.Time
+	// Backups is nil when backups are disabled.
+	Backups *backup.Service
+	// BackupRetention bounds how far back a restore may reach.
+	BackupRetention time.Duration
+	Now             func() time.Time
 }
 
 type handler struct{ d Deps }
@@ -53,6 +60,8 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 	mux.HandleFunc("DELETE /v1/databases/{id}", h.deleteDatabase)
 	mux.HandleFunc("GET /v1/databases/{id}/usage", h.getDatabaseUsage)
 	mux.HandleFunc("POST /v1/databases/{id}/usage/reset", h.resetUsage)
+	mux.HandleFunc("GET /v1/databases/{id}/backup", h.getBackup)
+	mux.HandleFunc("POST /v1/databases/{id}/restore", h.restoreDatabase)
 	mux.HandleFunc("GET /v1/usage", h.listUsage)
 	mux.HandleFunc("POST /v1/tokens", h.createToken)
 	mux.HandleFunc("DELETE /v1/tokens/{jti}", h.revokeToken)
@@ -427,4 +436,153 @@ func (h *handler) resetUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	h.d.Meter.Invalidate(id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type backupJSON struct {
+	Enabled      bool    `json:"enabled"`
+	Replicating  bool    `json:"replicating"`
+	Chain        int64   `json:"chain"`
+	TXID         uint64  `json:"txid"`
+	LastSyncAt   *string `json:"last_sync_at"`
+	LastSnapshot *string `json:"last_snapshot_at"`
+	LastError    *string `json:"last_error"`
+	LastErrorAt  *string `json:"last_error_at"`
+}
+
+func timeJSON(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.UTC().Format(time.RFC3339Nano)
+	return &s
+}
+
+// existingDB reports whether id is a known, non-deleted database, and writes
+// the error response when it is not.
+func (h *handler) existingDB(w http.ResponseWriter, r *http.Request, id string) bool {
+	if !meta.ValidID(id) {
+		writeErr(w, http.StatusNotFound, "database not found")
+		return false
+	}
+	if _, err := h.d.Store.GetDatabase(r.Context(), id); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+		} else {
+			internalErr(w, r, err)
+		}
+		return false
+	}
+	return true
+}
+
+func (h *handler) getBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !h.existingDB(w, r, id) {
+		return
+	}
+	if h.d.Backups == nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+		return
+	}
+	st, err := h.d.Backups.Status(r.Context(), id)
+	if err != nil {
+		internalErr(w, r, err)
+		return
+	}
+	out := backupJSON{
+		Enabled: st.Enabled, Replicating: st.Replicating, Chain: st.Chain, TXID: st.TXID,
+		LastSyncAt: timeJSON(st.LastSyncAt), LastSnapshot: timeJSON(st.LastSnapshotAt), LastErrorAt: timeJSON(st.LastErrorAt),
+	}
+	if st.LastError != "" {
+		out.LastError = &st.LastError
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// decodeRestoreBody reads the optional restore body. An empty body is valid.
+func decodeRestoreBody(w http.ResponseWriter, r *http.Request) (*string, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return nil, false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, true
+	}
+	var req struct {
+		Timestamp *string `json:"timestamp"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return nil, false
+	}
+	return req.Timestamp, true
+}
+
+func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !h.existingDB(w, r, id) {
+		return
+	}
+	if h.d.Backups == nil {
+		writeErr(w, http.StatusConflict, "backups are disabled")
+		return
+	}
+	ts, ok := decodeRestoreBody(w, r)
+	if !ok {
+		return
+	}
+	var at *time.Time
+	if ts != nil {
+		t, err := time.Parse(time.RFC3339Nano, *ts)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid timestamp")
+			return
+		}
+		now := h.d.Now()
+		switch {
+		case t.After(now):
+			writeErr(w, http.StatusBadRequest, "timestamp is in the future")
+			return
+		case t.Before(now.Add(-h.d.BackupRetention)):
+			writeErr(w, http.StatusBadRequest, "timestamp is outside the backup retention window")
+			return
+		}
+		at = &t
+	}
+	// Streams are closed only once the id is blocked, so none can open in
+	// between and hold the database open. Restore must not stop halfway when
+	// the admin client disconnects: it renames the file before resetting the
+	// backup state.
+	restoreCtx := context.WithoutCancel(r.Context())
+	var res backup.RestoreResult
+	err := h.d.Manager.ExclusiveDraining(r.Context(), id, func() { h.d.Registry.CloseDB(id) }, func() error {
+		var err error
+		res, err = h.d.Backups.Restore(restoreCtx, id, at)
+		return err
+	})
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"txid":        res.TXID,
+			"restored_to": res.Timestamp.UTC().Format(time.RFC3339Nano),
+		})
+	case errors.Is(err, dbmanager.ErrUnavailable):
+		writeErr(w, http.StatusConflict, "restore already in progress")
+	case errors.Is(err, backup.ErrNoBackup):
+		writeErr(w, http.StatusConflict, "database has no backup")
+	case errors.Is(err, backup.ErrNoBackupAtTime):
+		writeErr(w, http.StatusBadRequest, "no backup at or before the requested time")
+	case errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
+		slog.Warn("admin: restore interrupted", "db", id, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "restore interrupted")
+	default:
+		internalErr(w, r, err)
+	}
 }
