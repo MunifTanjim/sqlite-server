@@ -35,6 +35,9 @@ var (
 	retryMax = time.Minute
 	// finalSyncTimeout bounds the final sync in Stop.
 	finalSyncTimeout = 10 * time.Second
+	// stopMaintenanceTimeout caps the compaction and retention pass in Stop,
+	// which runs after the final sync.
+	stopMaintenanceTimeout = 2 * time.Second
 	// barrierTimeout bounds the upload made while writers are blocked.
 	barrierTimeout = 2 * time.Second
 	// writerBusyTimeout is how long the barrier waits for the write lock;
@@ -70,6 +73,11 @@ type walReplicator struct {
 	meta             *meta.Store
 	now              func() time.Time
 	snapshotInterval time.Duration
+	retention        time.Duration
+
+	// lastMaint is when compaction and retention last ran. Only the
+	// service loop and, after it has ended, Stop touch it.
+	lastMaint time.Time
 
 	mu     sync.Mutex // serializes Sync, Close and error handling
 	r, w   engine.Conn
@@ -114,6 +122,7 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		meta:             o.Meta,
 		now:              o.Now,
 		snapshotInterval: o.SnapshotInterval,
+		retention:        o.Retention,
 		st:               meta.BackupState{DatabaseID: id},
 	}
 }
@@ -976,4 +985,30 @@ func fileCRC64(path string) (int64, error) {
 		return 0, err
 	}
 	return int64(h.Sum64()), nil
+}
+
+// maintain compacts and applies retention. Unless force is set, it runs at
+// most once per hour. Failures are logged and retried at the next call.
+func (r *walReplicator) maintain(ctx context.Context, force bool) {
+	now := r.now()
+	if !force && !r.lastMaint.IsZero() && now.Sub(r.lastMaint) < time.Hour {
+		return
+	}
+	r.lastMaint = now
+	failed := false
+	if err := compactHour(ctx, r.store, r.id, now); err != nil {
+		failed = true
+		if ctx.Err() == nil {
+			slog.Warn("backup: compaction failed", "id", r.id, "error", err)
+		}
+	}
+	if err := applyRetention(ctx, r.store, r.id, now, r.retention); err != nil {
+		failed = true
+		if ctx.Err() == nil {
+			slog.Warn("backup: retention failed", "id", r.id, "error", err)
+		}
+	}
+	if failed {
+		r.lastMaint = time.Time{}
+	}
 }

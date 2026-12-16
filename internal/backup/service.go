@@ -113,6 +113,18 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 		err := ru.rep.Sync(ctx)
 		if err == nil {
 			backoff = 0
+			// Maintenance must not hold up Stop's final sync, so it is
+			// cancelled as soon as the runner is told to stop.
+			mctx, mcancel := context.WithCancel(ctx)
+			go func() {
+				select {
+				case <-ru.stop:
+					mcancel()
+				case <-mctx.Done():
+				}
+			}()
+			ru.rep.maintain(mctx, false)
+			mcancel()
 			return
 		}
 		if ctx.Err() != nil {
@@ -172,6 +184,12 @@ func (s *Service) stopRunner(ru *runner, deadline time.Time) {
 	if err := ru.rep.Close(ctx); err != nil {
 		slog.Warn("backup: final sync incomplete; the next start may take a new snapshot", "id", ru.rep.id, "error", err)
 		ru.rep.recordError(context.WithoutCancel(ctx), err)
+		return
+	}
+	if ctx.Err() == nil {
+		mctx, mcancel := context.WithTimeout(ctx, stopMaintenanceTimeout)
+		ru.rep.maintain(mctx, true)
+		mcancel()
 	}
 }
 
