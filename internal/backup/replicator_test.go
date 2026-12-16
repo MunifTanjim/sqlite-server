@@ -29,6 +29,9 @@ type failStore struct {
 	fail     atomic.Bool
 	failNext atomic.Int32
 	failKey  atomic.Pointer[func(string) bool]
+	// failEncode makes the encoder of every Put fail, as a bug in reading
+	// or encoding pages would, so the error is not a store error.
+	failEncode atomic.Bool
 }
 
 // failPut makes Put fail for keys that match.
@@ -37,6 +40,10 @@ func (s *failStore) failPut(match func(key string) bool) { s.failKey.Store(&matc
 func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
 	if f := s.failKey.Load(); f != nil && (*f)(key) {
 		return errors.New("injected put failure")
+	}
+	if pr, ok := r.(*io.PipeReader); ok && s.failEncode.Load() {
+		pr.CloseWithError(errors.New("injected encoder failure"))
+		return errors.New("upload aborted")
 	}
 	if s.fail.Load() || s.failNext.Add(-1) >= 0 {
 		return errors.New("injected put failure")
@@ -807,6 +814,30 @@ func TestSyncAfterTransactionShrinksDatabase(t *testing.T) {
 	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
 	shrinkInOneTx(t, c)
 	exec(t, c, "INSERT INTO t (v) VALUES (x'01')")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+func TestOutageLimitAppliesToNonStoreErrors(t *testing.T) {
+	setVar(t, &outageWALLimit, 64<<10)
+	setVar(t, &outageMinDuration, 50*time.Millisecond)
+	h := newHarness(t, nil)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	chain := h.state("a").Chain
+
+	h.store.failEncode.Store(true)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i := 0; i < 100; i++ {
+		exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(2000)))")
+	}
+	waitFor(t, "encoder failure", func() bool { return strings.Contains(h.lastErr("a"), "injected encoder failure") })
+	waitFor(t, "chain break", func() bool { return h.broken("a") })
+
+	h.store.failEncode.Store(false)
+	waitFor(t, "new chain", func() bool { return h.state("a").Chain == chain+1 })
 	h.sync("a")
 	h.assertRestoreMatches("a", c)
 }

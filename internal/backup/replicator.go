@@ -27,8 +27,8 @@ var (
 	// outageWALLimit is the WAL size past which, while uploads fail, the
 	// replicator checkpoints without shipping and breaks the chain.
 	outageWALLimit int64 = 512 << 20
-	// outageMinDuration is how long store calls must have failed, without
-	// a success, before the outage limit applies.
+	// outageMinDuration is how long syncs must have failed, without a
+	// success, before the outage limit applies.
 	outageMinDuration = time.Minute
 	// retryMin and retryMax bound the back-off after a failed sync.
 	retryMin = time.Second
@@ -101,9 +101,9 @@ type walReplicator struct {
 	lastTS    time.Time
 
 	lastSnapTXID uint64
-	// storeFailingSince is when store calls started failing; zero after a
-	// success.
-	storeFailingSince time.Time
+	// failingSince is when syncs started failing, for any reason; zero
+	// after a successful sync.
+	failingSince time.Time
 
 	errMu     sync.Mutex // guards lastErr and lastErrAt, read by Status
 	lastErr   string
@@ -127,12 +127,19 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 	}
 }
 
-func (r *walReplicator) Sync(ctx context.Context) error {
+func (r *walReplicator) Sync(ctx context.Context) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return errClosed
 	}
+	defer func() {
+		if err == nil {
+			r.failingSince = time.Time{}
+		} else if r.failingSince.IsZero() {
+			r.failingSince = time.Now()
+		}
+	}()
 	if err := r.init(ctx); err != nil {
 		return err
 	}
@@ -503,7 +510,6 @@ func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID ui
 // database, at any level.
 func (r *walReplicator) maxStoredTXID(ctx context.Context) (uint64, error) {
 	objs, err := r.store.List(ctx, DBRoot(r.id)+"/ltx/")
-	r.storeResult(err)
 	if err != nil {
 		return 0, fmt.Errorf("list backup files: %w", err)
 	}
@@ -514,15 +520,6 @@ func (r *walReplicator) maxStoredTXID(ctx context.Context) (uint64, error) {
 		}
 	}
 	return maxTXID, nil
-}
-
-// storeResult tracks how long store calls have failed without a success.
-func (r *walReplicator) storeResult(err error) {
-	if err == nil {
-		r.storeFailingSince = time.Time{}
-	} else if r.storeFailingSince.IsZero() {
-		r.storeFailingSince = time.Now()
-	}
 }
 
 var errUploadEnded = errors.New("backup: upload ended")
@@ -551,7 +548,6 @@ func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pa
 		// The encoder failed first; a Put error is its consequence.
 		return e
 	}
-	r.storeResult(err)
 	return err
 }
 
@@ -739,14 +735,15 @@ func (r *walReplicator) recordError(ctx context.Context, err error) {
 	}
 }
 
-// checkOutage breaks the chain when the store has failed for at least
-// outageMinDuration and the unshipped WAL exceeds outageWALLimit: it
-// checkpoints without shipping so the WAL can restart. Local data is kept;
-// the backup resumes with a new chain.
+// checkOutage breaks the chain when syncs have failed for at least
+// outageMinDuration, whether the store or anything else fails, and the
+// unshipped WAL exceeds outageWALLimit: it checkpoints without shipping so
+// the WAL can restart. Local data is kept; the backup resumes with a new
+// chain.
 func (r *walReplicator) checkOutage(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.inited || r.closed || r.storeFailingSince.IsZero() || time.Since(r.storeFailingSince) < outageMinDuration {
+	if !r.inited || r.closed || r.failingSince.IsZero() || time.Since(r.failingSince) < outageMinDuration {
 		return
 	}
 	unshipped, err := r.unshippedBytes()
@@ -765,8 +762,8 @@ func (r *walReplicator) checkOutage(ctx context.Context) {
 	}
 	r.sealed = false
 	if !r.broken {
-		slog.Error("backup: store unavailable and WAL exceeds the limit; checkpointing without shipping, backup chain broken",
-			"id", r.id, "unshipped_bytes", unshipped, "limit", outageWALLimit, "failing_since", r.storeFailingSince)
+		slog.Error("backup: sync failing and WAL exceeds the limit; checkpointing without shipping, backup chain broken",
+			"id", r.id, "unshipped_bytes", unshipped, "limit", outageWALLimit, "failing_since", r.failingSince)
 	}
 	r.needChain, r.broken = true, true
 	if err := r.endRead(ctx); err != nil {
