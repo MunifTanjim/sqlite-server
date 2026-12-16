@@ -28,8 +28,9 @@ type RecoverOptions struct {
 
 // RecoverReport lists what Recover did. Skipped holds databases that were
 // purged, deleted outside the retention window, or have no backup.
-// Reconciled counts database rows added from manifests that the backed-up
-// meta database lacked.
+// Reconciled counts database rows that Recover inserted from a manifest the
+// backed-up meta database lacked, plus rows it updated from a manifest newer
+// than the row.
 type RecoverReport struct {
 	Restored, Skipped []string
 	Reconciled        int
@@ -76,12 +77,34 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 		return rep, fmt.Errorf("recover: read manifests: %w", err)
 	}
 	for _, m := range manifests {
-		ok, err := ms.InsertRecovered(ctx, meta.Database{
-			ID: m.ID, TenantID: m.TenantID, CreatedAt: m.CreatedAt, DeletedAt: m.DeletedAt,
+		d := meta.Database{
+			ID: m.ID, TenantID: m.TenantID, CreatedAt: m.CreatedAt, DeletedAt: m.DeletedAt, UpdatedAt: m.UpdatedAt,
 			MaxSizeBytes: m.MaxSizeBytes, RowsReadQuota: m.RowsReadQuota, RowsWrittenQuota: m.RowsWrittenQuota,
-		})
+		}
+		if d.UpdatedAt.IsZero() { // written before manifests had updated_at
+			d.UpdatedAt = d.CreatedAt
+			if d.DeletedAt != nil {
+				d.UpdatedAt = *d.DeletedAt
+			}
+		}
+		ok, err := ms.InsertRecovered(ctx, d)
 		if err != nil {
 			return rep, fmt.Errorf("recover: insert database %s: %w", m.ID, err)
+		}
+		if ok {
+			rep.Reconciled++
+			continue
+		}
+		row, err := ms.GetDatabaseIncludingDeleted(ctx, m.ID)
+		if err != nil {
+			return rep, fmt.Errorf("recover: read database %s: %w", m.ID, err)
+		}
+		if !d.UpdatedAt.After(row.UpdatedAt) {
+			continue
+		}
+		ok, err = ms.ApplyManifest(ctx, d)
+		if err != nil {
+			return rep, fmt.Errorf("recover: apply manifest of %s: %w", m.ID, err)
 		}
 		if ok {
 			rep.Reconciled++

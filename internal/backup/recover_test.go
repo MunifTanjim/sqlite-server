@@ -70,7 +70,7 @@ func TestRecoverWholeNode(t *testing.T) {
 		if err := h.meta.CreateDatabase(ctx, d); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.meta.UpdateLimits(ctx, id, meta.Limits{RowsReadQuota: ptr(int64(11)), RowsWrittenQuota: ptr(int64(22))}); err != nil {
+		if _, err := h.meta.UpdateLimits(ctx, id, meta.Limits{RowsReadQuota: ptr(int64(11)), RowsWrittenQuota: ptr(int64(22))}, created); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -147,8 +147,8 @@ func TestRecoverWholeNode(t *testing.T) {
 	if d.RowsReadQuota != 11 || d.RowsWrittenQuota != 22 {
 		t.Fatalf("live row = %+v", d)
 	}
-	if _, err := ms.GetDatabaseIncludingDeleted(ctx, "del1"); err != nil {
-		t.Fatal(err)
+	if d, err := ms.GetDatabaseIncludingDeleted(ctx, "del1"); err != nil || d.DeletedAt == nil {
+		t.Fatalf("del1 row = %+v, %v", d, err)
 	}
 	for _, id := range rep.Restored {
 		before, err := h.meta.GetBackupState(ctx, id)
@@ -161,11 +161,93 @@ func TestRecoverWholeNode(t *testing.T) {
 		}
 		wantChain := before.Chain + 1
 		if id == "late" {
-			wantChain = before.Chain // no backup state in the uploaded meta
+			wantChain = 1 // no backup state in the uploaded meta
 		}
 		if after.Chain != wantChain || after.CleanChecksum != nil || after.WALOffset != 0 {
 			t.Fatalf("%s: backup state after recover = %+v, want chain %d", id, after, wantChain)
 		}
+	}
+}
+
+func TestRecoverPrefersNewerManifest(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	for _, id := range []string{"a", "b", "c"} {
+		d := meta.Database{ID: id, TenantID: "t", CreatedAt: now.Add(-10 * time.Hour), MaxSizeBytes: 1 << 20}
+		if err := h.meta.CreateDatabase(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		h.backedUp(id, func(c engine.Conn) {
+			exec(t, c, "CREATE TABLE t (v TEXT)")
+		})
+	}
+	if err := h.meta.DeleteDatabase(ctx, "b", now.Add(-5*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	mb := &MetaBackup{Store: h.store, Meta: h.meta, MetaPath: h.metaPath}
+	if err := mb.Final(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Changes after the meta upload reach the bucket only as manifests.
+	writeManifest := func(id string) {
+		t.Helper()
+		d, err := h.meta.GetDatabaseIncludingDeleted(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.svc.WriteManifest(ctx, ManifestOf(d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.meta.DeleteDatabase(ctx, "a", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest("a")
+	if _, err := h.meta.UndeleteDatabase(ctx, "b", now.Add(-24*time.Hour), now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest("b")
+	if _, err := h.meta.UpdateLimits(ctx, "c", meta.Limits{RowsReadQuota: ptr(int64(77))}, now.Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest("c")
+
+	dataDir := filepath.Join(t.TempDir(), "newnode")
+	rep, err := Recover(ctx, RecoverOptions{
+		Store: h.store, Engine: h.eng, DataDir: dataDir,
+		DeletedRetention: 7 * 24 * time.Hour, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if rep.Reconciled != 3 {
+		t.Fatalf("reconciled = %d, want 3", rep.Reconciled)
+	}
+	if want := []string{"a", "b", "c"}; !reflect.DeepEqual(rep.Restored, want) {
+		t.Fatalf("restored = %v, want %v", rep.Restored, want)
+	}
+
+	ms, err := meta.Open(filepath.Join(dataDir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	a, err := ms.GetDatabaseIncludingDeleted(ctx, "a")
+	if err != nil || a.DeletedAt == nil {
+		t.Fatalf("a = %+v, %v", a, err)
+	}
+	b, err := ms.GetDatabase(ctx, "b")
+	if err != nil || b.DeletedAt != nil {
+		t.Fatalf("b = %+v, %v", b, err)
+	}
+	c, err := ms.GetDatabase(ctx, "c")
+	if err != nil || c.RowsReadQuota != 77 {
+		t.Fatalf("c = %+v, %v", c, err)
+	}
+	if _, err := os.Stat(filepath.Join(dbmanager.DBDir(dataDir, "b"), "data.db")); err != nil {
+		t.Fatalf("b not restored: %v", err)
 	}
 }
 

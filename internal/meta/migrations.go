@@ -35,9 +35,14 @@ CREATE TABLE backups (
 ALTER TABLE databases ADD COLUMN purged_at INTEGER;
 `
 
+const schemaV4 = `
+ALTER TABLE databases ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+UPDATE databases SET updated_at = COALESCE(deleted_at, created_at);
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

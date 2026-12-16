@@ -23,6 +23,8 @@ type Database struct {
 	DeletedAt    *time.Time
 	PurgedAt     *time.Time
 	MaxSizeBytes int64
+	// UpdatedAt is the time of the last change to the row's limits or deleted state.
+	UpdatedAt time.Time
 
 	RowsReadQuota, RowsWrittenQuota, StorageBytes int64
 	StorageSampledAt                              *time.Time
@@ -89,25 +91,26 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 		return ErrInvalidID
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes) VALUES (?, ?, ?, ?, ?)`,
-		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes)
+		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, ms(d.CreatedAt))
 	if isConstraint(err) {
 		return ErrExists
 	}
 	return err
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
-	var created int64
+	var created, updated int64
 	var deleted, sampled, purged sql.NullInt64
 	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
-		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged); err != nil {
+		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged, &updated); err != nil {
 		return Database{}, err
 	}
 	d.CreatedAt = toTime(created)
+	d.UpdatedAt = toTime(updated)
 	d.DeletedAt = toTimePtr(deleted)
 	d.StorageSampledAt = toTimePtr(sampled)
 	d.PurgedAt = toTimePtr(purged)
@@ -152,7 +155,7 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE databases SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), id)
+		`UPDATE databases SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), ms(now), id)
 	return requireAffected(res, err)
 }
 
@@ -172,7 +175,8 @@ func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Dat
 // UndeleteDatabase clears deleted_at of id if it was deleted at or after
 // notBefore and has not been purged. It returns ErrNotFound for an unknown or
 // purged id or one deleted before notBefore, and ErrExists if id is not deleted.
-func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore time.Time) (Database, error) {
+// It sets updated_at to now.
+func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now time.Time) (Database, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Database{}, err
@@ -189,13 +193,14 @@ func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore time.
 	case ms(*d.DeletedAt) < ms(notBefore):
 		return Database{}, ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL WHERE id = ?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL, updated_at = ? WHERE id = ?`, ms(now), id); err != nil {
 		return Database{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Database{}, err
 	}
 	d.DeletedAt = nil
+	d.UpdatedAt = toTime(ms(now))
 	return d, nil
 }
 
@@ -301,9 +306,25 @@ func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
 		return false, ErrInvalidID
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota)
+		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota, ms(d.UpdatedAt))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ApplyManifest overwrites the limits, deleted state and updated_at of the
+// row d.ID with those of d, if the row is not purged and its updated_at is
+// older than d.UpdatedAt. It reports whether it changed the row.
+func (s *Store) ApplyManifest(ctx context.Context, d Database) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases SET max_size_bytes = ?, rows_read_quota = ?, rows_written_quota = ?, deleted_at = ?, updated_at = ?
+		WHERE id = ? AND purged_at IS NULL AND updated_at < ?`,
+		d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota, msPtr(d.DeletedAt), ms(d.UpdatedAt),
+		d.ID, ms(d.UpdatedAt))
 	if err != nil {
 		return false, err
 	}

@@ -134,7 +134,7 @@ func (e *env) mkDB(t *testing.T, id, tenant string, readQ, writeQ int64) {
 	if err := e.store.CreateDatabase(ctx, meta.Database{ID: id, TenantID: tenant, CreatedAt: time.UnixMilli(1)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.store.UpdateLimits(ctx, id, meta.Limits{RowsReadQuota: &readQ, RowsWrittenQuota: &writeQ}); err != nil {
+	if _, err := e.store.UpdateLimits(ctx, id, meta.Limits{RowsReadQuota: &readQ, RowsWrittenQuota: &writeQ}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -395,7 +395,7 @@ func TestInvalidatePicksUpNewQuota(t *testing.T) {
 		t.Fatal("5 of 10")
 	}
 	q := int64(5)
-	if _, err := e.store.UpdateLimits(context.Background(), "a", meta.Limits{RowsWrittenQuota: &q}); err != nil {
+	if _, err := e.store.UpdateLimits(context.Background(), "a", meta.Limits{RowsWrittenQuota: &q}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if e.status(t, "a").WriteBlocked {

@@ -134,27 +134,27 @@ func TestUpdateLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	rr, rw := int64(50), int64(7)
-	d, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr})
+	d, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr}, time.UnixMilli(5000))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.RowsReadQuota != 50 || d.RowsWrittenQuota != 0 || d.MaxSizeBytes != 100000 {
 		t.Fatalf("got %+v", d)
 	}
-	d, err = s.UpdateLimits(ctx, "a", Limits{RowsWrittenQuota: &rw})
+	d, err = s.UpdateLimits(ctx, "a", Limits{RowsWrittenQuota: &rw}, time.UnixMilli(5000))
 	if err != nil || d.RowsReadQuota != 50 || d.RowsWrittenQuota != 7 {
 		t.Fatalf("got %+v, %v", d, err)
 	}
 	zero := int64(0)
-	d, _ = s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &zero})
+	d, _ = s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &zero}, time.UnixMilli(5000))
 	if d.RowsReadQuota != 0 || d.RowsWrittenQuota != 7 {
 		t.Fatalf("got %+v", d)
 	}
-	if _, err := s.UpdateLimits(ctx, "ghost", Limits{RowsReadQuota: &rr}); err != ErrNotFound {
+	if _, err := s.UpdateLimits(ctx, "ghost", Limits{RowsReadQuota: &rr}, time.UnixMilli(5000)); err != ErrNotFound {
 		t.Fatalf("err = %v", err)
 	}
 	s.DeleteDatabase(ctx, "a", time.UnixMilli(2))
-	if _, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr}); err != ErrNotFound {
+	if _, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &rr}, time.UnixMilli(5000)); err != ErrNotFound {
 		t.Fatalf("deleted err = %v", err)
 	}
 }

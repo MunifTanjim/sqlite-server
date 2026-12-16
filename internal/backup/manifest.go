@@ -27,20 +27,30 @@ type Manifest struct {
 	RowsWrittenQuota int64      `json:"rows_written_quota"`
 	CreatedAt        time.Time  `json:"created_at"`
 	DeletedAt        *time.Time `json:"deleted_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
-// ManifestOf returns the manifest of a meta database row.
+// ManifestOf returns the manifest of a meta database row. Its times are in
+// UTC, truncated to the millisecond like the meta database stores them.
 func ManifestOf(d meta.Database) Manifest {
+	var deleted *time.Time
+	if d.DeletedAt != nil {
+		t := manifestTime(*d.DeletedAt)
+		deleted = &t
+	}
 	return Manifest{
 		ID:               d.ID,
 		TenantID:         d.TenantID,
 		MaxSizeBytes:     d.MaxSizeBytes,
 		RowsReadQuota:    d.RowsReadQuota,
 		RowsWrittenQuota: d.RowsWrittenQuota,
-		CreatedAt:        d.CreatedAt.UTC(),
-		DeletedAt:        d.DeletedAt,
+		CreatedAt:        manifestTime(d.CreatedAt),
+		DeletedAt:        deleted,
+		UpdatedAt:        manifestTime(d.UpdatedAt),
 	}
 }
+
+func manifestTime(t time.Time) time.Time { return t.Truncate(time.Millisecond).UTC() }
 
 func writeManifest(ctx context.Context, st Store, m Manifest) error {
 	b, err := json.Marshal(m)

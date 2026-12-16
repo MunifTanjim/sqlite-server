@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -89,5 +90,40 @@ func TestPurgeRefusesActiveReplicator(t *testing.T) {
 	defer h.close("a", db)
 	if err := h.svc.Purge(context.Background(), "a"); err == nil {
 		t.Fatal("Purge succeeded while the replicator was running")
+	}
+}
+
+func TestManifestOfUTCMilliseconds(t *testing.T) {
+	zone := time.FixedZone("x", 6*3600)
+	at := func(ns int) time.Time { return time.Date(2026, 1, 2, 3, 4, 5, ns, zone) }
+	deleted := at(123456789)
+	d := meta.Database{ID: "a", CreatedAt: at(987654321), DeletedAt: &deleted, UpdatedAt: at(555555555)}
+	m := ManifestOf(d)
+	check := func(name string, got time.Time, want time.Time) {
+		t.Helper()
+		if got.Location() != time.UTC || !got.Equal(want) || got.Nanosecond()%1e6 != 0 {
+			t.Fatalf("%s = %v (%v), want %v UTC", name, got, got.Location(), want)
+		}
+	}
+	check("CreatedAt", m.CreatedAt, time.Date(2026, 1, 1, 21, 4, 5, 987000000, time.UTC))
+	check("DeletedAt", *m.DeletedAt, time.Date(2026, 1, 1, 21, 4, 5, 123000000, time.UTC))
+	check("UpdatedAt", m.UpdatedAt, time.Date(2026, 1, 1, 21, 4, 5, 555000000, time.UTC))
+	if d.DeletedAt != &deleted || !deleted.Equal(at(123456789)) {
+		t.Fatal("ManifestOf modified its input")
+	}
+
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Manifest
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.UpdatedAt.Equal(m.UpdatedAt) || !back.CreatedAt.Equal(m.CreatedAt) {
+		t.Fatalf("round trip: %+v, want %+v", back, m)
+	}
+	if !strings.Contains(string(b), `"updated_at"`) {
+		t.Fatalf("json = %s", b)
 	}
 }

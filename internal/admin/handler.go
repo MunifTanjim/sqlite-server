@@ -244,7 +244,7 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
-	d, err := h.d.Store.UndeleteDatabase(r.Context(), id, h.d.Now().Add(-h.d.DeletedRetention))
+	d, err := h.d.Store.UndeleteDatabase(r.Context(), id, h.d.Now().Add(-h.d.DeletedRetention), h.d.Now())
 	switch {
 	case err == nil:
 		h.writeManifest(r, d)
@@ -367,7 +367,7 @@ func (h *handler) updateDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := h.d.Store.UpdateLimits(r.Context(), id, meta.Limits{
 		MaxSizeBytes: req.MaxSizeBytes, RowsReadQuota: req.RowsReadQuota, RowsWrittenQuota: req.RowsWrittenQuota,
-	})
+	}, h.d.Now())
 	switch {
 	case err == nil:
 	case errors.Is(err, meta.ErrNotFound):

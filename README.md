@@ -208,9 +208,10 @@ bucket:
 sqlite-server recover --backup-url URL --data-dir DIR [--engine-lib PATH] [--deleted-retention 168h]
 ```
 
-It refuses to run if `DIR/meta.db` exists. It downloads the meta database, adds
+It refuses to run if `DIR/meta.db` exists. It downloads the meta database and reconciles it with the manifests: it adds
 databases that only have a manifest (created after the last meta upload), and
-restores the latest backup of every database that is live or was deleted within
+for the others keeps whichever of the metadata row and the manifest is newer
+(limits and deleted state). It then restores the latest backup of every database that is live or was deleted within
 `--deleted-retention`. It prints the restored and skipped ids and exits 0, or
 exits 1 on error. Purged databases, databases deleted outside the window and
 databases without a backup are skipped. Start `serve` on the directory

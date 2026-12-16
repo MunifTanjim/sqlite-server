@@ -259,22 +259,22 @@ func TestUndeleteWindow(t *testing.T) {
 	}
 
 	mk("edge")
-	d, err := s.UndeleteDatabase(ctx, "edge", deleted) // deleted_at == notBefore is inside the window
+	d, err := s.UndeleteDatabase(ctx, "edge", deleted, deleted) // deleted_at == notBefore is inside the window
 	if err != nil || d.ID != "edge" || d.DeletedAt != nil || d.TenantID != "t1" {
 		t.Fatalf("undelete at edge: %+v, %v", d, err)
 	}
 	if _, err := s.GetDatabase(ctx, "edge"); err != nil {
 		t.Fatalf("not live after undelete: %v", err)
 	}
-	if _, err := s.UndeleteDatabase(ctx, "edge", deleted); !errors.Is(err, ErrExists) {
+	if _, err := s.UndeleteDatabase(ctx, "edge", deleted, deleted); !errors.Is(err, ErrExists) {
 		t.Fatalf("undelete of a live database: %v", err)
 	}
 
 	mk("late")
-	if _, err := s.UndeleteDatabase(ctx, "late", deleted.Add(time.Millisecond)); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UndeleteDatabase(ctx, "late", deleted.Add(time.Millisecond), deleted); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("undelete after window: %v", err)
 	}
-	if _, err := s.UndeleteDatabase(ctx, "unknown", deleted); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UndeleteDatabase(ctx, "unknown", deleted, deleted); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("undelete of unknown id: %v", err)
 	}
 }
@@ -308,7 +308,7 @@ func TestPurgedCannotBeUndeleted(t *testing.T) {
 	if ids, _ := s.ListPurgeable(ctx, deleted.Add(time.Hour)); len(ids) != 1 || ids[0] != "p2" {
 		t.Fatalf("purged id still listed: %v", ids)
 	}
-	if _, err := s.UndeleteDatabase(ctx, "p1", deleted.Add(-time.Hour)); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UndeleteDatabase(ctx, "p1", deleted.Add(-time.Hour), deleted); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("undelete of purged: %v", err)
 	}
 	if err := s.MarkPurged(ctx, "live", deleted); !errors.Is(err, ErrNotFound) {
@@ -317,5 +317,121 @@ func TestPurgedCannotBeUndeleted(t *testing.T) {
 	// A purged id stays taken.
 	if err := s.CreateDatabase(ctx, Database{ID: "p1", CreatedAt: deleted}); !errors.Is(err, ErrExists) {
 		t.Fatalf("create over purged id: %v", err)
+	}
+}
+
+func TestUpdatedAtWrites(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	created := time.UnixMilli(1000)
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: created, MaxSizeBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	updatedAt := func() time.Time {
+		t.Helper()
+		d, err := s.GetDatabaseIncludingDeleted(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.UpdatedAt
+	}
+	if got := updatedAt(); !got.Equal(created) {
+		t.Fatalf("after create: %v, want %v", got, created)
+	}
+
+	q := int64(5)
+	at := time.UnixMilli(2000)
+	d, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &q}, at)
+	if err != nil || !d.UpdatedAt.Equal(at) {
+		t.Fatalf("UpdateLimits: %+v, %v", d, err)
+	}
+	if err := s.SetStorage(ctx, "a", 10, time.UnixMilli(9000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := updatedAt(); !got.Equal(at) {
+		t.Fatalf("SetStorage changed updated_at: %v", got)
+	}
+
+	at = time.UnixMilli(3000)
+	if err := s.DeleteDatabase(ctx, "a", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := updatedAt(); !got.Equal(at) {
+		t.Fatalf("after delete: %v, want %v", got, at)
+	}
+
+	at = time.UnixMilli(4000)
+	d, err = s.UndeleteDatabase(ctx, "a", time.UnixMilli(0), at)
+	if err != nil || !d.UpdatedAt.Equal(at) {
+		t.Fatalf("Undelete: %+v, %v", d, err)
+	}
+	if got := updatedAt(); !got.Equal(at) {
+		t.Fatalf("after undelete: %v, want %v", got, at)
+	}
+
+	if err := s.DeleteDatabase(ctx, "a", time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkPurged(ctx, "a", time.UnixMilli(6000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := updatedAt(); !got.Equal(time.UnixMilli(5000)) {
+		t.Fatalf("MarkPurged changed updated_at: %v", got)
+	}
+}
+
+func TestApplyManifest(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: time.UnixMilli(1000), MaxSizeBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	deleted := time.UnixMilli(3000)
+	m := Database{ID: "a", MaxSizeBytes: 7, RowsReadQuota: 8, RowsWrittenQuota: 9, DeletedAt: &deleted, UpdatedAt: time.UnixMilli(3000)}
+
+	older := m
+	older.UpdatedAt = time.UnixMilli(1000) // equal to the row's updated_at
+	if ok, err := s.ApplyManifest(ctx, older); err != nil || ok {
+		t.Fatalf("equal updated_at applied: %v, %v", ok, err)
+	}
+	if d, _ := s.GetDatabaseIncludingDeleted(ctx, "a"); d.MaxSizeBytes != 1 || d.DeletedAt != nil {
+		t.Fatalf("row changed: %+v", d)
+	}
+
+	if ok, err := s.ApplyManifest(ctx, m); err != nil || !ok {
+		t.Fatalf("newer not applied: %v, %v", ok, err)
+	}
+	d, err := s.GetDatabaseIncludingDeleted(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.MaxSizeBytes != 7 || d.RowsReadQuota != 8 || d.RowsWrittenQuota != 9 || d.DeletedAt == nil ||
+		!d.DeletedAt.Equal(deleted) || !d.UpdatedAt.Equal(time.UnixMilli(3000)) || d.TenantID != "t" {
+		t.Fatalf("row = %+v", d)
+	}
+
+	live := m
+	live.DeletedAt = nil
+	live.UpdatedAt = time.UnixMilli(4000)
+	if ok, err := s.ApplyManifest(ctx, live); err != nil || !ok {
+		t.Fatalf("undelete not applied: %v, %v", ok, err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.DeletedAt != nil {
+		t.Fatalf("still deleted: %+v", d)
+	}
+
+	if err := s.DeleteDatabase(ctx, "a", time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkPurged(ctx, "a", time.UnixMilli(6000)); err != nil {
+		t.Fatal(err)
+	}
+	live.UpdatedAt = time.UnixMilli(9000)
+	live.MaxSizeBytes = 99
+	if ok, err := s.ApplyManifest(ctx, live); err != nil || ok {
+		t.Fatalf("purged row applied: %v, %v", ok, err)
+	}
+	if d, _ := s.GetDatabaseIncludingDeleted(ctx, "a"); d.MaxSizeBytes == 99 || d.DeletedAt == nil {
+		t.Fatalf("purged row changed: %+v", d)
 	}
 }

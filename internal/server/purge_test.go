@@ -87,7 +87,7 @@ func TestPurgeOnce(t *testing.T) {
 	if u, err := f.s.store.GetUsage(ctx, "gone", month); err != nil || u.RowsRead != 5 {
 		t.Fatalf("usage row: %+v, %v", u, err)
 	}
-	if _, err := f.s.store.UndeleteDatabase(ctx, "gone", time.Time{}); err == nil {
+	if _, err := f.s.store.UndeleteDatabase(ctx, "gone", time.Time{}, time.Now()); err == nil {
 		t.Fatal("purged database can be undeleted")
 	}
 }

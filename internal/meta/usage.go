@@ -9,14 +9,16 @@ import (
 
 type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // nil = unchanged
 
-func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits) (Database, error) {
+// UpdateLimits applies l to the live database id and sets updated_at to now.
+func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.Time) (Database, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE databases SET
 			max_size_bytes = COALESCE(?, max_size_bytes),
 			rows_read_quota = COALESCE(?, rows_read_quota),
-			rows_written_quota = COALESCE(?, rows_written_quota)
+			rows_written_quota = COALESCE(?, rows_written_quota),
+			updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL`,
-		l.MaxSizeBytes, l.RowsReadQuota, l.RowsWrittenQuota, id)
+		l.MaxSizeBytes, l.RowsReadQuota, l.RowsWrittenQuota, ms(now), id)
 	if err := requireAffected(res, err); err != nil {
 		return Database{}, err
 	}
