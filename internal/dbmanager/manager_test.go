@@ -1195,3 +1195,49 @@ func TestExclusiveAfterManagerClose(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestCloseRunsBeforeCloseInParallel(t *testing.T) {
+	setCloseConcurrency(t, 4)
+	f := newFake()
+	var cur, peak atomic.Int32
+	const n, hold = 12, 50 * time.Millisecond
+	m, _ := newMgr(t, f, Options{
+		IdleTimeout: time.Hour,
+		BeforeClose: func(string, engine.DB) {
+			c := cur.Add(1)
+			for {
+				p := peak.Load()
+				if c <= p || peak.CompareAndSwap(p, c) {
+					break
+				}
+			}
+			time.Sleep(hold)
+			cur.Add(-1)
+		},
+	})
+	ctx := context.Background()
+	for i := 0; i < n; i++ {
+		h, err := m.Acquire(ctx, string(rune('a'+i)), engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Release()
+	}
+	start := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d >= n*hold/2 {
+		t.Fatalf("Close took %v; BeforeClose ran serially", d)
+	}
+	if p := peak.Load(); p < 2 || p > 4 {
+		t.Fatalf("peak concurrent BeforeClose = %d, want 2..4", p)
+	}
+	f.checkFaults(t)
+}
+
+func setCloseConcurrency(t *testing.T, n int) {
+	old := closeConcurrency
+	closeConcurrency = n
+	t.Cleanup(func() { closeConcurrency = old })
+}

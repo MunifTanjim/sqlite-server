@@ -28,6 +28,10 @@ const (
 	defaultMaxOpen     = 10000
 )
 
+// closeConcurrency bounds the databases Close closes at once. A variable so
+// tests can change it.
+var closeConcurrency = 32
+
 type Options struct {
 	// IdleTimeout is how long an unreferenced database stays open. Default 60s.
 	IdleTimeout time.Duration
@@ -264,6 +268,23 @@ func (m *Manager) finishAll(ps []pendingClose) {
 	}
 }
 
+// finishParallel finishes ps with up to closeConcurrency at once, so slow
+// BeforeClose hooks (final backup syncs) at shutdown overlap.
+func (m *Manager) finishParallel(ps []pendingClose) {
+	sem := make(chan struct{}, closeConcurrency)
+	var wg sync.WaitGroup
+	for _, p := range ps {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			m.finish(p)
+		}()
+	}
+	wg.Wait()
+}
+
 // evictLocked detaches up to n least recently used unreferenced databases.
 func (m *Manager) evictLocked(n int) []pendingClose {
 	var out []pendingClose
@@ -493,7 +514,7 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.mu.Unlock()
-	m.finishAll(pending)
+	m.finishParallel(pending)
 	for _, c := range inflight {
 		<-c
 	}

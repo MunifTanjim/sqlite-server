@@ -148,7 +148,8 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 }
 
 // Stop ends replication of id: it makes a final sync, truncates the WAL and
-// records a clean stop. It returns when done or when the final-sync deadline
+// records a clean stop, then compacts and applies retention unless a
+// shutdown deadline is set. It returns when done or when the final-sync deadline
 // passes. A panic is logged, never propagated.
 func (s *Service) Stop(id string) {
 	defer func() {
@@ -186,14 +187,17 @@ func (s *Service) stopRunner(ru *runner, deadline time.Time) {
 		ru.rep.recordError(context.WithoutCancel(ctx), err)
 		return
 	}
-	if ctx.Err() == nil {
+	// At shutdown the deadline is shared by every database's final sync;
+	// maintenance waits for the next start.
+	if deadline.IsZero() && ctx.Err() == nil {
 		mctx, mcancel := context.WithTimeout(ctx, stopMaintenanceTimeout)
 		ru.rep.maintain(mctx, true)
 		mcancel()
 	}
 }
 
-// SetDeadline caps the final sync of later Stop calls at t.
+// SetDeadline caps the final sync of later Stop calls at t, and makes them
+// skip maintenance. The server sets it when shutdown starts.
 func (s *Service) SetDeadline(t time.Time) {
 	s.mu.Lock()
 	s.deadline = t

@@ -841,3 +841,63 @@ func TestOutageLimitAppliesToNonStoreErrors(t *testing.T) {
 	h.sync("a")
 	h.assertRestoreMatches("a", c)
 }
+
+// listCounter counts List calls.
+type listCounter struct {
+	Store
+	lists atomic.Int32
+}
+
+func (s *listCounter) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	s.lists.Add(1)
+	return s.Store.List(ctx, prefix)
+}
+
+func TestStopWithShutdownDeadline(t *testing.T) {
+	t.Run("skips maintenance", func(t *testing.T) {
+		var lc *listCounter
+		h := newHarness(t, func(o *Options) {
+			lc = &listCounter{Store: o.Store}
+			o.Store = lc
+		})
+		db := h.open("a")
+		c := h.conn(db)
+		exec(t, c, "CREATE TABLE t (v TEXT)")
+		h.sync("a")
+		c.Close()
+		// The chain start lists once, the loop's first maintenance twice
+		// (compaction, retention); after it the loop waits an hour.
+		waitFor(t, "loop maintenance", func() bool { return lc.lists.Load() >= 3 })
+		time.Sleep(50 * time.Millisecond)
+		before := lc.lists.Load()
+		h.svc.SetDeadline(time.Now().Add(10 * time.Second))
+		h.close("a", db)
+		if n := lc.lists.Load() - before; n != 0 {
+			t.Fatalf("Stop listed the store %d times; maintenance ran at shutdown", n)
+		}
+		if st := h.state("a"); st.CleanChecksum == nil {
+			t.Fatalf("final sync was not clean: %+v", st)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		h := newHarness(t, nil)
+		db := h.open("a")
+		c := h.conn(db)
+		exec(t, c, "CREATE TABLE t (v TEXT)")
+		h.sync("a")
+		c.Close()
+		h.svc.SetDeadline(time.Now().Add(-time.Second))
+		start := time.Now()
+		h.close("a", db)
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("Stop past the deadline took %v", d)
+		}
+		if st, err := h.svc.Status(context.Background(), "a"); err != nil || st.Replicating {
+			t.Fatalf("status = %+v, %v", st, err)
+		}
+		if st := h.state("a"); st.CleanChecksum != nil {
+			t.Fatalf("clean stop recorded past the deadline: %+v", st)
+		}
+	})
+}

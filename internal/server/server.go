@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/admin"
@@ -60,6 +61,10 @@ type Server struct {
 	bg         sync.WaitGroup
 	closeOnce  sync.Once
 	closeErr   error
+	// shutdownDeadline, set when Serve begins shutting down, bounds the
+	// HTTP drain, the final backup syncs and the database closes together.
+	// Unix nanoseconds; 0 until set.
+	shutdownDeadline atomic.Int64
 }
 
 const onCloseSampleTimeout = 5 * time.Second
@@ -482,7 +487,13 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 		}
 	}
 
-	sctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	deadline := time.Now().Add(s.cfg.ShutdownTimeout)
+	s.shutdownDeadline.Store(deadline.UnixNano())
+	if s.backups != nil {
+		// Databases evicted during the drain are capped too.
+		s.backups.SetDeadline(deadline)
+	}
+	sctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	for _, srv := range []*http.Server{s.client, s.admin} {
 		if err := srv.Shutdown(sctx); err != nil {
@@ -522,7 +533,11 @@ func (s *Server) doCloseResources() error {
 	}
 	var errs []error
 	if s.backups != nil {
-		s.backups.SetDeadline(time.Now().Add(s.cfg.ShutdownTimeout))
+		deadline := time.Now().Add(s.cfg.ShutdownTimeout)
+		if ns := s.shutdownDeadline.Load(); ns != 0 {
+			deadline = time.Unix(0, ns)
+		}
+		s.backups.SetDeadline(deadline)
 	}
 	if err := s.manager.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("server: close manager: %w", err))
@@ -532,6 +547,8 @@ func (s *Server) doCloseResources() error {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
 		}
 	}
+	// The usage flush and the final meta upload get their own timeout:
+	// they are small, and losing them costs more than a late exit.
 	fctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()
 	if err := s.meter.Close(fctx); err != nil {
