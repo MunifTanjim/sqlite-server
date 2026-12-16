@@ -901,3 +901,63 @@ func TestStopWithShutdownDeadline(t *testing.T) {
 		}
 	})
 }
+
+// TestStaleStateStartsNewChain stores a level-0 file above the saved TXID, as
+// when the meta database was restored from an older copy. Neither resume path
+// may continue the chain, or it would overwrite that file.
+func TestStaleStateStartsNewChain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clean bool
+	}{
+		{"clean stop", true},
+		{"wal position", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			db := h.open("a")
+			c := h.conn(db)
+			exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+			exec(t, c, "INSERT INTO t (v) VALUES ('one')")
+			h.sync("a")
+			if tc.clean {
+				c.Close()
+				h.close("a", db)
+			} else {
+				h.svc.abandon("a")
+			}
+			before := h.state("a")
+			if tc.clean != (before.CleanChecksum != nil) {
+				t.Fatalf("state %+v", before)
+			}
+			newer := LTXKey("a", 0, before.TXID+1, before.TXID+1)
+			if err := h.store.Put(context.Background(), newer, strings.NewReader("newer")); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.clean {
+				db = h.open("a")
+				c = h.conn(db)
+			} else {
+				h.svc.Start("a", db)
+			}
+			defer h.close("a", db)
+			exec(t, c, "INSERT INTO t (v) VALUES ('two')")
+			h.sync("a")
+
+			rc, err := h.store.Get(context.Background(), newer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(rc)
+			rc.Close()
+			if string(b) != "newer" {
+				t.Fatal("resumed chain overwrote a newer level-0 file")
+			}
+			if after := h.state("a"); after.Chain != before.Chain+1 || after.TXID <= before.TXID+1 {
+				t.Fatalf("before %+v, after %+v", before, after)
+			}
+			h.assertRestoreMatches("a", c)
+		})
+	}
+}

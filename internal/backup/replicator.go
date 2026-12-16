@@ -100,9 +100,12 @@ type walReplicator struct {
 	// checkpointed, so the next WAL generation continues the chain.
 	sealed    bool
 	needChain bool
-	broken    bool // the chain was broken by the outage limit
-	pageSize  uint32
-	lastTS    time.Time
+	// checkStored means the chain was resumed from saved state and the
+	// store has not yet been checked for files above it.
+	checkStored bool
+	broken      bool // the chain was broken by the outage limit
+	pageSize    uint32
+	lastTS      time.Time
 
 	lastSnapTXID uint64
 	// failingSince is when syncs started failing, for any reason; zero
@@ -237,6 +240,7 @@ func (r *walReplicator) init(ctx context.Context) error {
 			r.needChain = true
 		}
 	}
+	r.checkStored = !r.needChain
 	r.inited = true
 	return nil
 }
@@ -320,6 +324,20 @@ func (r *walReplicator) verifyPos() (bool, error) {
 // ship uploads the commits after pos as one level-0 file, or starts a new
 // chain when the WAL no longer continues from pos.
 func (r *walReplicator) ship(ctx context.Context) error {
+	if r.checkStored && !r.needChain {
+		// The saved state may be older than the store, as after the meta
+		// database was restored from an earlier copy. Resuming would then
+		// overwrite newer files of the chain.
+		maxStored, err := r.maxStoredTXID(ctx)
+		if err != nil {
+			return err
+		}
+		if maxStored > r.st.TXID {
+			slog.Warn("backup: store has files above the saved state; starting a new chain", "id", r.id, "txid", r.st.TXID, "stored_txid", maxStored)
+			r.needChain = true
+		}
+	}
+	r.checkStored = false
 	if err := r.shipWAL(ctx); err != nil {
 		return err
 	}
