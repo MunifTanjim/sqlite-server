@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
@@ -55,8 +54,8 @@ func TestLoadRejectsWrongLibrary(t *testing.T) {
 			t.Skip("no system libsqlite3 found")
 		}
 		_, err := capi.Load(path, capi.ProfileSQLite)
-		if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "row counters") {
-			t.Errorf("err = %v, want message containing %q and \"row counters\"", err, path)
+		if err == nil || !strings.Contains(err.Error(), path) || (!strings.Contains(err.Error(), "row counters") && !strings.Contains(err.Error(), "SQLite version")) {
+			t.Errorf("err = %v, want message containing %q and \"row counters\" or \"SQLite version\"", err, path)
 		}
 	})
 	t.Run("SQLiteAsTurso", func(t *testing.T) {
@@ -121,53 +120,4 @@ func TestRowCountsFollowD1Rules(t *testing.T) {
 			t.Errorf("%s: read=%d written=%d, want read=%d written=%d", tc.sql, res.RowsRead, res.RowsWritten, tc.read, tc.written)
 		}
 	}
-}
-
-func TestSettingsOnEveryConnection(t *testing.T) {
-	eachProfile(t, func(t *testing.T, lib *capi.Lib) {
-		db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "d.db"), engine.OpenOptions{
-			MaxPageCount: 50,
-			BusyTimeout:  200 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-		first, err := db.Connect()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := first.Close(); err != nil {
-			t.Fatal(err)
-		}
-		c, err := db.Connect()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		for _, p := range []struct {
-			pragma string
-			want   int64
-		}{
-			{"PRAGMA synchronous", 2},
-			{"PRAGMA max_page_count", 50},
-			{"PRAGMA busy_timeout", 200},
-		} {
-			col := &intSink{}
-			if _, err := c.Execute(context.Background(), engine.Stmt{SQL: p.pragma, WantRows: true}, col); err != nil {
-				t.Fatalf("%s: %v", p.pragma, err)
-			}
-			if len(col.vals) != 1 || col.vals[0] != p.want {
-				t.Errorf("%s = %v, want %d", p.pragma, col.vals, p.want)
-			}
-		}
-	})
-}
-
-type intSink struct{ vals []int64 }
-
-func (s *intSink) Begin([]engine.Col) error { return nil }
-func (s *intSink) Row(v []engine.Value) error {
-	s.vals = append(s.vals, v[0].Int)
-	return nil
 }

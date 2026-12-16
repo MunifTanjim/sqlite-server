@@ -39,15 +39,9 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 
 ## Known limitations
 
-- With `--engine turso`, a running statement cannot be cancelled. The Turso C
-  ABI has no interrupt call, so a client deadline or disconnect is honored only
-  between result rows; a single long step (for example `count(*)` over a large
-  recursive CTE) runs to completion, `--statement-timeout` cannot stop it, and
-  rows read/written are not metered. To bound the impact, each database admits
-  at most `--max-concurrent-per-db` (default 8) client requests at once; a
-  request that waits more than 5 seconds for a slot gets HTTP 503
-  `{"error":"too many concurrent requests for this database"}`. The default
-  `--engine sqlite` interrupts running statements.
+- Each database admits at most `--max-concurrent-per-db` (default 8) client
+  requests at once; a request that waits more than 5 seconds for a slot gets
+  HTTP 503 `{"error":"too many concurrent requests for this database"}`.
 - The `temp` schema is not available: `CREATE TEMP ...` and `temp.`-qualified
   names are rejected with `BLOCKED`, because TEMP storage is not bounded by the
   database size limit. This also rejects a table alias or CTE named `temp` used
@@ -63,11 +57,11 @@ runtime without cgo. `make engine` downloads the pinned source, checks its
 sha256, applies the patch, builds with
 `-O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS`
 and checks that the library links only system libraries. It needs `cc`,
-`make`, `patch` and `curl`, and skips the build when the library in
+`make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS), and skips the build when the library in
 `lib/<goos>_<goarch>/` is current.
 
 - `--engine sqlite|turso` (default `sqlite`, env `SQLITE_SERVER_ENGINE`).
-  `sqlite` supports interrupting statements and counts rows read and written.
+  Both engines interrupt statements and count rows read and written.
   `turso` loads upstream Turso's `libturso_sqlite3` instead; build it with
   `ENGINE=turso make engine` (needs Rust; `TURSO_REF`, default `v0.8.4`, picks
   the tag).
@@ -83,7 +77,7 @@ and checks that the library links only system libraries. It needs `cc`,
 
 ## Usage metering and quotas
 
-With `--engine sqlite`, the server counts rows read and rows written per database
+With either engine, the server counts rows read and rows written per database
 and samples each database's size on disk. Counts are per calendar month (UTC)
 and reset when the month changes. A database is active in a month if it served
 at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
@@ -135,12 +129,16 @@ Each record has `database_id`, `tenant_id`, `month`, `rows_read_delta` and
 `rows_written_delta` (since the previous flush), `rows_read` and `rows_written`
 (month totals), `active`, `storage_bytes` and `time`.
 
-With `--engine turso`, rows read and rows written are not counted, so row quotas
-are never reached. Storage sampling and the active flag still work.
+Turso counts rows by different rules than SQLite and D1. In the design spec's
+comparison, updating 10 rows of an indexed column counts 30 rows written on
+Turso and 20 on patched SQLite, a primary-key lookup counts 0 rows read on Turso
+and 1 on SQLite, and an index lookup counts 1 read on Turso and 2 on SQLite.
+The SQLite counts match D1's published rules. Quotas and billing numbers
+therefore differ between engines for the same workload.
 
 ## Development
 
-Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch` and `curl`. `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
+Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
 
 ## End-to-end tests
 

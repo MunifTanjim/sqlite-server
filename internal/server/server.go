@@ -168,7 +168,7 @@ func newEngine(cfg config.Config) (engine.Engine, error) {
 	}
 	lib, err := capi.Load(cfg.EngineLib, p)
 	if err != nil {
-		return nil, fmt.Errorf("server: load engine library %s: %w (build it with %q)", cfg.EngineLib, err, hint)
+		return nil, fmt.Errorf("server: load engine library %w (build it with %q)", err, hint)
 	}
 	slog.Info("engine library loaded", "profile", string(p), "path", cfg.EngineLib)
 	return capi.New(lib), nil

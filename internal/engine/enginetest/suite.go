@@ -457,8 +457,37 @@ func Run(t *testing.T, e engine.Engine) {
 		start := time.Now()
 		_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO l VALUES (2)"}, &collector{})
 		wantCode(t, err, "SQLITE_BUSY", "")
-		if d := time.Since(start); d > 3*time.Second {
+		d := time.Since(start)
+		if d < 80*time.Millisecond {
+			t.Errorf("busy returned after %v, want the 100ms busy timeout to apply", d)
+		}
+		if d > 3*time.Second {
 			t.Errorf("busy took %v", d)
+		}
+	})
+
+	t.Run("SettingsOnEveryConnection", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{MaxPageCount: 50, BusyTimeout: 200 * time.Millisecond})
+		first, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c := connect(t, db)
+		for _, p := range []struct {
+			pragma string
+			want   int64
+		}{
+			{"PRAGMA synchronous", 2},
+			{"PRAGMA max_page_count", 50},
+			{"PRAGMA busy_timeout", 200},
+		} {
+			rows := query(t, c, p.pragma).rows
+			if len(rows) != 1 || rows[0][0].Int != p.want {
+				t.Errorf("%s = %v, want %d", p.pragma, rows, p.want)
+			}
 		}
 	})
 

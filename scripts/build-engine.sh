@@ -54,10 +54,14 @@ build_sqlite() {
     echo "$dest/libsqlite_server_sqlite3.$ext is up to date ($SQLITE_ID)"
     return
   fi
-  if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v patch >/dev/null 2>&1; then
-    echo "error: cc, make and patch are required to build SQLite" >&2
-    exit 1
-  fi
+  local tool inspect=readelf
+  [ "$(go env GOOS)" = darwin ] && inspect=otool
+  for tool in cc make patch curl tar "$inspect"; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "error: $tool is required to build SQLite (needs cc, make, patch, curl, tar, $inspect)" >&2
+      exit 1
+    fi
+  done
 
   local cache="$root/.cache/sqlite-src-$SQLITE_VER"
   local tarball="$cache/sqlite-$SQLITE_VER.tar.gz"
@@ -86,7 +90,7 @@ build_sqlite() {
   tar -xzf "$tarball" -C "$build" --strip-components=1
   (
     cd "$build"
-    patch -p1 < "$root/third_party/sqlite-row-counts/0001-row-counts-plain.patch"
+    patch -p1 --fuzz=0 --batch < "$root/third_party/sqlite-row-counts/0001-row-counts-plain.patch"
     CFLAGS="-O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS" \
       ./configure --disable-tcl --enable-shared
     make "libsqlite3.$ext" LDFLAGS.zlib=

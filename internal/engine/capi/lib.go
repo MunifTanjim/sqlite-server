@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/ebitengine/purego"
 )
@@ -17,39 +18,40 @@ import (
 type Lib struct {
 	profile Profile
 
-	open            func(path string, db *uintptr, flags int32, vfs uintptr) int32
-	closeDB         func(db uintptr) int32
-	prepare         func(db, sql uintptr, nbyte int32, stmt, tail *uintptr) int32
-	step            func(stmt uintptr) int32
-	reset           func(stmt uintptr) int32
-	finalize        func(stmt uintptr) int32
-	bindNull        func(stmt uintptr, i int32) int32
-	bindInt64       func(stmt uintptr, i int32, v int64) int32
-	bindDouble      func(stmt uintptr, i int32, v float64) int32
-	bindText        func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
-	bindBlob        func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
-	bindParamCount  func(stmt uintptr) int32
-	bindParamName   func(stmt uintptr, i int32) string
-	bindParamIndex  func(stmt uintptr, name string) int32
-	columnCount     func(stmt uintptr) int32
-	columnName      func(stmt uintptr, i int32) uintptr
-	columnDecltype  func(stmt uintptr, i int32) uintptr
-	columnType      func(stmt uintptr, i int32) int32
-	columnInt64     func(stmt uintptr, i int32) int64
-	columnDouble    func(stmt uintptr, i int32) float64
-	columnText      func(stmt uintptr, i int32) uintptr
-	columnBlob      func(stmt uintptr, i int32) uintptr
-	columnBytes     func(stmt uintptr, i int32) int32
-	changes         func(db uintptr) int32
-	lastInsertRowid func(db uintptr) int64
-	getAutocommit   func(db uintptr) int32
-	busyTimeout     func(db uintptr, ms int32) int32
-	errmsg          func(db uintptr) string
-	extendedErrcode func(db uintptr) int32
-	stmtReadonly    func(stmt uintptr) int32
-	stmtStatus      func(stmt uintptr, op, reset int32) int32
-	free            func(p uintptr)
-	interrupt       func(db uintptr)
+	open             func(path string, db *uintptr, flags int32, vfs uintptr) int32
+	closeDB          func(db uintptr) int32
+	prepare          func(db, sql uintptr, nbyte int32, stmt, tail *uintptr) int32
+	step             func(stmt uintptr) int32
+	reset            func(stmt uintptr) int32
+	finalize         func(stmt uintptr) int32
+	bindNull         func(stmt uintptr, i int32) int32
+	bindInt64        func(stmt uintptr, i int32, v int64) int32
+	bindDouble       func(stmt uintptr, i int32, v float64) int32
+	bindText         func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
+	bindBlob         func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
+	bindParamCount   func(stmt uintptr) int32
+	bindParamName    func(stmt uintptr, i int32) string
+	bindParamIndex   func(stmt uintptr, name string) int32
+	columnCount      func(stmt uintptr) int32
+	columnName       func(stmt uintptr, i int32) uintptr
+	columnDecltype   func(stmt uintptr, i int32) uintptr
+	columnType       func(stmt uintptr, i int32) int32
+	columnInt64      func(stmt uintptr, i int32) int64
+	columnDouble     func(stmt uintptr, i int32) float64
+	columnText       func(stmt uintptr, i int32) uintptr
+	columnBlob       func(stmt uintptr, i int32) uintptr
+	columnBytes      func(stmt uintptr, i int32) int32
+	changes          func(db uintptr) int32
+	lastInsertRowid  func(db uintptr) int64
+	getAutocommit    func(db uintptr) int32
+	busyTimeout      func(db uintptr, ms int32) int32
+	errmsg           func(db uintptr) string
+	extendedErrcode  func(db uintptr) int32
+	stmtReadonly     func(stmt uintptr) int32
+	stmtStatus       func(stmt uintptr, op, reset int32) int32
+	free             func(p uintptr)
+	interrupt        func(db uintptr)
+	libversionNumber func() int32
 }
 
 // Profile selects the engine library a Lib is loaded from and the behaviours
@@ -100,6 +102,10 @@ func DefaultLibPath(p Profile) string {
 // turso profile requires it and the sqlite profile refuses it.
 const tursoMarkerSymbol = "turso_enable_experimental"
 
+// sqliteVersionNumber is the pinned SQLite 3.54.1 as sqlite3_libversion_number
+// reports it. Keep it in step with SQLITE_VER in scripts/build-engine.sh.
+const sqliteVersionNumber = 3054001
+
 // Load opens the library at path and resolves every required symbol. The
 // error names the path and, when a symbol is missing, the first one.
 //
@@ -108,11 +114,15 @@ const tursoMarkerSymbol = "turso_enable_experimental"
 // of the patch, which unpatched SQLite lacks.
 func Load(path string, p Profile) (_ *Lib, err error) {
 	if p != ProfileSQLite && p != ProfileTurso {
-		return nil, fmt.Errorf("capi: load %s: unknown profile %q (want %s or %s)", path, p, ProfileSQLite, ProfileTurso)
+		return nil, fmt.Errorf("%s: unknown profile %q (want %s or %s)", path, p, ProfileSQLite, ProfileTurso)
 	}
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
-		return nil, fmt.Errorf("capi: load %s: %w", path, err)
+		// dlopen messages usually name the path already.
+		if strings.Contains(err.Error(), path) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	defer func() {
 		if err != nil {
@@ -122,9 +132,9 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 	_, markerErr := purego.Dlsym(h, tursoMarkerSymbol)
 	switch {
 	case p == ProfileTurso && markerErr != nil:
-		return nil, fmt.Errorf("capi: load %s: missing symbol %s, not a Turso library: %w", path, tursoMarkerSymbol, markerErr)
+		return nil, fmt.Errorf("%s: missing symbol %s, not a Turso library: %w", path, tursoMarkerSymbol, markerErr)
 	case p == ProfileSQLite && markerErr == nil:
-		return nil, fmt.Errorf("capi: load %s: exports %s, a Turso library and not SQLite", path, tursoMarkerSymbol)
+		return nil, fmt.Errorf("%s: exports %s, a Turso library and not SQLite", path, tursoMarkerSymbol)
 	}
 	l := &Lib{profile: p}
 	for _, s := range []struct {
@@ -164,15 +174,19 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 		{"sqlite3_stmt_status", &l.stmtStatus},
 		{"sqlite3_free", &l.free},
 		{"sqlite3_interrupt", &l.interrupt},
+		{"sqlite3_libversion_number", &l.libversionNumber},
 	} {
 		if _, err := purego.Dlsym(h, s.name); err != nil {
-			return nil, fmt.Errorf("capi: load %s: missing symbol %s: %w", path, s.name, err)
+			return nil, fmt.Errorf("%s: missing symbol %s: %w", path, s.name, err)
 		}
 		purego.RegisterLibFunc(s.fn, h, s.name)
 	}
 	if p == ProfileSQLite {
+		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
+			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
+		}
 		if err := l.probeRowCounters(); err != nil {
-			return nil, fmt.Errorf("capi: load %s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	return l, nil
