@@ -266,6 +266,9 @@ func TestRestoreWhileClientsConnected(t *testing.T) {
 	if got, want := f.count("abc"), int(acked.Load())+1; got != want {
 		t.Fatalf("count = %d, want %d (acknowledged inserts + 1)", got, want)
 	}
+	if unavailable.Load() == 0 {
+		t.Fatal("no request got 503 with Retry-After: 1 during the restores")
+	}
 	t.Logf("acknowledged %d inserts, %d requests got 503", acked.Load(), unavailable.Load())
 }
 

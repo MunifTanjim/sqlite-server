@@ -568,6 +568,10 @@ func decodeRestoreBody(w http.ResponseWriter, r *http.Request) (*string, bool) {
 	return req.Timestamp, true
 }
 
+// restoreTimeout bounds a restore, so stalled storage cannot keep the id
+// unavailable forever. A variable so tests can change it.
+var restoreTimeout = 10 * time.Minute
+
 func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !h.existingDB(w, r, id) {
@@ -601,9 +605,10 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	// Streams are closed only once the id is blocked, so none can open in
 	// between and hold the database open. Restore must not stop halfway when
-	// the admin client disconnects: it renames the file before resetting the
-	// backup state.
-	restoreCtx := context.WithoutCancel(r.Context())
+	// the admin client disconnects: it renames the file before saving the
+	// backup state. It is bounded by restoreTimeout instead.
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), restoreTimeout)
+	defer cancel()
 	var res backup.RestoreResult
 	err := h.d.Manager.ExclusiveDraining(r.Context(), id, func() { h.d.Registry.CloseDB(id) }, func() error {
 		var err error
@@ -622,6 +627,9 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "database has no backup")
 	case errors.Is(err, backup.ErrNoBackupAtTime):
 		writeErr(w, http.StatusBadRequest, "no backup at or before the requested time")
+	case errors.Is(err, context.DeadlineExceeded) && restoreCtx.Err() != nil:
+		slog.Warn("admin: restore timed out", "db", id, "err", err, "timeout", restoreTimeout)
+		writeErr(w, http.StatusServiceUnavailable, "restore timed out")
 	case errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: restore interrupted", "db", id, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, "restore interrupted")

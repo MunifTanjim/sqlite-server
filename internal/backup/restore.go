@@ -359,7 +359,9 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 	if err := sr.swap(); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := s.o.Meta.PutBackupState(ctx, next); err != nil {
+	// The file is replaced; a cancelled or expired ctx must not leave the
+	// old state behind.
+	if err := s.o.Meta.PutBackupState(context.WithoutCancel(ctx), next); err != nil {
 		// The old state's position does not match the restored file, so
 		// the next open starts a new chain from it.
 		return RestoreResult{}, fmt.Errorf("restored, but saving backup state failed: %w", err)

@@ -545,3 +545,44 @@ func TestUndeleteAtWindowEdge(t *testing.T) {
 	now = now.Add(time.Hour)
 	want(t, f.do("POST", "/v1/databases/a1/undelete", ""), 200)
 }
+
+// stalledStore blocks List until its context ends, like unresponsive storage.
+type stalledStore struct{ backup.Store }
+
+func (s stalledStore) List(ctx context.Context, prefix string) ([]backup.ObjectInfo, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRestoreTimesOutOnStalledStorage(t *testing.T) {
+	old := restoreTimeout
+	restoreTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { restoreTimeout = old })
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := newFixWith(t, func(d *Deps) {
+		d.Backups = backup.NewService(backup.Options{Store: stalledStore{st}, Meta: d.Store})
+		d.BackupRetention = time.Hour
+	})
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.do("POST", "/v1/databases/abc/restore", "") }()
+	select {
+	case rec := <-done:
+		want(t, rec, 503)
+		if decode(t, rec)["error"] != "restore timed out" {
+			t.Fatalf("body %s", rec.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("restore on stalled storage did not time out")
+	}
+	h, err := f.mgr.Acquire(context.Background(), "abc", engine.OpenOptions{})
+	if err != nil {
+		t.Fatalf("id still blocked after the timeout: %v", err)
+	}
+	h.Release()
+}
