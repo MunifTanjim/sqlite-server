@@ -264,6 +264,9 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, dbmanager.ErrUnavailable):
 		w.Header().Set("Retry-After", "1")
 		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+	case errors.Is(err, dbmanager.ErrClosed):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
 	default:
 		internalErr(w, r, err)
 	}

@@ -712,3 +712,17 @@ func TestManifestWriteIsBounded(t *testing.T) {
 		t.Fatal("create did not return within 1s on blocked storage")
 	}
 }
+
+func TestUndeleteDuringShutdown(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	want(t, f.do("DELETE", "/v1/databases/abc", ""), 204)
+	if err := f.mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := f.do("POST", "/v1/databases/abc/undelete", "")
+	want(t, rec, 503)
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After %q, want 1", got)
+	}
+}

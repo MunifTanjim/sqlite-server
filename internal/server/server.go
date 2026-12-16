@@ -61,11 +61,15 @@ type Server struct {
 	bg         sync.WaitGroup
 	closeOnce  sync.Once
 	closeErr   error
-	// shutdownDeadline, set when Serve begins shutting down, bounds the
-	// HTTP drain, the final backup syncs and the database closes together.
+	// shutdownDeadline, set when Serve begins shutting down, is the one
+	// deadline for the whole shutdown. The HTTP drain gets at most half of
+	// it; the final syncs, the usage flush and the final meta upload share it.
 	// Unix nanoseconds; 0 until set.
 	shutdownDeadline atomic.Int64
 }
+
+// wrapBackupStore lets tests substitute the object store.
+var wrapBackupStore = func(s backup.Store) backup.Store { return s }
 
 const onCloseSampleTimeout = 5 * time.Second
 
@@ -126,6 +130,7 @@ func New(cfg config.Config) (*Server, error) {
 			store.Close()
 			return nil, fmt.Errorf("server: --backup-url: %w", err)
 		}
+		backupStore = wrapBackupStore(backupStore)
 		backups = backup.NewService(backup.Options{
 			Store:            backupStore,
 			Meta:             store,

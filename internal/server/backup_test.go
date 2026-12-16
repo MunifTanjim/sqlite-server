@@ -537,3 +537,83 @@ func TestShutdownHonoursOneDeadline(t *testing.T) {
 		t.Fatal("no clean stop recorded: final sync did not complete")
 	}
 }
+
+// hangingPutStore blocks Put until its context ends once hang is set.
+type hangingPutStore struct {
+	backup.Store
+	hang *atomic.Bool
+}
+
+func (s hangingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if s.hang.Load() {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.Store.Put(ctx, key, r)
+}
+
+// A hung object store uses up the shutdown deadline in the final syncs. The
+// usage counts still reach the local meta store.
+func TestShutdownCommitsUsageWithHungStore(t *testing.T) {
+	const timeout = 2 * time.Second
+	var hang atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return hangingPutStore{s, &hang} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.BackupSyncInterval = time.Hour
+		c.ShutdownTimeout = timeout
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+	req, err := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline",
+		strings.NewReader(`{"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO t VALUES (1)"}},{"type":"close"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.token("abc"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("insert: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	hang.Store(true)
+	start := time.Now()
+	cancel()
+	limit := timeout + 3*time.Second
+	select {
+	case <-done:
+	case <-time.After(limit):
+		t.Fatalf("Serve still running %v after cancel", limit)
+	}
+	if elapsed := time.Since(start); elapsed > limit {
+		t.Fatalf("shutdown took %v, want within %v", elapsed, limit)
+	}
+	ms, err := meta.Open(filepath.Join(f.dataDir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	u, err := ms.GetUsage(context.Background(), "abc", time.Now().UTC().Format("2006-01"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.RowsWritten == 0 {
+		t.Fatalf("usage lost at shutdown: %+v", u)
+	}
+}

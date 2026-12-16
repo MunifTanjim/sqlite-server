@@ -42,6 +42,9 @@ type Status struct{ ReadBlocked, WriteBlocked bool }
 // publishTimeout bounds the sink reads and publish of one flush; tests shorten it.
 var publishTimeout = 10 * time.Second
 
+// commitTimeout bounds the local usage commit of one flush.
+const commitTimeout = 2 * time.Second
+
 // store is the subset of *meta.Store the meter uses.
 type store interface {
 	GetDatabase(ctx context.Context, id string) (meta.Database, error)
@@ -258,13 +261,8 @@ func (m *Meter) Flush(ctx context.Context) error {
 	// the publish ignore ctx's cancellation and are bounded by publishTimeout.
 	// A deadline on ctx still applies: the caller's time budget is not
 	// something to outlast.
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+	pctx, cancel := boundedCtx(ctx, publishTimeout)
 	defer cancel()
-	if dl, ok := ctx.Deadline(); ok {
-		var dcancel context.CancelFunc
-		pctx, dcancel = context.WithDeadline(pctx, dl)
-		defer dcancel()
-	}
 	now := m.opts.Now().UTC()
 	recs := make([]Record, 0, len(deltas))
 	for _, d := range deltas {
@@ -287,6 +285,16 @@ func (m *Meter) Flush(ctx context.Context) error {
 		m.opts.Logger.Error("metering: publish usage", "records", len(recs), "err", err)
 	}
 	return nil
+}
+
+// boundedCtx returns a context that ignores ctx's cancellation, is bounded by
+// timeout, and still honours ctx's deadline.
+func boundedCtx(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	dl := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+		dl = d
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), dl)
 }
 
 // commit swaps out pending, writes it to the store, and updates the cache.
@@ -315,11 +323,16 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 	}
 	m.mu.Unlock()
 
+	// The store is the local meta database. It must commit even when ctx has
+	// expired (a hung object store can use up the shutdown deadline first),
+	// so it ignores ctx and has its own bound.
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer scancel()
 	found := map[string]string{}
 	var err error
 	for _, id := range unknown {
 		var d meta.Database
-		d, err = m.st.GetDatabase(ctx, id)
+		d, err = m.st.GetDatabase(sctx, id)
 		if errors.Is(err, meta.ErrNotFound) {
 			err = nil // deleted or never existed: empty tenant
 			continue
@@ -342,7 +355,7 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 		slices.SortFunc(deltas, func(a, b meta.UsageDelta) int {
 			return cmp.Or(cmp.Compare(a.DatabaseID, b.DatabaseID), cmp.Compare(a.Month, b.Month))
 		})
-		err = m.st.ApplyUsage(ctx, deltas, m.opts.Now())
+		err = m.st.ApplyUsage(sctx, deltas, m.opts.Now())
 	}
 
 	m.mu.Lock()
