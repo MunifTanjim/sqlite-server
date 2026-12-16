@@ -35,6 +35,9 @@ var (
 	retryMax = time.Minute
 	// finalSyncTimeout bounds the final sync in Stop.
 	finalSyncTimeout = 10 * time.Second
+	// maintRetry is how long after a failed maintenance pass the next one
+	// runs; after a successful pass it is an hour.
+	maintRetry = 5 * time.Minute
 	// stopMaintenanceTimeout caps the compaction and retention pass in Stop,
 	// which runs after the final sync.
 	stopMaintenanceTimeout = 2 * time.Second
@@ -75,9 +78,10 @@ type walReplicator struct {
 	snapshotInterval time.Duration
 	retention        time.Duration
 
-	// lastMaint is when compaction and retention last ran. Only the
+	// nextMaint is when compaction and retention are next due: an hour
+	// after a successful pass, maintRetry after a failed one. Only the
 	// service loop and, after it has ended, Stop touch it.
-	lastMaint time.Time
+	nextMaint time.Time
 
 	mu     sync.Mutex // serializes Sync, Close and error handling
 	r, w   engine.Conn
@@ -994,13 +998,12 @@ func fileCRC64(path string) (int64, error) {
 }
 
 // maintain compacts and applies retention. Unless force is set, it runs at
-// most once per hour. Failures are logged and retried at the next call.
+// most once per hour, or maintRetry after a failure. Failures are logged.
 func (r *walReplicator) maintain(ctx context.Context, force bool) {
 	now := r.now()
-	if !force && !r.lastMaint.IsZero() && now.Sub(r.lastMaint) < time.Hour {
+	if !force && now.Before(r.nextMaint) {
 		return
 	}
-	r.lastMaint = now
 	failed := false
 	if err := compactHour(ctx, r.store, r.id, now); err != nil {
 		failed = true
@@ -1015,6 +1018,8 @@ func (r *walReplicator) maintain(ctx context.Context, force bool) {
 		}
 	}
 	if failed {
-		r.lastMaint = time.Time{}
+		r.nextMaint = now.Add(maintRetry)
+	} else {
+		r.nextMaint = now.Add(time.Hour)
 	}
 }

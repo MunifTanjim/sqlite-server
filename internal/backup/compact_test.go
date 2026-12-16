@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -286,5 +287,58 @@ func TestStopCancelsSlowMaintenance(t *testing.T) {
 	}
 	if st := h.state("a"); st.CleanChecksum == nil {
 		t.Fatalf("final sync was not clean: %+v", st)
+	}
+}
+
+// failListStore fails List while fail is set and counts calls.
+type failListStore struct {
+	Store
+	fail  atomic.Bool
+	lists atomic.Int32
+}
+
+func (s *failListStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	s.lists.Add(1)
+	if s.fail.Load() {
+		return nil, errors.New("injected list failure")
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestFailedMaintenanceBacksOff(t *testing.T) {
+	h := newHarness(t, nil)
+	fs := &failListStore{Store: h.store}
+	fs.fail.Store(true)
+	now := time.Now()
+	o := h.svc.o
+	o.Store = fs
+	o.Now = func() time.Time { return now }
+	r := newWALReplicator("m", nil, h.dbPath("m"), o)
+	ctx := context.Background()
+
+	r.maintain(ctx, false)
+	if fs.lists.Load() == 0 {
+		t.Fatal("maintenance did not run")
+	}
+	n := fs.lists.Load()
+	now = now.Add(time.Second)
+	r.maintain(ctx, false)
+	if got := fs.lists.Load(); got != n {
+		t.Fatalf("failed maintenance retried after 1s (%d more Lists)", got-n)
+	}
+	now = now.Add(maintRetry)
+	r.maintain(ctx, false)
+	if fs.lists.Load() == n {
+		t.Fatal("failed maintenance not retried after the back-off")
+	}
+
+	fs.fail.Store(false)
+	now = now.Add(maintRetry)
+	r.maintain(ctx, false) // succeeds
+	n = fs.lists.Load()
+	now = now.Add(maintRetry + time.Second)
+	r.maintain(ctx, false)
+	if got := fs.lists.Load(); got != n {
+		t.Fatal("successful maintenance ran again before an hour")
 	}
 }
