@@ -522,6 +522,23 @@ func TestPublishTimeout(t *testing.T) {
 	}
 }
 
+func TestPublishHonoursCallerDeadline(t *testing.T) {
+	// The default publishTimeout is far longer than the caller's deadline.
+	sink := &recSink{block: make(chan struct{})}
+	e := newEnv(t, sink)
+	e.mkDB(t, "a", "t1", 0, 0)
+	e.m.Record("a", 1, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatalf("sink errors must not be returned: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Flush took %v, want about the caller's deadline", d)
+	}
+}
+
 func TestCloseFlushesAndDropsLaterRecords(t *testing.T) {
 	e := newEnv(t, nil)
 	e.mkDB(t, "a", "t1", 0, 0)

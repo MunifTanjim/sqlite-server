@@ -487,13 +487,16 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 		}
 	}
 
-	deadline := time.Now().Add(s.cfg.ShutdownTimeout)
+	// One deadline bounds the whole shutdown. The HTTP drain may use half
+	// of it; the final syncs, usage flush and final meta upload share the rest.
+	start := time.Now()
+	deadline := start.Add(s.cfg.ShutdownTimeout)
 	s.shutdownDeadline.Store(deadline.UnixNano())
 	if s.backups != nil {
 		// Databases evicted during the drain are capped too.
 		s.backups.SetDeadline(deadline)
 	}
-	sctx, cancel := context.WithDeadline(context.Background(), deadline)
+	sctx, cancel := context.WithDeadline(context.Background(), start.Add(s.cfg.ShutdownTimeout/2))
 	defer cancel()
 	for _, srv := range []*http.Server{s.client, s.admin} {
 		if err := srv.Shutdown(sctx); err != nil {
@@ -532,11 +535,11 @@ func (s *Server) doCloseResources() error {
 		s.bg.Wait()
 	}
 	var errs []error
+	deadline := time.Now().Add(s.cfg.ShutdownTimeout)
+	if ns := s.shutdownDeadline.Load(); ns != 0 {
+		deadline = time.Unix(0, ns)
+	}
 	if s.backups != nil {
-		deadline := time.Now().Add(s.cfg.ShutdownTimeout)
-		if ns := s.shutdownDeadline.Load(); ns != 0 {
-			deadline = time.Unix(0, ns)
-		}
 		s.backups.SetDeadline(deadline)
 	}
 	if err := s.manager.Close(); err != nil {
@@ -547,9 +550,10 @@ func (s *Server) doCloseResources() error {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
 		}
 	}
-	// The usage flush and the final meta upload get their own timeout:
-	// they are small, and losing them costs more than a late exit.
-	fctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	// The usage flush and the final meta upload share the one shutdown
+	// deadline with the final syncs above. Past it they fail fast; the meta
+	// backup is then at most one interval old.
+	fctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	if err := s.meter.Close(fctx); err != nil {
 		errs = append(errs, fmt.Errorf("server: flush usage: %w", err))

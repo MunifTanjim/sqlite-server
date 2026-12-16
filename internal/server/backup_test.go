@@ -24,6 +24,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
 const testSyncInterval = 50 * time.Millisecond
@@ -307,13 +308,22 @@ func TestShutdownFinalSync(t *testing.T) {
 	f.mustSQL("abc", "CREATE TABLE t (v)")
 	f.waitSyncedOnce("abc")
 
-	cl, _ := net.Listen("tcp", "127.0.0.1:0")
-	al, _ := net.Listen("tcp", "127.0.0.1:0")
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- f.s.Serve(ctx, cl, al) }()
-	req, _ := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline",
+	req, err := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline",
 		strings.NewReader(`{"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO t VALUES (1)"}},{"type":"close"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+f.token("abc"))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != 200 {
@@ -454,5 +464,76 @@ func TestRestoreSurvivesAdminDisconnect(t *testing.T) {
 	}
 	if after := f.backupStatus("abc")["chain"].(float64); after <= before {
 		t.Fatalf("chain %v -> %v: backup state was not reset", before, after)
+	}
+}
+
+// TestShutdownHonoursOneDeadline checks that a hung usage flush cannot extend
+// shutdown past ShutdownTimeout, and that the final syncs finish before it.
+func TestShutdownHonoursOneDeadline(t *testing.T) {
+	const timeout = 2 * time.Second
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(hung.Close)
+	t.Cleanup(func() { close(release) })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.BackupSyncInterval = time.Hour // only the final sync can record a clean stop
+		c.ShutdownTimeout = timeout
+		c.UsageSink = "webhook:" + hung.URL
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+	req, err := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline",
+		strings.NewReader(`{"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO t VALUES (1)"}},{"type":"close"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.token("abc"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("insert: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(timeout + time.Second):
+		t.Fatalf("Serve still running %v after cancel", timeout+time.Second)
+	}
+	if elapsed := time.Since(start); elapsed > timeout+time.Second {
+		t.Fatalf("shutdown took %v, want within %v", elapsed, timeout+time.Second)
+	}
+	// Serve closed the server's store; read the state through a new handle.
+	ms, err := meta.Open(filepath.Join(f.dataDir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	st, err := ms.GetBackupState(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CleanChecksum == nil {
+		t.Fatal("no clean stop recorded: final sync did not complete")
 	}
 }

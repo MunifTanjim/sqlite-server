@@ -256,8 +256,15 @@ func (m *Meter) Flush(ctx context.Context) error {
 	// The store has committed the batch. Cancelling ctx now (shutdown, an
 	// admin client leaving) must not drop it from the sink, so the reads and
 	// the publish ignore ctx's cancellation and are bounded by publishTimeout.
+	// A deadline on ctx still applies: the caller's time budget is not
+	// something to outlast.
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
 	defer cancel()
+	if dl, ok := ctx.Deadline(); ok {
+		var dcancel context.CancelFunc
+		pctx, dcancel = context.WithDeadline(pctx, dl)
+		defer dcancel()
+	}
 	now := m.opts.Now().UTC()
 	recs := make([]Record, 0, len(deltas))
 	for _, d := range deltas {

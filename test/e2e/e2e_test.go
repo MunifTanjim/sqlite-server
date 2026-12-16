@@ -98,7 +98,10 @@ func startServerWith(t *testing.T, mod func(*config.Config)) *env {
 func (e *env) adminPost(t *testing.T, path string, body any) map[string]any {
 	t.Helper()
 	b, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", "http://"+e.admin+path, bytes.NewReader(b))
+	req, err := http.NewRequest("POST", "http://"+e.admin+path, bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -107,7 +110,9 @@ func (e *env) adminPost(t *testing.T, path string, body any) map[string]any {
 	}
 	defer resp.Body.Close()
 	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
 	if resp.StatusCode != 201 {
 		t.Fatalf("POST %s: status %d: %v", path, resp.StatusCode, out)
 	}
@@ -230,7 +235,10 @@ func TestGoClient(t *testing.T) {
 			t.Fatalf("want 'not allowed' error, got %v", err)
 		}
 		body := fmt.Sprintf(`{"requests":[{"type":"execute","stmt":{"sql":"VACUUM INTO '%s'"}},{"type":"close"}]}`, escape)
-		req, _ := http.NewRequest("POST", "http://"+e.client+"/db/godb/v2/pipeline", strings.NewReader(body))
+		req, err := http.NewRequest("POST", "http://"+e.client+"/db/godb/v2/pipeline", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
 		req.Header.Set("Authorization", "Bearer "+rw)
 		resp, herr := http.DefaultClient.Do(req)
 		if herr != nil {
@@ -319,7 +327,10 @@ func (e *env) adminDo(t *testing.T, method, path string, body any) map[string]an
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, "http://"+e.admin+path, rd)
+	req, err := http.NewRequest(method, "http://"+e.admin+path, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -328,7 +339,9 @@ func (e *env) adminDo(t *testing.T, method, path string, body any) map[string]an
 	}
 	defer resp.Body.Close()
 	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
 	if resp.StatusCode != 200 {
 		t.Fatalf("%s %s: status %d: %v", method, path, resp.StatusCode, out)
 	}
@@ -378,7 +391,10 @@ func TestMetering(t *testing.T) {
 
 func (e *env) adminRaw(t *testing.T, method, path, body string) (int, map[string]any) {
 	t.Helper()
-	req, _ := http.NewRequest(method, "http://"+e.admin+path, strings.NewReader(body))
+	req, err := http.NewRequest(method, "http://"+e.admin+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -386,7 +402,9 @@ func (e *env) adminRaw(t *testing.T, method, path, body string) (int, map[string
 	}
 	defer resp.Body.Close()
 	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
 	return resp.StatusCode, out
 }
 
