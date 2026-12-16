@@ -13,12 +13,11 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 )
 
 func newTestStream(t *testing.T, o StreamOptions) *Stream {
 	t.Helper()
-	db, err := turso.New().Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{})
+	db, err := enginetest.Engine(t).Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +231,7 @@ func TestPolicyOnEveryPath(t *testing.T) {
 
 func TestReadOnlyStream(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.db")
-	db, err := turso.New().Open(path, engine.OpenOptions{})
+	db, err := enginetest.Engine(t).Open(path, engine.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

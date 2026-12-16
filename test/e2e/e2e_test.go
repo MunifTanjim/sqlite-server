@@ -36,17 +36,15 @@ type env struct {
 	admin  string
 }
 
-// e2eEngine picks the sqlite engine when its library is available (same
-// lookup as enginetest.LibPath). With REQUIRE_ENGINE_LIB=1 a missing library
-// fails the run.
-func e2eEngine() (string, string) {
-	if lib := enginetest.FindLib("sqlite"); lib != "" {
-		return "sqlite", lib
+// e2eEngine returns the sqlite engine and its library (same lookup as
+// enginetest.LibPath). A missing library fails the run.
+func e2eEngine(t testing.TB) (string, string) {
+	t.Helper()
+	lib := enginetest.FindLib("sqlite")
+	if lib == "" {
+		t.Fatal("sqlite engine library missing; run `make engine`")
 	}
-	if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
-		panic("sqlite engine library missing and REQUIRE_ENGINE_LIB=1")
-	}
-	return "", ""
+	return "sqlite", lib
 }
 
 func startServer(t *testing.T) *env { return startServerWith(t, nil) }
@@ -54,7 +52,7 @@ func startServer(t *testing.T) *env { return startServerWith(t, nil) }
 func startServerWith(t *testing.T, mod func(*config.Config)) *env {
 	t.Helper()
 	dir := t.TempDir()
-	engineName, engineLib := e2eEngine()
+	engineName, engineLib := e2eEngine(t)
 	t.Logf("e2e engine: %s", engineName)
 	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
@@ -208,7 +206,7 @@ func TestGoClient(t *testing.T) {
 		}
 		_, err := rod.Exec("INSERT INTO t (id, name) VALUES (9, 'x')")
 		// The Go client reports only the error message, not the code.
-		if err == nil || !strings.Contains(err.Error(), "readonly database") {
+		if err == nil || !(strings.Contains(err.Error(), "readonly") || strings.Contains(err.Error(), "query_only mode")) {
 			t.Fatalf("want read-only error, got %v", err)
 		}
 		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
@@ -338,9 +336,6 @@ func (e *env) adminDo(t *testing.T, method, path string, body any) map[string]an
 }
 
 func TestMetering(t *testing.T) {
-	if name, _ := e2eEngine(); name != "sqlite" {
-		t.Skip("metering needs the sqlite engine; run `make engine`")
-	}
 	sinkFile := filepath.Join(t.TempDir(), "usage.jsonl")
 	e := startServerWith(t, func(c *config.Config) { c.UsageSink = "file:" + sinkFile })
 	e.createDB(t, "meterdb", 1<<30)

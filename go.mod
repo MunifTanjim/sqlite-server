@@ -6,7 +6,6 @@ require (
 	github.com/ebitengine/purego v0.9.1
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
-	github.com/tursodatabase/turso-go-platform-libs v0.8.4
 	modernc.org/sqlite v1.64.0
 )
 

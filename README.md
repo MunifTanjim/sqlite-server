@@ -1,6 +1,6 @@
 # sqlite-server
 
-Server-side code, whether serverless functions that scale to zero or always-on servers, needs a database. This project is a Turso Cloud-style offering: customers create as many SQLite databases as they want, define their own schemas, connect with existing libSQL/Turso client SDKs over the Hrana HTTP protocol, and pay by usage. It is a Go server on top of Turso (the Rust SQLite rewrite), running on infrastructure the operator controls, with near-zero cost per idle database.
+Server-side code, whether serverless functions that scale to zero or always-on servers, needs a database. This project is a Turso Cloud-style offering: customers create as many SQLite databases as they want, define their own schemas, connect with existing libSQL/Turso client SDKs over the Hrana HTTP protocol, and pay by usage. It is a Go server on top of SQLite (Turso, the Rust SQLite rewrite, is an alternative engine), running on infrastructure the operator controls, with near-zero cost per idle database.
 
 See `docs/superpowers/specs/2026-12-14-sqlite-server-design.md` for the design.
 
@@ -47,7 +47,7 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   at most `--max-concurrent-per-db` (default 8) client requests at once; a
   request that waits more than 5 seconds for a slot gets HTTP 503
   `{"error":"too many concurrent requests for this database"}`. The default
-  `--engine capi` interrupts running statements.
+  `--engine sqlite` interrupts running statements.
 - The `temp` schema is not available: `CREATE TEMP ...` and `temp.`-qualified
   names are rejected with `BLOCKED`, because TEMP storage is not bounded by the
   database size limit. This also rejects a table alias or CTE named `temp` used
@@ -55,15 +55,26 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 
 ## Engine and statement timeout
 
-- `--engine capi|turso` (default `capi`, env `SQLITE_SERVER_ENGINE`). `capi`
-  loads upstream's `libturso_sqlite3` at runtime, supports interrupting
-  statements and counts rows read and written. `turso` is the previous
-  adapter and logs a warning at startup.
-- `--engine-lib PATH` (env `SQLITE_SERVER_ENGINE_LIB`): the library for `capi`.
-  Default: `libturso_sqlite3.so` (`.dylib` on macOS) next to the executable.
-  Startup fails if the library is missing, lacks a required symbol, or is not
-  the Turso library (a stock SQLite library is refused); build it with
-  `make engine`.
+The default engine is upstream SQLite 3.54.1 plus one patch: Cloudflare
+workerd's `0001-row-counts-plain.patch` (commit `8cd68e7`), which adds rows
+read and rows written counters. It is built as a shared library,
+`libsqlite_server_sqlite3` (`.so`, `.dylib` on macOS), that the server loads at
+runtime without cgo. `make engine` downloads the pinned source, checks its
+sha256, applies the patch, builds with
+`-O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS`
+and checks that the library links only system libraries. It needs `cc`,
+`make`, `patch` and `curl`, and skips the build when the library in
+`lib/<goos>_<goarch>/` is current.
+
+- `--engine sqlite|turso` (default `sqlite`, env `SQLITE_SERVER_ENGINE`).
+  `sqlite` supports interrupting statements and counts rows read and written.
+  `turso` loads upstream Turso's `libturso_sqlite3` instead; build it with
+  `ENGINE=turso make engine` (needs Rust; `TURSO_REF`, default `v0.8.4`, picks
+  the tag).
+- `--engine-lib PATH` (env `SQLITE_SERVER_ENGINE_LIB`): the engine library.
+  Default: `libsqlite_server_sqlite3` (or `libturso_sqlite3` for `turso`) next
+  to the executable. Startup fails if the library is missing, lacks a required
+  symbol, or is the wrong kind (a stock SQLite library is refused).
 - `--statement-timeout DURATION` (default `30s`, env
   `SQLITE_SERVER_STATEMENT_TIMEOUT`): a statement that runs longer is interrupted
   and fails with code `SQLITE_INTERRUPT` and message
@@ -72,7 +83,7 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 
 ## Usage metering and quotas
 
-With `--engine capi`, the server counts rows read and rows written per database
+With `--engine sqlite`, the server counts rows read and rows written per database
 and samples each database's size on disk. Counts are per calendar month (UTC)
 and reset when the month changes. A database is active in a month if it served
 at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
@@ -129,10 +140,16 @@ are never reached. Storage sampling and the active flag still work.
 
 ## Development
 
-Rust is needed only to build the engine library (`libturso_sqlite3`, built from upstream Turso source). Run `make engine` once, then `make build`; the library is copied next to `bin/sqlite-server`.
+Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch` and `curl`. `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
 
 ## End-to-end tests
 
-`go test -tags e2e ./test/e2e/` runs the Go client tests, on the `capi` engine
-when the library is built (`make engine`) and on `turso` otherwise. `make e2e` also runs
+`go test -tags e2e ./test/e2e/` runs the Go client tests against the sqlite
+engine and fails if its library is missing. `make e2e` also runs
 `@libsql/client` and `@tursodatabase/serverless` in a `node:22` Docker container.
+
+## Third-party notices
+
+`third_party/sqlite-row-counts/` holds the vendored row-count patch for SQLite
+(from Cloudflare workerd, Apache-2.0; the counter design comes from libSQL,
+MIT) with its licenses and provenance. SQLite itself is in the public domain.

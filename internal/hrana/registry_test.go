@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 )
 
 var testSecret = []byte("0123456789abcdef0123456789abcdef")
@@ -138,7 +138,7 @@ func TestRegistryEndWithoutKeepCloses(t *testing.T) {
 
 func TestRegistryAbandonedTransaction(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.db")
-	db, err := turso.New().Open(path, engine.OpenOptions{BusyTimeout: time.Millisecond})
+	db, err := enginetest.Engine(t).Open(path, engine.OpenOptions{BusyTimeout: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

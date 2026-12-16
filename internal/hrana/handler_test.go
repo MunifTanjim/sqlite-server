@@ -13,7 +13,7 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 )
 
 type hfix struct {
@@ -30,7 +30,7 @@ func newHFix(t *testing.T, ho HandlerOptions, idle time.Duration) *hfix {
 
 func newHFixReg(t *testing.T, ho HandlerOptions, idle time.Duration, ro RegistryOptions) *hfix {
 	t.Helper()
-	m := dbmanager.New(turso.New(), t.TempDir(), dbmanager.Options{IdleTimeout: idle})
+	m := dbmanager.New(enginetest.Engine(t), t.TempDir(), dbmanager.Options{IdleTimeout: idle})
 	ro.Secret = []byte(strings.Repeat("s", 32))
 	if ro.IdleTimeout == 0 {
 		ro.IdleTimeout = time.Minute

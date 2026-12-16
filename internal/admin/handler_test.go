@@ -13,7 +13,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
@@ -41,7 +41,7 @@ func newFix(t *testing.T) *fix {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr := dbmanager.New(turso.New(), t.TempDir(), dbmanager.Options{IdleTimeout: time.Minute})
+	mgr := dbmanager.New(enginetest.Engine(t), t.TempDir(), dbmanager.Options{IdleTimeout: time.Minute})
 	reg, err := hrana.NewRegistry(hrana.RegistryOptions{Secret: []byte(strings.Repeat("s", 32)), IdleTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)

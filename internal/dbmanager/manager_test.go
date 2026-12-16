@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
@@ -403,7 +403,7 @@ func TestAcquireContextCanceled(t *testing.T) {
 }
 
 func TestRealEnginePersistence(t *testing.T) {
-	m := New(turso.New(), t.TempDir(), Options{IdleTimeout: time.Hour})
+	m := New(enginetest.Engine(t), t.TempDir(), Options{IdleTimeout: time.Hour})
 	defer m.Close()
 	ctx := context.Background()
 	h, err := m.Acquire(ctx, "real", engine.OpenOptions{})
