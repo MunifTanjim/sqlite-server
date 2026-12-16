@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFileStoreRoundTrip(t *testing.T) {
@@ -80,5 +85,65 @@ func TestFileStoreRoundTrip(t *testing.T) {
 	}
 	if len(infos) != 1 || infos[0].Key != "b/1" {
 		t.Fatalf("List after DeletePrefix = %v", infos)
+	}
+}
+
+// gateReader blocks its first Read until gate is closed and counts readers
+// that reached it.
+type gateReader struct {
+	gate    chan struct{}
+	reached *atomic.Int32
+	done    bool
+}
+
+func (r *gateReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.reached.Add(1)
+	<-r.gate
+	r.done = true
+	return copy(p, "x"), nil
+}
+
+func TestPutConcurrencyIsBounded(t *testing.T) {
+	setVar(t, &putSlots, make(chan struct{}, 3))
+	ctx := context.Background()
+	s, err := OpenStore(ctx, "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	gate := make(chan struct{})
+	var reached atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Put(ctx, fmt.Sprintf("k/%d", i), &gateReader{gate: gate, reached: &reached}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	waitFor(t, "puts to start", func() bool { return reached.Load() >= 3 })
+	time.Sleep(50 * time.Millisecond)
+	if n := reached.Load(); n != 3 {
+		t.Fatalf("%d Puts in flight, want 3", n)
+	}
+
+	// A Put waiting for a slot gives up when its context ends.
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := s.Put(cctx, "k/late", strings.NewReader("x")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting Put err = %v", err)
+	}
+
+	close(gate)
+	wg.Wait()
+	objs, err := s.List(ctx, "k/")
+	if err != nil || len(objs) != 8 {
+		t.Fatalf("stored %d objects, %v", len(objs), err)
 	}
 }

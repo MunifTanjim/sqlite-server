@@ -48,7 +48,23 @@ func OpenStore(ctx context.Context, url string) (Store, error) {
 
 type bucketStore struct{ b *blob.Bucket }
 
+// maxConcurrentPuts bounds uploads in flight across all stores. Each Put may
+// buffer several upload parts, so without a bound memory would grow with the
+// number of open databases after an outage or a restart.
+const maxConcurrentPuts = 16
+
+// putSlots holds one token per Put in flight. A variable so tests can
+// change it.
+var putSlots = make(chan struct{}, maxConcurrentPuts)
+
 func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
+	slots := putSlots
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-slots }()
 	// Cancelling the context before Close discards a partial write.
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
