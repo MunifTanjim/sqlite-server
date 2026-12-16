@@ -1,10 +1,12 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -486,7 +488,18 @@ func TestManifestWrittenOnLifecycle(t *testing.T) {
 	f, st := backupFix(t, func() time.Time { return now })
 
 	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1","max_size_bytes":200000}`), 201)
+	sameUpdatedAt := func(stage string) {
+		t.Helper()
+		d, err := f.store.GetDatabaseIncludingDeleted(context.Background(), "a1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := manifest(t, st, "a1"); !m.UpdatedAt.Equal(d.UpdatedAt) {
+			t.Fatalf("%s: manifest updated_at %v, row %v", stage, m.UpdatedAt, d.UpdatedAt)
+		}
+	}
 	m := manifest(t, st, "a1")
+	sameUpdatedAt("create")
 	if m.TenantID != "t1" || m.MaxSizeBytes != 200000 || m.DeletedAt != nil || !m.CreatedAt.Equal(now) {
 		t.Fatalf("after create: %+v", m)
 	}
@@ -495,16 +508,63 @@ func TestManifestWrittenOnLifecycle(t *testing.T) {
 	if m := manifest(t, st, "a1"); m.RowsReadQuota != 50 || m.RowsWrittenQuota != 60 {
 		t.Fatalf("after patch: %+v", m)
 	}
+	sameUpdatedAt("patch")
 
 	now = now.Add(time.Minute)
 	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
 	if m := manifest(t, st, "a1"); m.DeletedAt == nil || !m.DeletedAt.Equal(now) {
 		t.Fatalf("after delete: %+v", m)
 	}
+	sameUpdatedAt("delete")
 
 	want(t, f.do("POST", "/v1/databases/a1/undelete", ""), 200)
 	if m := manifest(t, st, "a1"); m.DeletedAt != nil || m.RowsReadQuota != 50 {
 		t.Fatalf("after undelete: %+v", m)
+	}
+	sameUpdatedAt("undelete")
+}
+
+// A delete through the API after the last meta upload must survive Recover.
+func TestRecoverKeepsDeleteMadeAfterMetaUpload(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f, st := backupFix(t, func() time.Time { return now })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+
+	snap := filepath.Join(t.TempDir(), "meta-snapshot.db")
+	if err := f.store.SnapshotTo(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Put(ctx, backup.MetaKey, bytes.NewReader(b)); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Minute)
+	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
+
+	dataDir := filepath.Join(t.TempDir(), "newnode")
+	rep, err := backup.Recover(ctx, backup.RecoverOptions{
+		Store: st, Engine: enginetest.Engine(t), DataDir: dataDir,
+		DeletedRetention: time.Hour, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Reconciled != 1 {
+		t.Fatalf("reconciled = %d, want 1", rep.Reconciled)
+	}
+	ms, err := meta.Open(filepath.Join(dataDir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	d, err := ms.GetDatabaseIncludingDeleted(ctx, "a1")
+	if err != nil || d.DeletedAt == nil {
+		t.Fatalf("a1 after recover = %+v, %v", d, err)
 	}
 }
 

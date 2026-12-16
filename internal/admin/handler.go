@@ -158,7 +158,8 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = meta.NewID()
 	}
-	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: h.d.Now().UTC(), MaxSizeBytes: max}
+	created := h.d.Now().UTC()
+	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: created, UpdatedAt: created, MaxSizeBytes: max}
 	switch err := h.d.Store.CreateDatabase(r.Context(), db); {
 	case err == nil:
 		h.writeManifest(r, db)
@@ -204,9 +205,10 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.d.Now()
-	d, err := h.d.Store.GetDatabase(r.Context(), id)
+	err := h.d.Store.DeleteDatabase(r.Context(), id, now)
+	var d meta.Database
 	if err == nil {
-		err = h.d.Store.DeleteDatabase(r.Context(), id, now)
+		d, err = h.d.Store.GetDatabaseIncludingDeleted(r.Context(), id)
 	}
 	switch {
 	case err == nil:
@@ -217,7 +219,6 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, r, err)
 		return
 	}
-	d.DeletedAt = &now
 	h.writeManifest(r, d)
 	h.d.Registry.CloseDB(id)
 	if err := h.d.Manager.Remove(id); err != nil {
