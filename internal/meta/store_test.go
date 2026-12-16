@@ -187,3 +187,59 @@ func TestConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupStateRoundTrip(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	got, err := s.GetBackupState(ctx, "absent")
+	if err != nil || got != (BackupState{}) {
+		t.Fatalf("absent = %+v, %v", got, err)
+	}
+
+	sum := int64(-42)
+	at := time.UnixMilli(1700000000123)
+	st := BackupState{
+		DatabaseID: "db1", Chain: 2, TXID: 1<<63 + 5,
+		WALSalt1: 0xffffffff, WALSalt2: 7, WALCksum1: 0x80000000, WALCksum2: 9, WALOffset: 4152,
+		Sealed: true, CleanChecksum: &sum, LastSyncAt: &at, LastSnapshotAt: &at,
+		LastError: "boom", LastErrorAt: &at, UpdatedAt: at,
+	}
+	if err := s.PutBackupState(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetBackupState(ctx, "db1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Chain != 2 || got.TXID != st.TXID || got.WALSalt1 != 0xffffffff || got.WALSalt2 != 7 ||
+		got.WALCksum1 != 0x80000000 || got.WALCksum2 != 9 || got.WALOffset != 4152 || !got.Sealed ||
+		got.CleanChecksum == nil || *got.CleanChecksum != sum || !got.LastSyncAt.Equal(at) ||
+		!got.LastSnapshotAt.Equal(at) || got.LastError != "boom" || !got.LastErrorAt.Equal(at) || !got.UpdatedAt.Equal(at) {
+		t.Fatalf("got %+v", got)
+	}
+
+	st.CleanChecksum, st.Sealed, st.LastError, st.LastErrorAt = nil, false, "", nil
+	if err := s.PutBackupState(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetBackupState(ctx, "db1")
+	if got.CleanChecksum != nil || got.Sealed || got.LastError != "" || got.LastErrorAt != nil {
+		t.Fatalf("after update %+v", got)
+	}
+
+	if err := s.DeleteBackupState(ctx, "db1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetBackupState(ctx, "db1")
+	if err != nil || got != (BackupState{}) {
+		t.Fatalf("after delete %+v, %v", got, err)
+	}
+}
+
+func TestPurgedAtColumn(t *testing.T) {
+	s := openTest(t)
+	if _, err := s.db.Exec(`UPDATE databases SET purged_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+}

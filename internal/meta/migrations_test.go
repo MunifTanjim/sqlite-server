@@ -35,7 +35,7 @@ func TestMigratePlan1File(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, s); v != 2 {
+	if v := userVersion(t, s); v != 3 {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")
@@ -55,7 +55,7 @@ func TestMigratePlan1File(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 2 {
+	if v := userVersion(t, s); v != 3 {
 		t.Fatalf("user_version after reopen = %d", v)
 	}
 	d, err = s.GetDatabase(context.Background(), "old")
@@ -64,9 +64,9 @@ func TestMigratePlan1File(t *testing.T) {
 	}
 }
 
-func TestFreshOpenIsVersion2(t *testing.T) {
+func TestFreshOpenIsVersion3(t *testing.T) {
 	s := openTest(t)
-	if v := userVersion(t, s); v != 2 {
+	if v := userVersion(t, s); v != 3 {
 		t.Fatalf("user_version = %d", v)
 	}
 }

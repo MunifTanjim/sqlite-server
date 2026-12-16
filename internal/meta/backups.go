@@ -1,0 +1,97 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// BackupState is the replication position of one database (table backups).
+type BackupState struct {
+	DatabaseID string
+	Chain      int64
+	TXID       uint64
+
+	WALSalt1, WALSalt2, WALCksum1, WALCksum2 uint32
+	WALOffset                                int64
+	Sealed                                   bool
+
+	CleanChecksum              *int64
+	LastSyncAt, LastSnapshotAt *time.Time
+	LastError                  string
+	LastErrorAt                *time.Time
+	UpdatedAt                  time.Time
+}
+
+// GetBackupState returns the zero state, without error, when id has none.
+func (s *Store) GetBackupState(ctx context.Context, id string) (BackupState, error) {
+	var b BackupState
+	var txid int64
+	var salt1, salt2, ck1, ck2 int64
+	var sealed int64
+	var clean, lastSync, lastSnap, lastErrAt sql.NullInt64
+	var lastErr sql.NullString
+	var updated int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT database_id, chain, txid, wal_salt1, wal_salt2, wal_cksum1, wal_cksum2, wal_offset, sealed,
+			clean_checksum, last_sync_at, last_snapshot_at, last_error, last_error_at, updated_at
+		FROM backups WHERE database_id = ?`, id).
+		Scan(&b.DatabaseID, &b.Chain, &txid, &salt1, &salt2, &ck1, &ck2, &b.WALOffset, &sealed,
+			&clean, &lastSync, &lastSnap, &lastErr, &lastErrAt, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BackupState{}, nil
+	}
+	if err != nil {
+		return BackupState{}, err
+	}
+	b.TXID = uint64(txid)
+	b.WALSalt1, b.WALSalt2, b.WALCksum1, b.WALCksum2 = uint32(salt1), uint32(salt2), uint32(ck1), uint32(ck2)
+	b.Sealed = sealed != 0
+	if clean.Valid {
+		v := clean.Int64
+		b.CleanChecksum = &v
+	}
+	b.LastSyncAt = toTimePtr(lastSync)
+	b.LastSnapshotAt = toTimePtr(lastSnap)
+	b.LastError = lastErr.String
+	b.LastErrorAt = toTimePtr(lastErrAt)
+	b.UpdatedAt = toTime(updated)
+	return b, nil
+}
+
+// PutBackupState inserts or replaces the state of b.DatabaseID.
+func (s *Store) PutBackupState(ctx context.Context, b BackupState) error {
+	var clean, lastErr any
+	if b.CleanChecksum != nil {
+		clean = *b.CleanChecksum
+	}
+	if b.LastError != "" {
+		lastErr = b.LastError
+	}
+	sealed := 0
+	if b.Sealed {
+		sealed = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO backups (database_id, chain, txid, wal_salt1, wal_salt2, wal_cksum1, wal_cksum2, wal_offset, sealed,
+			clean_checksum, last_sync_at, last_snapshot_at, last_error, last_error_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(database_id) DO UPDATE SET
+			chain = excluded.chain, txid = excluded.txid,
+			wal_salt1 = excluded.wal_salt1, wal_salt2 = excluded.wal_salt2,
+			wal_cksum1 = excluded.wal_cksum1, wal_cksum2 = excluded.wal_cksum2,
+			wal_offset = excluded.wal_offset, sealed = excluded.sealed,
+			clean_checksum = excluded.clean_checksum, last_sync_at = excluded.last_sync_at,
+			last_snapshot_at = excluded.last_snapshot_at, last_error = excluded.last_error,
+			last_error_at = excluded.last_error_at, updated_at = excluded.updated_at`,
+		b.DatabaseID, b.Chain, int64(b.TXID), int64(b.WALSalt1), int64(b.WALSalt2), int64(b.WALCksum1), int64(b.WALCksum2),
+		b.WALOffset, sealed, clean, msPtr(b.LastSyncAt), msPtr(b.LastSnapshotAt), lastErr, msPtr(b.LastErrorAt), ms(b.UpdatedAt))
+	return err
+}
+
+// DeleteBackupState removes the state of id; a missing row is not an error.
+func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, id)
+	return err
+}

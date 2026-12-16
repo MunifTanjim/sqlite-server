@@ -24,9 +24,20 @@ CREATE TABLE usage (
 CREATE INDEX usage_month_tenant ON usage(month, tenant_id);
 `
 
+const schemaV3 = `
+CREATE TABLE backups (
+	database_id TEXT PRIMARY KEY, chain INTEGER NOT NULL DEFAULT 0, txid INTEGER NOT NULL DEFAULT 0,
+	wal_salt1 INTEGER NOT NULL DEFAULT 0, wal_salt2 INTEGER NOT NULL DEFAULT 0,
+	wal_cksum1 INTEGER NOT NULL DEFAULT 0, wal_cksum2 INTEGER NOT NULL DEFAULT 0,
+	wal_offset INTEGER NOT NULL DEFAULT 0, sealed INTEGER NOT NULL DEFAULT 0,
+	clean_checksum INTEGER, last_sync_at INTEGER, last_snapshot_at INTEGER,
+	last_error TEXT, last_error_at INTEGER, updated_at INTEGER NOT NULL);
+ALTER TABLE databases ADD COLUMN purged_at INTEGER;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2}
+var migrations = []string{schemaV1, schemaV2, schemaV3}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int
