@@ -16,7 +16,7 @@ func newMeteringFixture(t *testing.T) *fixture {
 	f := newFixture(t)
 	cfg := f.s.cfg
 	cfg.Engine = "capi"
-	cfg.EngineLib = enginetest.LibPath(t)
+	cfg.EngineLib = enginetest.LibPath(t, "turso")
 	return rebuild(t, f, cfg)
 }
 

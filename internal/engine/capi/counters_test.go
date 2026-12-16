@@ -9,7 +9,6 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 )
 
 type countSink struct{ n int }
@@ -17,12 +16,8 @@ type countSink struct{ n int }
 func (s *countSink) Begin([]engine.Col) error { return nil }
 func (s *countSink) Row([]engine.Value) error { s.n++; return nil }
 
-func newConn(t *testing.T) engine.Conn {
+func newConn(t *testing.T, lib *capi.Lib) engine.Conn {
 	t.Helper()
-	lib, err := capi.Load(enginetest.LibPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
 	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "d.db"), engine.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -44,8 +39,10 @@ func mustExec(t *testing.T, c engine.Conn, sql string) engine.ExecResult {
 	return res
 }
 
-func TestCounters(t *testing.T) {
-	c := newConn(t)
+func TestCounters(t *testing.T) { eachProfile(t, testCounters) }
+
+func testCounters(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	mustExec(t, c, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
 	var written uint64
 	for range 1000 {
@@ -75,8 +72,10 @@ func TestCounters(t *testing.T) {
 
 const longQuery = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
 
-func TestInterrupt(t *testing.T) {
-	c := newConn(t)
+func TestInterrupt(t *testing.T) { eachProfile(t, testInterrupt) }
+
+func testInterrupt(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -94,8 +93,10 @@ func TestInterrupt(t *testing.T) {
 	mustExec(t, c, "SELECT 1")
 }
 
-func TestInterruptCanceled(t *testing.T) {
-	c := newConn(t)
+func TestInterruptCanceled(t *testing.T) { eachProfile(t, testInterruptCanceled) }
+
+func testInterruptCanceled(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	_, err := c.ExecuteSequence(ctx, longQuery, nil)
@@ -105,8 +106,10 @@ func TestInterruptCanceled(t *testing.T) {
 	mustExec(t, c, "SELECT 1")
 }
 
-func TestInterruptInTransaction(t *testing.T) {
-	c := newConn(t)
+func TestInterruptInTransaction(t *testing.T) { eachProfile(t, testInterruptInTransaction) }
+
+func testInterruptInTransaction(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	mustExec(t, c, "CREATE TABLE t(v)")
 	mustExec(t, c, "BEGIN")
 	mustExec(t, c, "INSERT INTO t VALUES (1)")
@@ -129,8 +132,10 @@ func TestInterruptInTransaction(t *testing.T) {
 
 // A cancellation that arrives after a call returned must not interrupt a
 // later statement on the same connection.
-func TestCancelAfterReturn(t *testing.T) {
-	c := newConn(t)
+func TestCancelAfterReturn(t *testing.T) { eachProfile(t, testCancelAfterReturn) }
+
+func testCancelAfterReturn(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	for range 200 {
 		ctx, cancel := context.WithCancel(context.Background())
 		_, err := c.Execute(ctx, engine.Stmt{SQL: "SELECT 1", WantRows: true}, &countSink{})
@@ -143,8 +148,10 @@ func TestCancelAfterReturn(t *testing.T) {
 }
 
 // Cancelling while a fast statement finishes must leave the connection usable.
-func TestCancelRacesCompletion(t *testing.T) {
-	c := newConn(t)
+func TestCancelRacesCompletion(t *testing.T) { eachProfile(t, testCancelRacesCompletion) }
+
+func testCancelRacesCompletion(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	mustExec(t, c, "CREATE TABLE t(v)")
 	for i := range 2000 {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -160,8 +167,10 @@ func TestCancelRacesCompletion(t *testing.T) {
 	}
 }
 
-func TestCountersOnError(t *testing.T) {
-	c := newConn(t)
+func TestCountersOnError(t *testing.T) { eachProfile(t, testCountersOnError) }
+
+func testCountersOnError(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	mustExec(t, c, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
 	mustExec(t, c, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000) INSERT INTO t(v) SELECT x FROM c")
 	q := "SELECT count(*) FROM t a, t b, t c"
@@ -190,8 +199,10 @@ func ctx2(t *testing.T) context.Context {
 }
 
 // An interrupt racing with the final step must not fail the next statement.
-func TestStaleInterruptCleared(t *testing.T) {
-	c := newConn(t)
+func TestStaleInterruptCleared(t *testing.T) { eachProfile(t, testStaleInterruptCleared) }
+
+func testStaleInterruptCleared(t *testing.T, lib *capi.Lib) {
+	c := newConn(t, lib)
 	mustExec(t, c, "CREATE TABLE t(v)")
 	mustExec(t, c, "INSERT INTO t VALUES (1),(2),(3)")
 	for i := range 5000 {

@@ -91,7 +91,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		ReadTimeout:        DefaultReadTimeout,
 		HTTPIdleTimeout:    DefaultHTTPIdleTimeout,
 		Engine:             DefaultEngine,
-		EngineLib:          capi.DefaultLibPath(),
+		EngineLib:          capi.DefaultLibPath(capi.ProfileTurso),
 		StatementTimeout:   DefaultStatementTimeout,
 
 		UsageSink:             DefaultUsageSink,

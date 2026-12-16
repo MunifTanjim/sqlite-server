@@ -166,7 +166,7 @@ func TestShutdownFlushesUsage(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.s.cfg
 	cfg.Engine = "capi"
-	cfg.EngineLib = enginetest.LibPath(t)
+	cfg.EngineLib = enginetest.LibPath(t, "turso")
 	f = rebuild(t, f, cfg)
 	f.createDB("abc")
 	tok := f.token("abc")

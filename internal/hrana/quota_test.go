@@ -49,7 +49,7 @@ func (m *fakeMeter) counts() (uint64, uint64) {
 
 func newQuotaStream(t *testing.T, m Meter) *Stream {
 	t.Helper()
-	lib, err := capi.Load(enginetest.LibPath(t))
+	lib, err := capi.Load(enginetest.LibPath(t, "turso"), capi.ProfileTurso)
 	if err != nil {
 		t.Fatal(err)
 	}

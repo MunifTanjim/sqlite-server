@@ -159,7 +159,7 @@ func New(cfg config.Config) (*Server, error) {
 func newEngine(cfg config.Config) (engine.Engine, error) {
 	switch cfg.Engine {
 	case "capi":
-		lib, err := capi.Load(cfg.EngineLib)
+		lib, err := capi.Load(cfg.EngineLib, capi.ProfileTurso)
 		if err != nil {
 			return nil, fmt.Errorf("server: load engine library %s: %w (build it with \"make engine\")", cfg.EngineLib, err)
 		}
@@ -192,7 +192,7 @@ func withDefaults(cfg config.Config) config.Config {
 		cfg.Engine = config.DefaultEngine
 	}
 	if cfg.EngineLib == "" {
-		cfg.EngineLib = capi.DefaultLibPath()
+		cfg.EngineLib = capi.DefaultLibPath(capi.ProfileTurso)
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = config.DefaultStatementTimeout

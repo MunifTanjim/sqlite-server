@@ -1,8 +1,10 @@
-// Package capi implements engine.Engine on the SQLite-compatible C API of
-// libturso_sqlite3, loaded at runtime with purego.
+// Package capi implements engine.Engine on the SQLite C API, loaded at
+// runtime with purego. The library is either SQLite with the row-count patch
+// (ProfileSQLite) or libturso_sqlite3 (ProfileTurso).
 package capi
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +13,10 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// Lib holds the resolved entry points of libturso_sqlite3.
+// Lib holds the resolved entry points of an engine library and its profile.
 type Lib struct {
+	profile Profile
+
 	open            func(path string, db *uintptr, flags int32, vfs uintptr) int32
 	closeDB         func(db uintptr) int32
 	prepare         func(db, sql uintptr, nbyte int32, stmt, tail *uintptr) int32
@@ -48,36 +52,81 @@ type Lib struct {
 	interrupt       func(db uintptr)
 }
 
-// DefaultLibPath returns the library path next to the running executable.
-func DefaultLibPath() string {
-	ext := "so"
+// Profile selects the engine library a Lib is loaded from and the behaviours
+// where the libraries differ.
+type Profile string
+
+const (
+	// ProfileSQLite is upstream SQLite with the row-count patch.
+	ProfileSQLite Profile = "sqlite"
+	// ProfileTurso is libturso_sqlite3.
+	ProfileTurso Profile = "turso"
+)
+
+func (p Profile) libName() string {
+	name := "libsqlite_server_sqlite3"
+	if p == ProfileTurso {
+		name = "libturso_sqlite3"
+	}
 	if runtime.GOOS == "darwin" {
-		ext = "dylib"
+		return name + ".dylib"
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "libturso_sqlite3." + ext
-	}
-	return filepath.Join(filepath.Dir(exe), "libturso_sqlite3."+ext)
+	return name + ".so"
 }
 
-// tursoMarkerSymbol is exported by libturso_sqlite3 and not by stock SQLite.
-// Every sqlite3_* symbol below also exists in stock SQLite, which passes the
-// symbol check but owns column_name strings (freeing them aborts the process)
-// and reports no row counters. Load requires the marker to refuse it.
+// DefaultLibPath returns the path of the library for p next to the running
+// executable. When it is absent there and present in lib/<goos>_<goarch>/
+// under the working directory, it returns that path instead.
+func DefaultLibPath(p Profile) string {
+	name := p.libName()
+	exePath := name
+	if exe, err := os.Executable(); err == nil {
+		exePath = filepath.Join(filepath.Dir(exe), name)
+		if _, err := os.Stat(exePath); err == nil {
+			return exePath
+		}
+	}
+	local := filepath.Join("lib", runtime.GOOS+"_"+runtime.GOARCH, name)
+	if _, err := os.Stat(local); err == nil {
+		if abs, err := filepath.Abs(local); err == nil {
+			return abs
+		}
+		return local
+	}
+	return exePath
+}
+
+// tursoMarkerSymbol is exported by libturso_sqlite3 and not by SQLite. The
+// turso profile requires it and the sqlite profile refuses it.
 const tursoMarkerSymbol = "turso_enable_experimental"
 
 // Load opens the library at path and resolves every required symbol. The
 // error names the path and, when a symbol is missing, the first one.
-func Load(path string) (*Lib, error) {
+//
+// The turso profile requires the Turso marker symbol. The sqlite profile
+// requires its absence and probes an in-memory database for the row counters
+// of the patch, which unpatched SQLite lacks.
+func Load(path string, p Profile) (_ *Lib, err error) {
+	if p != ProfileSQLite && p != ProfileTurso {
+		return nil, fmt.Errorf("capi: load %s: unknown profile %q (want %s or %s)", path, p, ProfileSQLite, ProfileTurso)
+	}
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
 		return nil, fmt.Errorf("capi: load %s: %w", path, err)
 	}
-	if _, err := purego.Dlsym(h, tursoMarkerSymbol); err != nil {
-		return nil, fmt.Errorf("capi: load %s: missing symbol %s, not a Turso library: %w", path, tursoMarkerSymbol, err)
+	defer func() {
+		if err != nil {
+			_ = purego.Dlclose(h)
+		}
+	}()
+	_, markerErr := purego.Dlsym(h, tursoMarkerSymbol)
+	switch {
+	case p == ProfileTurso && markerErr != nil:
+		return nil, fmt.Errorf("capi: load %s: missing symbol %s, not a Turso library: %w", path, tursoMarkerSymbol, markerErr)
+	case p == ProfileSQLite && markerErr == nil:
+		return nil, fmt.Errorf("capi: load %s: exports %s, a Turso library and not SQLite", path, tursoMarkerSymbol)
 	}
-	l := &Lib{}
+	l := &Lib{profile: p}
 	for _, s := range []struct {
 		name string
 		fn   any
@@ -121,5 +170,78 @@ func Load(path string) (*Lib, error) {
 		}
 		purego.RegisterLibFunc(s.fn, h, s.name)
 	}
+	if p == ProfileSQLite {
+		if err := l.probeRowCounters(); err != nil {
+			return nil, fmt.Errorf("capi: load %s: %w", path, err)
+		}
+	}
 	return l, nil
+}
+
+// probeRowCounters checks on a temporary in-memory database that the row
+// counters of the patch move as expected: each single-row INSERT reports one
+// row written, and a scan of the three rows reports three rows read.
+//
+// On unpatched SQLite built without SQLITE_ENABLE_API_ARMOR,
+// sqlite3_stmt_status with op 1025 or 1026 reads aCounter[op], about 4 KB past
+// the end of the array inside the statement's allocation. The read cannot be
+// avoided without a symbol that only the patched library exports. It returns
+// whatever memory sits at that offset, which does not track the statements, so
+// a false accept would need leftover memory to read 1 after each of three
+// INSERTs and then 3 after the SELECT.
+func (l *Lib) probeRowCounters() error {
+	var h uintptr
+	rc := l.open(":memory:", &h, openReadWrite|openCreate, 0)
+	if h != 0 {
+		defer l.closeDB(h)
+	}
+	if rc != rcOK {
+		return fmt.Errorf("probe: cannot open in-memory database (code %d)", rc)
+	}
+	errMissing := errors.New("missing row counters (not the patched SQLite)")
+	if _, _, err := l.probeRun(h, "CREATE TABLE p(x)"); err != nil {
+		return err
+	}
+	for i := 1; i <= 3; i++ {
+		_, written, err := l.probeRun(h, fmt.Sprintf("INSERT INTO p VALUES(%d)", i))
+		if err != nil {
+			return err
+		}
+		if written != 1 {
+			return errMissing
+		}
+	}
+	read, _, err := l.probeRun(h, "SELECT x FROM p")
+	if err != nil {
+		return err
+	}
+	if read != 3 {
+		return errMissing
+	}
+	return nil
+}
+
+// probeRun steps sql to the end on h and returns its rows-read and
+// rows-written counters.
+func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
+	buf, p := cstring(sql)
+	var st, tail uintptr
+	rc := l.prepare(h, p, -1, &st, &tail)
+	runtime.KeepAlive(buf)
+	if st != 0 {
+		defer l.finalize(st)
+	}
+	if rc != rcOK || st == 0 {
+		return 0, 0, fmt.Errorf("probe: prepare %q: code %d", sql, rc)
+	}
+	for {
+		rc = l.step(st)
+		if rc == rcDone {
+			break
+		}
+		if rc != rcRow {
+			return 0, 0, fmt.Errorf("probe: step %q: code %d", sql, rc)
+		}
+	}
+	return l.stmtStatus(st, stmtStatusRowsRead, 0), l.stmtStatus(st, stmtStatusRowsWritten, 0), nil
 }

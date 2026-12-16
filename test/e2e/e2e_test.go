@@ -38,13 +38,13 @@ type env struct {
 
 // e2eEngine picks capi when the engine library is available (same lookup as
 // enginetest.LibPath) and falls back to the turso adapter otherwise. With
-// REQUIRE_ENGINE_LIB=1 a missing library fails the run.
+// REQUIRE_TURSO_LIB=1 a missing library fails the run.
 func e2eEngine() (string, string) {
-	if lib := enginetest.FindLib(); lib != "" {
+	if lib := enginetest.FindLib("turso"); lib != "" {
 		return "capi", lib
 	}
-	if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
-		panic("engine library missing and REQUIRE_ENGINE_LIB=1")
+	if os.Getenv("REQUIRE_TURSO_LIB") == "1" {
+		panic("turso engine library missing and REQUIRE_TURSO_LIB=1")
 	}
 	return "turso", ""
 }

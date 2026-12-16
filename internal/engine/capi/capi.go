@@ -58,6 +58,13 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 		timeout = defaultBusyTimeoutMs
 	}
 	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout}
+	if e.lib.profile == ProfileSQLite {
+		// journal_mode=WAL is stored in the database file, so setting it on
+		// one connection applies to every later one.
+		if err := d.setWAL(); err != nil {
+			return nil, err
+		}
+	}
 	if err := d.verifyDurability(); err != nil {
 		return nil, err
 	}
@@ -69,6 +76,16 @@ type db struct {
 	path     string
 	maxPages uint32
 	busyMs   int64
+}
+
+func (d *db) setWAL() error {
+	c, err := d.Connect()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA journal_mode=WAL", WantRows: true}, &firstRowSink{dst: new([]engine.Value)})
+	return err
 }
 
 func (d *db) verifyDurability() error {
@@ -111,8 +128,11 @@ func (s *firstRowSink) Row(r []engine.Value) error {
 	return nil
 }
 
-// Connect opens a new handle on the database file. Handles on the same path
-// share one database instance inside the engine library.
+// Connect opens a new handle on the database file and applies the busy
+// timeout and max_page_count to it; the sqlite profile also sets
+// synchronous=FULL. Each setting is per connection in SQLite. In the turso
+// profile, handles on the same path share one database instance inside the
+// engine library.
 func (d *db) Connect() (engine.Conn, error) {
 	var h uintptr
 	rc := d.lib.open(d.path, &h, openReadWrite|openCreate, 0)
@@ -125,8 +145,14 @@ func (d *db) Connect() (engine.Conn, error) {
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
 	c := &conn{lib: d.lib, h: h}
+	var pragmas []string
+	if d.lib.profile == ProfileSQLite {
+		pragmas = append(pragmas, "PRAGMA synchronous = FULL")
+	}
 	if d.maxPages > 0 {
-		sql := fmt.Sprintf("PRAGMA max_page_count = %d", d.maxPages)
+		pragmas = append(pragmas, fmt.Sprintf("PRAGMA max_page_count = %d", d.maxPages))
+	}
+	for _, sql := range pragmas {
 		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, nil); err != nil {
 			_ = c.Close()
 			return nil, err
@@ -201,12 +227,14 @@ func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
 	return st, off, nil
 }
 
-// takeString copies the NUL-terminated string at p and frees it. It is only
-// for results the library allocates per call and never frees itself.
+// takeString copies the NUL-terminated string at p, a sqlite3_column_name or
+// sqlite3_column_decltype result. In the sqlite profile the statement owns
+// the string, so it is not freed. In the turso profile it is freed.
 //
-// OWNERSHIP: at TURSO_REF v0.8.4, lib.rs returns CString::into_raw() from
-// sqlite3_column_name and sqlite3_column_decltype (NULL for an empty name or
-// no decltype), and sqlite3_free is libc::free, so the caller must free them.
+// OWNERSHIP (turso profile): at TURSO_REF v0.8.4, lib.rs returns
+// CString::into_raw() from sqlite3_column_name and sqlite3_column_decltype
+// (NULL for an empty name or no decltype), and sqlite3_free is libc::free, so
+// the caller must free them.
 // Recheck lib.rs on every TURSO_REF bump: if either becomes library-owned,
 // this free is a double free.
 func (c *conn) takeString(p uintptr) (string, bool) {
@@ -218,7 +246,9 @@ func (c *conn) takeString(p uintptr) (string, bool) {
 		n++
 	}
 	s := string(bytesAt(p, n))
-	c.lib.free(p)
+	if c.lib.profile == ProfileTurso {
+		c.lib.free(p)
+	}
 	return s, true
 }
 
@@ -346,10 +376,19 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 		RowsWritten: uint64(max(c.lib.stmtStatus(st, stmtStatusRowsWritten, 0), 0)),
 	}
 	if done() {
-		// An interrupt may land just as the last step finishes. The engine then
-		// leaves its interrupt flag set, which would fail the connection's next
-		// statement. Finishing another statement clears it.
-		c.clearInterrupt()
+		// Turso profile: an interrupt may land just as the last step finishes.
+		// The engine then leaves its interrupt flag set, which would fail the
+		// connection's next statement. Finishing another statement clears it.
+		//
+		// The sqlite profile skips this. SQLite clears the interrupt flag
+		// when a statement starts with no other statement active
+		// (nVdbeActive == 0, in sqlite3Step in vdbeapi.c). The adapter runs
+		// one statement at a time per connection and finalizes it before
+		// Execute, ExecuteSequence or Describe returns, so a late interrupt
+		// is cleared when the next statement starts and cannot fail it.
+		if c.lib.profile == ProfileTurso {
+			c.clearInterrupt()
+		}
 		// If stepAll returned nil, every step returned SQLITE_ROW or
 		// SQLITE_DONE: the statement ran to completion before the interrupt
 		// took effect (an interrupt that takes effect makes step return
@@ -371,7 +410,7 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 }
 
 // clearInterrupt runs a trivial statement to completion and ignores its
-// result. At TURSO_REF v0.8.4, the engine clears a pending interrupt when the
+// result. It is for the turso profile only. At TURSO_REF v0.8.4, the engine clears a pending interrupt when the
 // last active statement of the connection is released (statement.rs,
 // clear_interrupt_if_idle), but Connection::interrupt (connection.rs) checks
 // for an active statement and sets the flag without a lock, so an interrupt

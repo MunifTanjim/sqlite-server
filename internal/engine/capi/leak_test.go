@@ -11,7 +11,6 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 )
 
 func rssBytes(t *testing.T) int64 {
@@ -30,18 +29,20 @@ type discard struct{}
 func (discard) Begin([]engine.Col) error { return nil }
 func (discard) Row([]engine.Value) error { return nil }
 
-// TestColumnStringsNotLeaked guards against the library handing out
-// column name and decltype strings that the caller must free. Unfixed, each
+// TestColumnStringsNotLeaked guards against leaking column name and decltype
+// strings. The turso profile must free them; the leak figures below apply to
+// it. The sqlite profile must not free them (SQLite owns them), and a wrong
+// free there crashes the process instead of leaking. Unfixed under turso, each
 // call leaks 10 strings (about 1 KB with allocator overhead), so 30k
 // iterations grow RSS by tens of MB; the bound is 8 MB.
 func TestColumnStringsNotLeaked(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("RSS check reads /proc")
 	}
-	lib, err := capi.Load(enginetest.LibPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	eachProfile(t, testColumnStringsNotLeaked)
+}
+
+func testColumnStringsNotLeaked(t *testing.T, lib *capi.Lib) {
 	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "d.db"), engine.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)

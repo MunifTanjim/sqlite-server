@@ -41,9 +41,11 @@ jobs:
           key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
       - name: Build Turso engine
         run: ENGINE=turso make engine
-      - run: REQUIRE_ENGINE_LIB=1 go test ./...
+      # Both libraries are built by now, so the capi tests run on the sqlite
+      # and turso profiles.
+      - run: REQUIRE_ENGINE_LIB=1 REQUIRE_TURSO_LIB=1 go test ./...
       - name: e2e metering
-        run: REQUIRE_ENGINE_LIB=1 go test -tags e2e ./test/e2e/ -run Metering -count=1 -v
+        run: REQUIRE_ENGINE_LIB=1 REQUIRE_TURSO_LIB=1 go test -tags e2e ./test/e2e/ -run Metering -count=1 -v
       - uses: actions/upload-artifact@v4
         with:
           name: engine-${{ matrix.platform }}

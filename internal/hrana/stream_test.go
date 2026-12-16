@@ -526,7 +526,7 @@ const longCount = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c)
 
 func newCapiStream(t *testing.T, o StreamOptions) *Stream {
 	t.Helper()
-	lib, err := capi.Load(enginetest.LibPath(t))
+	lib, err := capi.Load(enginetest.LibPath(t, "turso"), capi.ProfileTurso)
 	if err != nil {
 		t.Fatal(err)
 	}
