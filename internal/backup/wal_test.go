@@ -65,18 +65,19 @@ func TestReadWALCommittedOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b1.Reset || b1.PageSize != 4096 || len(b1.Pages) == 0 {
-		t.Fatalf("batch1 = reset %v pagesize %d pages %d", b1.Reset, b1.PageSize, len(b1.Pages))
+	if b1.Reset || b1.PageSize != 4096 || len(b1.Frames) == 0 {
+		t.Fatalf("batch1 = reset %v pagesize %d pages %d", b1.Reset, b1.PageSize, len(b1.Frames))
 	}
 	if want := queryInt(t, c, "PRAGMA page_count"); int64(b1.Commit) != want {
 		t.Fatalf("commit = %d, page_count = %d", b1.Commit, want)
 	}
-	for pg, data := range b1.Pages {
+	p1 := walPages(t, walPath, b1)
+	for pg, data := range p1 {
 		if len(data) != 4096 {
 			t.Fatalf("page %d has %d bytes", pg, len(data))
 		}
 	}
-	if !bytes.HasPrefix(b1.Pages[1], []byte("SQLite format 3\x00")) {
+	if !bytes.HasPrefix(p1[1], []byte("SQLite format 3\x00")) {
 		t.Fatal("page 1 is not a database header page")
 	}
 	if b1.End.Offset <= walHeaderSize || b1.Start.Offset != walHeaderSize {
@@ -88,7 +89,7 @@ func TestReadWALCommittedOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b2.Start != b1.End || b2.End.Offset <= b1.End.Offset || len(b2.Pages) == 0 || b2.Reset {
+	if b2.Start != b1.End || b2.End.Offset <= b1.End.Offset || len(b2.Frames) == 0 || b2.Reset {
 		t.Fatalf("batch2 = %+v", b2)
 	}
 	all, err := ReadWAL(walPath, WALPos{})
@@ -98,8 +99,9 @@ func TestReadWALCommittedOnly(t *testing.T) {
 	if all.End != b2.End || all.Commit != b2.Commit {
 		t.Fatalf("all = %+v, b2 = %+v", all.End, b2.End)
 	}
-	for pg, data := range b2.Pages {
-		if !bytes.Equal(all.Pages[pg], data) {
+	pAll := walPages(t, walPath, all)
+	for pg, data := range walPages(t, walPath, b2) {
+		if !bytes.Equal(pAll[pg], data) {
 			t.Fatalf("page %d differs", pg)
 		}
 	}
@@ -119,21 +121,21 @@ func TestReadWALCommittedOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b3.Pages) != 0 || b3.Commit != 0 || b3.End != b2.End {
+	if len(b3.Frames) != 0 || b3.Commit != 0 || b3.End != b2.End {
 		t.Fatalf("batch3 = %+v", b3)
 	}
 }
 
 func TestReadWALMissing(t *testing.T) {
 	b, err := ReadWAL(filepath.Join(t.TempDir(), "none-wal"), WALPos{})
-	if err != nil || len(b.Pages) != 0 || b.Commit != 0 {
+	if err != nil || len(b.Frames) != 0 || b.Commit != 0 {
 		t.Fatalf("batch = %+v, err = %v", b, err)
 	}
 	p := filepath.Join(t.TempDir(), "empty-wal")
 	if err := os.WriteFile(p, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := ReadWAL(p, WALPos{}); err != nil || len(b.Pages) != 0 {
+	if b, err := ReadWAL(p, WALPos{}); err != nil || len(b.Frames) != 0 {
 		t.Fatalf("batch = %+v, err = %v", b, err)
 	}
 }
@@ -154,15 +156,15 @@ func TestReadWALReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !b2.Reset || len(b2.Pages) == 0 || b2.Commit == 0 {
+	if !b2.Reset || len(b2.Frames) == 0 || b2.Commit == 0 {
 		t.Fatalf("batch = %+v", b2)
 	}
 	if b2.Start.Offset != walHeaderSize || (b2.Start.Salt1 == b1.End.Salt1 && b2.Start.Salt2 == b1.End.Salt2) {
 		t.Fatalf("start = %+v, old end = %+v", b2.Start, b1.End)
 	}
 	// The new WAL carries only the second write.
-	if int(b2.End.Offset-walHeaderSize)/(walFrameHeaderSize+4096) != len(b2.Pages) {
-		t.Fatalf("end = %+v with %d pages", b2.End, len(b2.Pages))
+	if int(b2.End.Offset-walHeaderSize)/(walFrameHeaderSize+4096) != len(b2.Frames) {
+		t.Fatalf("end = %+v with %d pages", b2.End, len(b2.Frames))
 	}
 }
 
@@ -199,7 +201,7 @@ func TestReadWALRejectsCorruptFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b.Pages) != 0 || b.Commit != 0 || b.End != b1.End {
+	if len(b.Frames) != 0 || b.Commit != 0 || b.End != b1.End {
 		t.Fatalf("batch = %+v", b)
 	}
 	all, err := ReadWAL(walPath, WALPos{})
@@ -341,7 +343,7 @@ func TestReadWALDropsPagesPastShrunkDatabase(t *testing.T) {
 	if b2.Commit >= b1.Commit {
 		t.Fatalf("database did not shrink: %d -> %d", b1.Commit, b2.Commit)
 	}
-	for pg := range b2.Pages {
+	for pg := range b2.Frames {
 		if pg > b2.Commit {
 			t.Fatalf("page %d beyond commit %d", pg, b2.Commit)
 		}
@@ -389,5 +391,41 @@ func TestReadSnapshotAtEarlierPosition(t *testing.T) {
 	}
 	if n := queryInt(t, sc, "SELECT count(*) FROM sqlite_master WHERE name = 'u'"); n != 0 {
 		t.Fatal("snapshot contains later table")
+	}
+}
+
+// walPages reads the pages of b into memory.
+func walPages(t *testing.T, walPath string, b WALBatch) map[uint32][]byte {
+	t.Helper()
+	out := map[uint32][]byte{}
+	var last uint32
+	err := ReadPages(walPath, b, func(pg uint32, data []byte) error {
+		if pg <= last {
+			t.Fatalf("page %d after %d", pg, last)
+		}
+		last = pg
+		out[pg] = append([]byte(nil), data...)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != len(b.Frames) {
+		t.Fatalf("read %d pages of %d", len(out), len(b.Frames))
+	}
+	return out
+}
+
+func TestReadPagesFailsAfterRestart(t *testing.T) {
+	_, walPath, c := walFixture(t)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	b, err := ReadWAL(walPath, WALPos{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "PRAGMA wal_checkpoint(PASSIVE)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('restart')")
+	if err := ReadPages(walPath, b, func(uint32, []byte) error { return nil }); err == nil {
+		t.Fatal("ReadPages succeeded on a restarted WAL")
 	}
 }

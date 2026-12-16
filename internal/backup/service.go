@@ -1,0 +1,232 @@
+package backup
+
+import (
+	"context"
+	"log/slog"
+	"path/filepath"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+)
+
+// Options configures a Service.
+type Options struct {
+	Store  Store
+	Meta   *meta.Store
+	Engine engine.Engine
+	// DataDir holds databases at DataDir/dbs/<id>/data.db.
+	DataDir string
+	// SyncInterval defaults to 1s, SnapshotInterval to 24h, Retention to 168h.
+	SyncInterval, SnapshotInterval, Retention time.Duration
+	// Now defaults to time.Now.
+	Now func() time.Time
+}
+
+// Status is the backup status of one database.
+type Status struct {
+	Enabled, Replicating                    bool
+	Chain                                   int64
+	TXID                                    uint64
+	LastSyncAt, LastSnapshotAt, LastErrorAt *time.Time
+	LastError                               string
+}
+
+// Service runs one replicator per open database. Start and Stop are the
+// database manager's OnOpen and BeforeClose hooks.
+type Service struct {
+	o Options
+
+	mu       sync.Mutex
+	reps     map[string]*runner
+	deadline time.Time
+}
+
+// runner is a replicator and its sync loop.
+type runner struct {
+	rep    *walReplicator
+	cancel context.CancelFunc // cancels the loop's in-flight sync
+	stop   chan struct{}      // closed to end the loop
+	done   chan struct{}      // closed when the loop has returned
+}
+
+func NewService(o Options) *Service {
+	if o.SyncInterval <= 0 {
+		o.SyncInterval = time.Second
+	}
+	if o.SnapshotInterval <= 0 {
+		o.SnapshotInterval = 24 * time.Hour
+	}
+	if o.Retention <= 0 {
+		o.Retention = 168 * time.Hour
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	return &Service{o: o, reps: map[string]*runner{}}
+}
+
+func (s *Service) dbPath(id string) string {
+	return filepath.Join(s.o.DataDir, "dbs", id, "data.db")
+}
+
+// Start begins replicating database id. It does not block: the replicator
+// opens its connections and decides how to resume in its own goroutine.
+func (s *Service) Start(id string, db engine.DB) {
+	s.mu.Lock()
+	old := s.reps[id]
+	s.mu.Unlock()
+	if old != nil {
+		slog.Error("backup: replicator already running; stopping it", "id", id)
+		s.Stop(id)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ru := &runner{
+		rep:    newWALReplicator(id, db, s.dbPath(id), s.o),
+		cancel: cancel,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.reps[id] = ru
+	s.mu.Unlock()
+	go ru.loop(ctx, s.o.SyncInterval)
+}
+
+func (ru *runner) loop(ctx context.Context, interval time.Duration) {
+	defer close(ru.done)
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("backup: replicator panicked; replication stopped", "id", ru.rep.id, "panic", p, "stack", string(debug.Stack()))
+		}
+	}()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	var backoff time.Duration
+	var notBefore time.Time
+	attempt := func() {
+		if time.Now().Before(notBefore) {
+			return
+		}
+		err := ru.rep.Sync(ctx)
+		if err == nil {
+			backoff = 0
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		backoff = min(max(backoff*2, retryMin), retryMax)
+		notBefore = time.Now().Add(backoff)
+		slog.Warn("backup: sync failed", "id", ru.rep.id, "error", err, "retry_in", backoff)
+		ru.rep.recordError(ctx, err)
+		ru.rep.checkOutage(ctx)
+	}
+	attempt()
+	for {
+		select {
+		case <-ru.stop:
+			return
+		case <-t.C:
+			attempt()
+		}
+	}
+}
+
+// Stop ends replication of id: it makes a final sync, truncates the WAL and
+// records a clean stop. It returns when done or when the final-sync deadline
+// passes. A panic is logged, never propagated.
+func (s *Service) Stop(id string) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("backup: stop panicked", "id", id, "panic", p, "stack", string(debug.Stack()))
+		}
+	}()
+	s.mu.Lock()
+	ru := s.reps[id]
+	delete(s.reps, id)
+	deadline := s.deadline
+	s.mu.Unlock()
+	if ru != nil {
+		s.stopRunner(ru, deadline)
+	}
+}
+
+func (s *Service) stopRunner(ru *runner, deadline time.Time) {
+	end := time.Now().Add(finalSyncTimeout)
+	if !deadline.IsZero() && deadline.Before(end) {
+		end = deadline
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	close(ru.stop)
+	select {
+	case <-ru.done:
+	case <-ctx.Done():
+		ru.cancel()
+		<-ru.done
+	}
+	ru.cancel()
+	if err := ru.rep.Close(ctx); err != nil {
+		slog.Warn("backup: final sync incomplete; the next start may take a new snapshot", "id", ru.rep.id, "error", err)
+		ru.rep.recordError(context.WithoutCancel(ctx), err)
+	}
+}
+
+// SetDeadline caps the final sync of later Stop calls at t.
+func (s *Service) SetDeadline(t time.Time) {
+	s.mu.Lock()
+	s.deadline = t
+	s.mu.Unlock()
+}
+
+// Close stops every replicator still running, as Stop does.
+func (s *Service) Close() error {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.reps))
+	for id := range s.reps {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Stop(id)
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+// Status returns the backup status of id.
+func (s *Service) Status(ctx context.Context, id string) (Status, error) {
+	st, err := s.o.Meta.GetBackupState(ctx, id)
+	if err != nil {
+		return Status{}, err
+	}
+	out := Status{
+		Enabled:        true,
+		Chain:          st.Chain,
+		TXID:           st.TXID,
+		LastSyncAt:     st.LastSyncAt,
+		LastSnapshotAt: st.LastSnapshotAt,
+		LastError:      st.LastError,
+		LastErrorAt:    st.LastErrorAt,
+	}
+	s.mu.Lock()
+	ru := s.reps[id]
+	s.mu.Unlock()
+	if ru != nil {
+		out.Replicating = true
+		ru.rep.errMu.Lock()
+		if ru.rep.lastErrAt != nil && (out.LastErrorAt == nil || ru.rep.lastErrAt.After(*out.LastErrorAt)) {
+			out.LastError, out.LastErrorAt = ru.rep.lastErr, ru.rep.lastErrAt
+		}
+		ru.rep.errMu.Unlock()
+	}
+	return out, nil
+}

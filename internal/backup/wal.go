@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/superfly/ltx"
 )
@@ -40,8 +41,9 @@ type WALBatch struct {
 	// 0 still carries the reset: the caller must not store End and then lose
 	// the reset signal.
 	Reset bool
-	// Pages holds the latest committed content of each page in the batch.
-	Pages map[uint32][]byte
+	// Frames maps each page in the batch to the WAL offset of the frame
+	// holding its latest committed content. ReadPages reads the pages.
+	Frames map[uint32]int64
 	// Commit is the database size in pages after the last commit in the
 	// batch, or 0 when the batch has no commit.
 	Commit     uint32
@@ -192,7 +194,7 @@ func readWALHeader(path string) (f *os.File, size int64, h walHeader, ok bool, e
 // ReadWAL reads the frames committed after from, up to the last valid commit
 // frame. Frames of an unfinished transaction are not included.
 func ReadWAL(path string, from WALPos) (WALBatch, error) {
-	batch := WALBatch{Pages: map[uint32][]byte{}, Start: from, End: from}
+	batch := WALBatch{Frames: map[uint32]int64{}, Start: from, End: from}
 	f, size, h, ok, err := readWALHeader(path)
 	if err != nil {
 		return batch, err
@@ -226,23 +228,26 @@ func ReadWAL(path string, from WALPos) (WALBatch, error) {
 	if size-off < frameSize {
 		return batch, nil
 	}
-	pending := map[uint32][]byte{}
+	pending := map[uint32]int64{}
 	r := bufio.NewReaderSize(io.NewSectionReader(f, off, size-off), int(min(1<<20, size-off)))
 	err = scanFrames(r, h, off, c1, c2, 0, func(fr walFrame) error {
-		pending[fr.pgno] = append([]byte(nil), fr.page...)
+		pending[fr.pgno] = fr.offset
 		if fr.commit == 0 {
 			return nil
 		}
-		for pg, data := range pending {
-			batch.Pages[pg] = data
-		}
-		clear(pending)
-		// A commit that shrinks the database leaves earlier pages past its end.
-		for pg := range batch.Pages {
-			if pg > fr.commit {
-				delete(batch.Pages, pg)
+		// A commit that shrinks the database leaves earlier pages past its
+		// end. Earlier pages are at most the previous commit's size.
+		if batch.Commit != 0 && fr.commit < batch.Commit {
+			for pg := range batch.Frames {
+				if pg > fr.commit {
+					delete(batch.Frames, pg)
+				}
 			}
 		}
+		for pg, off := range pending {
+			batch.Frames[pg] = off
+		}
+		clear(pending)
 		batch.Commit = fr.commit
 		batch.End = WALPos{
 			Salt1: h.salt1, Salt2: h.salt2,
@@ -252,6 +257,49 @@ func ReadWAL(path string, from WALPos) (WALBatch, error) {
 		return nil
 	})
 	return batch, err
+}
+
+// ReadPages calls fn with the pages of b in ascending page order, read from
+// the WAL at path. data is only valid during the call. It fails if the WAL
+// header no longer has b.End's salts after the read, as a WAL restart
+// rewrites the header before overwriting any frame.
+func ReadPages(path string, b WALBatch, fn func(pgno uint32, data []byte) error) error {
+	if len(b.Frames) == 0 {
+		return nil
+	}
+	f, _, h, ok, err := readWALHeader(path)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("backup: WAL %s has no valid header", path)
+	}
+	defer f.Close()
+	if h.salt1 != b.End.Salt1 || h.salt2 != b.End.Salt2 || h.pageSize != b.PageSize {
+		return errors.New("backup: WAL changed since it was read")
+	}
+	pgnos := make([]uint32, 0, len(b.Frames))
+	for pg := range b.Frames {
+		pgnos = append(pgnos, pg)
+	}
+	slices.Sort(pgnos)
+	buf := make([]byte, b.PageSize)
+	for _, pg := range pgnos {
+		if _, err := f.ReadAt(buf, b.Frames[pg]+walFrameHeaderSize); err != nil {
+			return fmt.Errorf("backup: read WAL page %d: %w", pg, err)
+		}
+		if err := fn(pg, buf); err != nil {
+			return err
+		}
+	}
+	var hb [walHeaderSize]byte
+	if _, err := f.ReadAt(hb[:], 0); err != nil {
+		return err
+	}
+	if h2, ok := parseWALHeader(hb[:]); !ok || h2.salt1 != h.salt1 || h2.salt2 != h.salt2 {
+		return errors.New("backup: WAL restarted while its pages were read")
+	}
+	return nil
 }
 
 // lockPgno returns the SQLite lock page, the page containing byte offset

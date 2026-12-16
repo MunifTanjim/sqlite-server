@@ -1,0 +1,791 @@
+package backup
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+)
+
+// failStore fails every Put while fail is set, and the next failNext Puts,
+// without reading the body.
+type failStore struct {
+	Store
+	fail     atomic.Bool
+	failNext atomic.Int32
+}
+
+func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if s.fail.Load() || s.failNext.Add(-1) >= 0 {
+		return errors.New("injected put failure")
+	}
+	return s.Store.Put(ctx, key, r)
+}
+
+type harness struct {
+	t       *testing.T
+	eng     engine.Engine
+	dataDir string
+	store   *failStore
+	meta    *meta.Store
+	svc     *Service
+}
+
+func setVar[T any](t *testing.T, p *T, v T) {
+	old := *p
+	*p = v
+	t.Cleanup(func() { *p = old })
+}
+
+func newHarness(t *testing.T, opt func(*Options)) *harness {
+	t.Helper()
+	setVar(t, &retryMin, 5*time.Millisecond)
+	setVar(t, &retryMax, 20*time.Millisecond)
+	eng := enginetest.Engine(t)
+	dir := t.TempDir()
+	st, err := OpenStore(context.Background(), "file://"+filepath.Join(dir, "bucket")+"?create_dir=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ms, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ms.Close() })
+	h := &harness{t: t, eng: eng, dataDir: filepath.Join(dir, "data"), store: &failStore{Store: st}, meta: ms}
+	o := Options{
+		Store: h.store, Meta: ms, Engine: eng, DataDir: h.dataDir,
+		SyncInterval: 10 * time.Millisecond, SnapshotInterval: time.Hour, Retention: time.Hour,
+	}
+	if opt != nil {
+		opt(&o)
+	}
+	h.svc = NewService(o)
+	t.Cleanup(func() { h.svc.Close() })
+	return h
+}
+
+func (h *harness) dbPath(id string) string { return filepath.Join(h.dataDir, "dbs", id, "data.db") }
+
+// open opens the database like the manager does and starts replication.
+func (h *harness) open(id string) engine.DB {
+	h.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(h.dbPath(id)), 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	db, err := h.eng.Open(h.dbPath(id), engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.svc.Start(id, db)
+	return db
+}
+
+// close stops replication and closes the database like the manager does.
+func (h *harness) close(id string, db engine.DB) {
+	h.t.Helper()
+	h.svc.Stop(id)
+	if err := db.Close(); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) conn(db engine.DB) engine.Conn {
+	h.t.Helper()
+	c, err := db.Connect()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// sync runs one sync of id's replicator.
+func (h *harness) sync(id string) {
+	h.t.Helper()
+	if err := h.rep(id).Sync(context.Background()); err != nil {
+		h.t.Fatalf("sync: %v", err)
+	}
+}
+
+func (h *harness) rep(id string) *walReplicator {
+	h.t.Helper()
+	h.svc.mu.Lock()
+	defer h.svc.mu.Unlock()
+	ru := h.svc.reps[id]
+	if ru == nil {
+		h.t.Fatalf("no replicator for %s", id)
+	}
+	return ru.rep
+}
+
+func (h *harness) state(id string) meta.BackupState {
+	h.t.Helper()
+	st, err := h.meta.GetBackupState(context.Background(), id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return st
+}
+
+type ltxKey struct{ min, max uint64 }
+
+func (h *harness) keys(id string, level int) []ltxKey {
+	h.t.Helper()
+	objs, err := h.store.List(context.Background(), fmt.Sprintf("%s/ltx/%d/", DBRoot(id), level))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var out []ltxKey
+	for _, o := range objs {
+		_, min, max, ok := ParseLTXKey(o.Key)
+		if !ok {
+			h.t.Fatalf("bad key %s", o.Key)
+		}
+		out = append(out, ltxKey{min, max})
+	}
+	return out
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// abandon drops id's replicator without a final sync or checkpoint, as a
+// crash would.
+func (s *Service) abandon(id string) {
+	s.mu.Lock()
+	ru := s.reps[id]
+	delete(s.reps, id)
+	s.mu.Unlock()
+	close(ru.stop)
+	ru.cancel()
+	<-ru.done
+	ru.rep.mu.Lock()
+	ru.rep.closed = true
+	ru.rep.closeConns()
+	ru.rep.mu.Unlock()
+}
+
+// restoreLatest applies the newest snapshot and the level-0 files after it
+// into a new file and returns its path.
+func restoreLatest(t *testing.T, st Store, id string) string {
+	t.Helper()
+	ctx := context.Background()
+	objs, err := st.List(ctx, DBRoot(id)+"/ltx/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap string
+	var snapMax uint64
+	l0 := map[uint64]string{}
+	for _, o := range objs {
+		level, min, max, ok := ParseLTXKey(o.Key)
+		if !ok {
+			t.Fatalf("bad key %s", o.Key)
+		}
+		switch level {
+		case SnapshotLevel:
+			if min != 1 {
+				t.Fatalf("snapshot %s does not start at 1", o.Key)
+			}
+			if max >= snapMax {
+				snap, snapMax = o.Key, max
+			}
+		case 0:
+			if min != max {
+				t.Fatalf("level-0 file %s spans several txids", o.Key)
+			}
+			l0[min] = o.Key
+		}
+	}
+	if snap == "" {
+		t.Fatal("no snapshot")
+	}
+	out := filepath.Join(t.TempDir(), "restored.db")
+	f, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	apply := func(key string) LTXInfo {
+		rc, err := st.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rc.Close()
+		info, err := ApplyLTX(f, rc)
+		if err != nil {
+			t.Fatalf("apply %s: %v", key, err)
+		}
+		return info
+	}
+	base := apply(snap)
+	var later []uint64
+	for txid := range l0 {
+		if txid > snapMax {
+			later = append(later, txid)
+		}
+	}
+	sort.Slice(later, func(i, j int) bool { return later[i] < later[j] })
+	next := snapMax + 1
+	for _, txid := range later {
+		if txid != next {
+			t.Fatalf("gap in level 0: want txid %d, got %d", next, txid)
+		}
+		if info := apply(l0[txid]); info.PageSize != base.PageSize {
+			t.Fatalf("page size %d in txid %d, snapshot has %d", info.PageSize, txid, base.PageSize)
+		}
+		next++
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// dump returns every row of every table, in rowid order.
+func dump(t *testing.T, c engine.Conn) map[string][][]engine.Value {
+	t.Helper()
+	ctx := context.Background()
+	var tables valueSink
+	if _, err := c.Execute(ctx, engine.Stmt{SQL: "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name", WantRows: true}, &tables); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][][]engine.Value{}
+	for _, r := range tables.rows {
+		var rows valueSink
+		if _, err := c.Execute(ctx, engine.Stmt{SQL: fmt.Sprintf("SELECT * FROM %q ORDER BY rowid", r[0].Text), WantRows: true}, &rows); err != nil {
+			t.Fatal(err)
+		}
+		out[r[0].Text] = rows.rows
+	}
+	return out
+}
+
+// openRestored opens a restored file and checks its integrity.
+func openRestored(t *testing.T, eng engine.Engine, path string) engine.Conn {
+	t.Helper()
+	db, err := eng.Open(path, engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	var s valueSink
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA integrity_check", WantRows: true}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.rows) != 1 || s.rows[0][0].Text != "ok" {
+		t.Fatalf("integrity_check: %+v", s.rows)
+	}
+	return c
+}
+
+func (h *harness) assertRestoreMatches(id string, local engine.Conn) {
+	h.t.Helper()
+	got := dump(h.t, openRestored(h.t, h.eng, restoreLatest(h.t, h.store, id)))
+	want := dump(h.t, local)
+	if !reflect.DeepEqual(got, want) {
+		h.t.Fatalf("restored database differs from local: %d tables vs %d", len(got), len(want))
+	}
+}
+
+func TestFirstSyncUploadsSnapshot(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	defer h.close("a", db)
+
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	if got := h.keys("a", SnapshotLevel); got[0] != (ltxKey{1, 1}) {
+		t.Fatalf("snapshot = %+v", got)
+	}
+	h.sync("a")
+	if got := h.keys("a", 0); len(got) != 0 {
+		t.Fatalf("level 0 before any write = %+v", got)
+	}
+
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t AS SELECT 1 AS x")
+	h.sync("a")
+	if got := h.keys("a", 0); len(got) != 1 || got[0] != (ltxKey{2, 2}) {
+		t.Fatalf("level 0 after a write = %+v", got)
+	}
+	if st := h.state("a"); st.Chain != 1 || st.TXID != 2 {
+		t.Fatalf("state = %+v", st)
+	}
+	h.assertRestoreMatches("a", c)
+}
+
+func TestRestoreMatchesLocal(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 500; i++ {
+		var sql string
+		switch rng.Intn(4) {
+		case 0, 1:
+			sql = fmt.Sprintf("INSERT INTO t (v) VALUES (hex(randomblob(%d)))", 1+rng.Intn(3000))
+		case 2:
+			sql = fmt.Sprintf("UPDATE t SET v = hex(randomblob(%d)) WHERE id = %d", 1+rng.Intn(3000), 1+rng.Intn(i+1))
+		default:
+			sql = fmt.Sprintf("DELETE FROM t WHERE id = %d", 1+rng.Intn(i+1))
+		}
+		exec(t, c, sql)
+	}
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+func TestConcurrentWritesSurviveCheckpoints(t *testing.T) {
+	setVar(t, &checkpointThreshold, 20)
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, w INTEGER, v TEXT)")
+
+	const writers, inserts, perTx = 4, 2000, 5
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for w := 0; w < writers; w++ {
+		wc := h.conn(db)
+		exec(t, wc, "PRAGMA busy_timeout = 50")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := context.Background()
+			ins := engine.Stmt{
+				SQL:  "INSERT INTO t (w, v) VALUES (?, hex(randomblob(100)))",
+				Args: []engine.Value{{Kind: engine.KindInt, Int: int64(w)}},
+			}
+			// Transactions of perTx inserts keep the fsync count, hence the
+			// run time, down. SQLite's busy handler does not queue writers
+			// fairly, so BEGIN IMMEDIATE is retried until it gets the lock.
+			for i := 0; i < inserts; i += perTx {
+				for {
+					_, err := wc.Execute(ctx, engine.Stmt{SQL: "BEGIN IMMEDIATE"}, nil)
+					if err == nil {
+						break
+					}
+					if !isBusy(err) {
+						errs <- fmt.Errorf("writer %d: %w", w, err)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				for j := 0; j < perTx; j++ {
+					if _, err := wc.Execute(ctx, ins, nil); err != nil {
+						errs <- fmt.Errorf("writer %d insert %d: %w", w, i+j, err)
+						return
+					}
+				}
+				if _, err := wc.Execute(ctx, engine.Stmt{SQL: "COMMIT"}, nil); err != nil {
+					errs <- fmt.Errorf("writer %d commit: %w", w, err)
+					return
+				}
+				// Clients pause between requests; writers retrying in a
+				// tight loop would starve every other lock waiter.
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if n := h.rep("a").checkpoints.Load(); n == 0 {
+		t.Fatal("no checkpoint ran during the writes")
+	}
+	h.svc.Stop("a")
+	if n := queryInt(t, c, "SELECT count(*) FROM t"); n != writers*inserts {
+		t.Fatalf("count = %d", n)
+	}
+	h.assertRestoreMatches("a", c)
+	c.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanStopResumesChain(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
+	h.sync("a")
+	c.Close()
+	h.close("a", db)
+
+	before := h.state("a")
+	if before.CleanChecksum == nil {
+		t.Fatalf("clean stop did not store a checksum: %+v", before)
+	}
+	snaps := len(h.keys("a", SnapshotLevel))
+
+	db = h.open("a")
+	defer h.close("a", db)
+	c = h.conn(db)
+	exec(t, c, "INSERT INTO t (v) VALUES ('two')")
+	h.sync("a")
+
+	if got := len(h.keys("a", SnapshotLevel)); got != snaps {
+		t.Fatalf("snapshots = %d, want %d", got, snaps)
+	}
+	after := h.state("a")
+	if after.Chain != before.Chain || after.TXID != before.TXID+1 {
+		t.Fatalf("before %+v, after %+v", before, after)
+	}
+	l0 := h.keys("a", 0)
+	if last := l0[len(l0)-1]; last.min != before.TXID+1 {
+		t.Fatalf("level 0 = %+v, want txid %d", l0, before.TXID+1)
+	}
+	h.assertRestoreMatches("a", c)
+}
+
+// TestCrashResume drops the replicator without a final sync, then starts a
+// new one. With the database still open the WAL is intact. Closing it makes
+// SQLite checkpoint and delete the WAL; engine.Open does the same with a WAL
+// left by a crash, as its setup connections close last.
+func TestCrashResume(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keepWAL bool
+	}{
+		{"wal intact", true},
+		{"wal deleted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			db := h.open("a")
+			c := h.conn(db)
+			exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+			exec(t, c, "INSERT INTO t (v) VALUES ('shipped')")
+			h.sync("a")
+			h.svc.abandon("a")
+			exec(t, c, "INSERT INTO t (v) VALUES ('not shipped')")
+			before := h.state("a")
+			snaps := len(h.keys("a", SnapshotLevel))
+
+			path := h.dbPath("a")
+			if tc.keepWAL {
+				h.svc.Start("a", db)
+			} else {
+				c.Close()
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("WAL still present: %v", err)
+				}
+				db = h.open("a")
+				c = h.conn(db)
+			}
+			defer h.close("a", db)
+			h.sync("a")
+
+			after := h.state("a")
+			gotSnaps := len(h.keys("a", SnapshotLevel))
+			if tc.keepWAL {
+				if gotSnaps != snaps || after.Chain != before.Chain || after.TXID != before.TXID+1 {
+					t.Fatalf("snapshots %d -> %d, chain %d -> %d, txid %d -> %d", snaps, gotSnaps, before.Chain, after.Chain, before.TXID, after.TXID)
+				}
+			} else {
+				if gotSnaps != snaps+1 || after.Chain != before.Chain+1 || after.TXID != before.TXID+1 {
+					t.Fatalf("snapshots %d -> %d, chain %d -> %d, txid %d -> %d", snaps, gotSnaps, before.Chain, after.Chain, before.TXID, after.TXID)
+				}
+			}
+			if n := queryInt(t, c, "SELECT count(*) FROM t"); n != 2 {
+				t.Fatalf("local count = %d", n)
+			}
+			h.assertRestoreMatches("a", c)
+		})
+	}
+}
+
+func TestStoreOutageRecovers(t *testing.T) {
+	t.Run("catch up", func(t *testing.T) {
+		h := newHarness(t, nil)
+		db := h.open("a")
+		defer h.close("a", db)
+		c := h.conn(db)
+		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+
+		h.store.fail.Store(true)
+		exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+		for i := 0; i < 50; i++ {
+			exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(500)))")
+		}
+		waitFor(t, "status error", func() bool {
+			st, err := h.svc.Status(context.Background(), "a")
+			return err == nil && st.LastError != "" && st.LastErrorAt != nil
+		})
+		chain := h.state("a").Chain
+
+		h.store.fail.Store(false)
+		waitFor(t, "catch up", func() bool { return len(h.keys("a", 0)) > 0 })
+		h.sync("a")
+		if st := h.state("a"); st.Chain != chain {
+			t.Fatalf("chain %d -> %d", chain, st.Chain)
+		}
+		h.assertRestoreMatches("a", c)
+	})
+
+	t.Run("wal limit", func(t *testing.T) {
+		setVar(t, &outageWALLimit, 64<<10)
+		setVar(t, &outageMinDuration, 50*time.Millisecond)
+		h := newHarness(t, nil)
+		db := h.open("a")
+		defer h.close("a", db)
+		c := h.conn(db)
+		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+		chain := h.state("a").Chain
+
+		h.store.fail.Store(true)
+		exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+		for i := 0; i < 100; i++ {
+			exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(2000)))")
+		}
+		waitFor(t, "chain break", func() bool {
+			r := h.rep("a")
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.broken
+		})
+		exec(t, c, "INSERT INTO t (v) VALUES ('after break')")
+
+		h.store.fail.Store(false)
+		waitFor(t, "new chain", func() bool { return h.state("a").Chain == chain+1 })
+		if got := len(h.keys("a", SnapshotLevel)); got != 2 {
+			t.Fatalf("snapshots = %d", got)
+		}
+		h.sync("a")
+		h.assertRestoreMatches("a", c)
+	})
+}
+
+func TestSnapshotInterval(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SnapshotInterval = 50 * time.Millisecond })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	waitFor(t, "second snapshot", func() bool {
+		exec(t, c, "INSERT INTO t (v) VALUES ('x')")
+		return len(h.keys("a", SnapshotLevel)) >= 2
+	})
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+func TestNoHelperTables(t *testing.T) {
+	setVar(t, &checkpointThreshold, 5)
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i := 0; i < 50; i++ {
+		exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(500)))")
+		h.sync("a")
+	}
+	if h.rep("a").checkpoints.Load() == 0 {
+		t.Fatal("no checkpoint ran")
+	}
+	c.Close()
+	h.close("a", db)
+
+	db, err := h.eng.Open(h.dbPath("a"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c = h.conn(db)
+	var s valueSink
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT name FROM sqlite_schema ORDER BY name", WantRows: true}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.rows) != 1 || s.rows[0][0].Text != "t" {
+		t.Fatalf("sqlite_schema = %+v", s.rows)
+	}
+}
+
+func TestStatusNeverReplicated(t *testing.T) {
+	h := newHarness(t, nil)
+	st, err := h.svc.Status(context.Background(), "nope")
+	if err != nil || !st.Enabled || st.Replicating || st.Chain != 0 || st.TXID != 0 || st.LastSyncAt != nil {
+		t.Fatalf("status = %+v, %v", st, err)
+	}
+}
+
+func (h *harness) broken(id string) bool {
+	r := h.rep(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.broken
+}
+
+func (h *harness) lastErr(id string) string {
+	r := h.rep(id)
+	r.errMu.Lock()
+	defer r.errMu.Unlock()
+	return r.lastErr
+}
+
+func TestOutageLimitNeedsOutageAndBacklog(t *testing.T) {
+	t.Run("transient failure with a large shipped WAL", func(t *testing.T) {
+		setVar(t, &outageWALLimit, 64<<10)
+		setVar(t, &outageMinDuration, 0)
+		h := newHarness(t, nil)
+		db := h.open("a")
+		defer h.close("a", db)
+		c := h.conn(db)
+		exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+		exec(t, c, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) INSERT INTO t (v) SELECT randomblob(3000) FROM n")
+		h.sync("a")
+		if st, err := os.Stat(h.dbPath("a") + "-wal"); err != nil || st.Size() <= outageWALLimit {
+			t.Fatalf("WAL is not above the limit: %v, %v", st, err)
+		}
+		before := h.state("a")
+
+		h.store.failNext.Store(1)
+		exec(t, c, "INSERT INTO t (v) VALUES (x'01')")
+		waitFor(t, "recovery", func() bool { return h.state("a").TXID > before.TXID })
+		if h.lastErr("a") == "" {
+			t.Fatal("no Put failed")
+		}
+		if h.broken("a") || h.state("a").Chain != before.Chain {
+			t.Fatalf("chain broken by one transient failure: %+v", h.state("a"))
+		}
+		h.assertRestoreMatches("a", c)
+	})
+
+	t.Run("short outage with a large backlog", func(t *testing.T) {
+		setVar(t, &outageWALLimit, 64<<10)
+		setVar(t, &outageMinDuration, time.Hour)
+		h := newHarness(t, nil)
+		db := h.open("a")
+		defer h.close("a", db)
+		c := h.conn(db)
+		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+		chain := h.state("a").Chain
+
+		h.store.fail.Store(true)
+		exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+		exec(t, c, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) INSERT INTO t (v) SELECT randomblob(3000) FROM n")
+		waitFor(t, "failure", func() bool { return h.lastErr("a") != "" })
+		time.Sleep(100 * time.Millisecond) // several failed attempts
+		if h.broken("a") {
+			t.Fatal("chain broken before the outage lasted outageMinDuration")
+		}
+		h.store.fail.Store(false)
+		waitFor(t, "catch up", func() bool { return len(h.keys("a", 0)) > 0 })
+		h.sync("a")
+		if st := h.state("a"); st.Chain != chain {
+			t.Fatalf("chain %d -> %d", chain, st.Chain)
+		}
+		h.assertRestoreMatches("a", c)
+	})
+}
+
+func TestNewChainStartsAboveStoredTXIDs(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	h.sync("a")
+	txid := h.state("a").TXID
+	// A level-0 file whose state was never saved, as after a crash.
+	orphan := LTXKey("a", 0, txid+1, txid+1)
+	if err := h.store.Put(context.Background(), orphan, strings.NewReader("orphan")); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.abandon("a")
+	exec(t, c, "INSERT INTO t (v) VALUES ('x')")
+	c.Close()
+	if err := db.Close(); err != nil { // deletes the WAL: a new chain follows
+		t.Fatal(err)
+	}
+
+	db = h.open("a")
+	defer h.close("a", db)
+	c = h.conn(db)
+	h.sync("a")
+	snaps := h.keys("a", SnapshotLevel)
+	last := snaps[len(snaps)-1]
+	if len(snaps) != 2 || last.max <= txid+1 || h.state("a").TXID != last.max {
+		t.Fatalf("snapshots %+v, state %+v, orphan at %d", snaps, h.state("a"), txid+1)
+	}
+	h.assertRestoreMatches("a", c)
+}
+
+func TestPutLTXRecoversEncoderPanic(t *testing.T) {
+	h := newHarness(t, nil)
+	r := newWALReplicator("p", nil, h.dbPath("p"), h.svc.o)
+	key := LTXKey("p", 0, 2, 2)
+	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 2, MaxTXID: 2, Timestamp: time.Now()}
+	err := r.putLTX(context.Background(), key, info, func(func(uint32, []byte) error) error { panic("boom") })
+	if err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := h.store.Get(context.Background(), key); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("partial file stored: %v", err)
+	}
+}
+
+func TestSyncStreamsWALBacklog(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+	exec(t, c, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 12800) INSERT INTO t (v) SELECT randomblob(4000) FROM n")
+	const backlog = 50 << 20
+	if st, err := os.Stat(h.dbPath("a") + "-wal"); err != nil || st.Size() < backlog {
+		t.Fatalf("WAL backlog too small: %v, %v", st, err)
+	}
+
+	var ms0, ms1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms0)
+	h.sync("a")
+	runtime.ReadMemStats(&ms1)
+	if alloc := ms1.TotalAlloc - ms0.TotalAlloc; alloc > 10<<20 {
+		t.Fatalf("sync of a %d MiB backlog allocated %d MiB", backlog>>20, alloc>>20)
+	}
+	if got := h.keys("a", 0); len(got) != 1 {
+		t.Fatalf("level 0 = %+v", got)
+	}
+	h.assertRestoreMatches("a", c)
+}
