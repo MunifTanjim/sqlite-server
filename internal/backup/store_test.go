@@ -147,3 +147,24 @@ func TestPutConcurrencyIsBounded(t *testing.T) {
 		t.Fatalf("stored %d objects, %v", len(objs), err)
 	}
 }
+
+func TestListDirs(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(ctx, "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, k := range []string{"dbs/a/manifest.json", "dbs/a/ltx/0/x", "dbs/ab/manifest.json", "dbs/b/ltx/0/y", "dbs/loose"} {
+		if err := s.Put(ctx, k, strings.NewReader("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ListDirs(ctx, "dbs/")
+	if err != nil || !slices.Equal(got, []string{"a", "ab", "b"}) {
+		t.Fatalf("ListDirs = %v, %v", got, err)
+	}
+	if got, err := s.ListDirs(ctx, "none/"); err != nil || len(got) != 0 {
+		t.Fatalf("ListDirs of a missing prefix = %v, %v", got, err)
+	}
+}

@@ -1047,3 +1047,34 @@ func TestLoopPanicStopsReplicating(t *testing.T) {
 		return err == nil && !st.Replicating
 	})
 }
+
+// panicAfterReadStore reads one byte in Put and then panics.
+type panicAfterReadStore struct{ Store }
+
+func (panicAfterReadStore) Put(ctx context.Context, key string, r io.Reader) error {
+	var b [1]byte
+	_, _ = r.Read(b[:])
+	panic("injected put panic")
+}
+
+func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
+	before := runtime.NumGoroutine()
+	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 1, MaxTXID: 1, Timestamp: time.Now()}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("Put did not panic")
+			}
+		}()
+		_ = putLTX(context.Background(), panicAfterReadStore{}, "a", "k", info, func(yield func(uint32, []byte) error) error {
+			return yield(1, make([]byte, 4096))
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines: %d before, %d after; encoder still blocked", before, runtime.NumGoroutine())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

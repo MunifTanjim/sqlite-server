@@ -127,3 +127,20 @@ func TestManifestOfUTCMilliseconds(t *testing.T) {
 		t.Fatalf("json = %s", b)
 	}
 }
+
+func TestReadManifestsSkipsDirsWithoutManifest(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	for _, id := range []string{"c", "a"} {
+		if err := h.svc.WriteManifest(ctx, Manifest{ID: id, TenantID: "t", CreatedAt: time.UnixMilli(1000)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.store.Put(ctx, LTXKey("b", 0, 2, 2), strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := ReadManifests(ctx, h.store)
+	if err != nil || len(ms) != 2 || ms[0].ID != "a" || ms[1].ID != "c" {
+		t.Fatalf("manifests %+v, %v", ms, err)
+	}
+}

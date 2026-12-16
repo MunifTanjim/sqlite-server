@@ -357,18 +357,50 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 		return RestoreResult{}, err
 	}
 	if err := sr.swap(); err != nil {
+		// Without the swap the snapshot is not the latest state of the
+		// local file; a leftover would win the next restore.
+		key := LTXKey(id, SnapshotLevel, 1, next.TXID)
+		if derr := s.o.Store.Delete(context.WithoutCancel(ctx), key); derr != nil {
+			slog.Error("backup: delete snapshot after failed restore swap", "id", id, "key", key, "error", derr)
+		}
 		return RestoreResult{}, err
 	}
 	// The file is replaced; a cancelled or expired ctx must not leave the
 	// old state behind.
-	if err := s.o.Meta.PutBackupState(context.WithoutCancel(ctx), next); err != nil {
-		// The old state's position does not match the restored file, so
-		// the next open starts a new chain from it.
-		return RestoreResult{}, fmt.Errorf("restored, but saving backup state failed: %w", err)
+	if err := saveRestoredState(context.WithoutCancel(ctx), s.o.Meta, next); err != nil {
+		// The old state's checksum and position do not match the restored
+		// file, and the stored-TXID check starts a new chain at the next
+		// open, so the restore itself stands.
+		slog.Error("backup: restored; backup state not saved, next open starts a new chain", "id", id, "error", err)
+		return sr.result, nil
 	}
 	writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
 	slog.Info("backup: chain started by restore", "id", id, "chain", next.Chain, "txid", next.TXID)
 	return sr.result, nil
+}
+
+// putRestoredState saves the state a restore produced. A variable so tests
+// can make it fail.
+var putRestoredState = func(ctx context.Context, ms *meta.Store, st meta.BackupState) error {
+	return ms.PutBackupState(ctx, st)
+}
+
+// restoreStateAttempts is the number of tries to save the state, restoreStateRetryDelay apart.
+const (
+	restoreStateAttempts   = 3
+	restoreStateRetryDelay = 100 * time.Millisecond
+)
+
+func saveRestoredState(ctx context.Context, ms *meta.Store, st meta.BackupState) (err error) {
+	for i := 0; i < restoreStateAttempts; i++ {
+		if i > 0 {
+			time.Sleep(restoreStateRetryDelay)
+		}
+		if err = putRestoredState(ctx, ms, st); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // snapshotRestored uploads the file at path as the snapshot that starts a
@@ -386,10 +418,12 @@ func (s *Service) snapshotRestored(ctx context.Context, id, path string) (meta.B
 	}
 	txid := max(st.TXID, maxStored) + 1
 	now := s.o.Now()
+	// Strictly after the last sync and snapshot, so a restore as of either
+	// time picks the chain they belong to.
 	ts := now
 	for _, t := range []*time.Time{st.LastSyncAt, st.LastSnapshotAt} {
-		if t != nil && t.After(ts) {
-			ts = *t
+		if t != nil && t.Add(time.Millisecond).After(ts) {
+			ts = t.Add(time.Millisecond)
 		}
 	}
 	pageSize, commit, err := snapshotDims(path, path+"-wal", WALPos{})

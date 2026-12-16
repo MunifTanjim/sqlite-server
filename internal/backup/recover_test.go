@@ -52,11 +52,30 @@ func TestMetaBackupUploadsOnChange(t *testing.T) {
 		_, err := os.Stat(filepath.Join(filepath.Dir(h.metaPath), "meta-backup.tmp.db"))
 		return os.IsNotExist(err)
 	})
+	assertMetaBackupHas(t, h.store, "a")
 	if err := mb.Final(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n := cs.metaPuts.Load(); n < 3 {
 		t.Fatalf("Final did not upload: %d", n)
+	}
+}
+
+// assertMetaBackupHas downloads MetaKey, opens it and checks that it holds a
+// database row with the given id.
+func assertMetaBackupHas(t *testing.T, st Store, id string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "meta.db")
+	if err := downloadMeta(context.Background(), st, path); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := meta.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	if _, err := ms.GetDatabase(context.Background(), id); err != nil {
+		t.Fatalf("uploaded meta database has no row %q: %v", id, err)
 	}
 }
 

@@ -558,6 +558,8 @@ func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pa
 
 func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
 	pr, pw := io.Pipe()
+	// Deferred so a panic in Put also unblocks the encoder.
+	defer pr.CloseWithError(errUploadEnded)
 	encErr := make(chan error, 1)
 	go func() {
 		var err error

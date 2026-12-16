@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
 // restoreHarness opens database id, runs setup on a connection, waits for the
@@ -341,4 +342,104 @@ func TestRestoreIsLatestBackupBeforeNextOpen(t *testing.T) {
 		t.Fatalf("snapshots %d -> %d after reopening", snaps, got)
 	}
 	h.assertRestoreMatches("a", c)
+}
+
+func TestRestoreSnapshotAfterLastSync(t *testing.T) {
+	ctx := context.Background()
+	var now time.Time
+	h := newHarness(t, func(o *Options) { o.Now = func() time.Time { return now } })
+	now = time.Now()
+	h.backedUp("a", func(c engine.Conn) {
+		exec(t, c, "CREATE TABLE t (v TEXT)")
+		exec(t, c, "INSERT INTO t VALUES ('A')")
+	})
+	oldSnaps := h.keys("a", SnapshotLevel)
+
+	last := time.Now().Add(time.Hour).Truncate(time.Millisecond)
+	st := h.state("a")
+	st.LastSyncAt = &last
+	if err := h.meta.PutBackupState(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	now = last.Add(-time.Minute)
+	h.restore("a", nil)
+
+	snaps := h.keys("a", SnapshotLevel)
+	if len(snaps) != len(oldSnaps)+1 {
+		t.Fatalf("snapshots %v -> %v", oldSnaps, snaps)
+	}
+	newKey := LTXKey("a", SnapshotLevel, 1, snaps[len(snaps)-1].max)
+	info, err := readInfo(ctx, h.store, newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := last.Add(time.Millisecond); !info.Timestamp.Equal(want) {
+		t.Fatalf("snapshot timestamp = %v, want %v", info.Timestamp, want)
+	}
+	steps, err := planRestore(ctx, h.store, "a", &last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if steps[0].key == newKey {
+		t.Fatalf("restore as of %v chose the new snapshot", last)
+	}
+}
+
+func TestRestoreSwapFailureRemovesSnapshot(t *testing.T) {
+	h := newHarness(t, nil)
+	h.backedUp("a", func(c engine.Conn) {
+		exec(t, c, "CREATE TABLE t (v TEXT)")
+	})
+	before := h.keys("a", SnapshotLevel)
+	// A directory at data.db makes the rename of the staging file fail.
+	if err := os.Remove(h.dbPath("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.dbPath("a"), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Restore(context.Background(), "a", nil); err == nil {
+		t.Fatal("restore succeeded although the swap failed")
+	}
+	if got := h.keys("a", SnapshotLevel); !reflect.DeepEqual(got, before) {
+		t.Fatalf("snapshots after failed swap = %v, want %v", got, before)
+	}
+}
+
+func TestRestoreStateSaveFailureStillSucceeds(t *testing.T) {
+	h := newHarness(t, nil)
+	h.backedUp("a", func(c engine.Conn) {
+		exec(t, c, "CREATE TABLE t (v TEXT)")
+		exec(t, c, "INSERT INTO t VALUES ('A')")
+	})
+	want := dump(t, h.localConn("a"))
+	oldState := h.state("a")
+	snaps := len(h.keys("a", SnapshotLevel))
+
+	var calls int
+	setVar(t, &putRestoredState, func(ctx context.Context, ms *meta.Store, st meta.BackupState) error {
+		calls++
+		return errors.New("injected state failure")
+	})
+	exec(t, h.localConn("a"), "DELETE FROM t")
+	res, err := h.svc.Restore(context.Background(), "a", nil)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if res.TXID == 0 || calls != 3 {
+		t.Fatalf("result %+v, state save attempts %d", res, calls)
+	}
+	if got := dump(t, h.localConn("a")); !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored = %v, want %v", got, want)
+	}
+	if got := h.state("a"); got.Chain != oldState.Chain || got.TXID != oldState.TXID {
+		t.Fatalf("state changed: %+v -> %+v", oldState, got)
+	}
+
+	db := h.open("a")
+	defer h.close("a", db)
+	waitFor(t, "new chain", func() bool { return h.state("a").Chain > oldState.Chain })
+	waitFor(t, "new snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) > snaps+1 })
+	h.sync("a")
+	h.assertRestoreMatches("a", h.conn(db))
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	"gocloud.dev/blob"
 	_ "gocloud.dev/blob/azureblob"
@@ -31,6 +32,9 @@ type Store interface {
 	GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	// List returns objects whose key starts with prefix, sorted by key.
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+	// ListDirs returns the names of the immediate child directories under
+	// prefix, without the prefix or the trailing "/", sorted.
+	ListDirs(ctx context.Context, prefix string) ([]string, error)
 	Delete(ctx context.Context, key string) error
 	// DeletePrefix deletes every key under prefix. A missing prefix is not an error.
 	DeletePrefix(ctx context.Context, prefix string) error
@@ -104,6 +108,25 @@ func (s *bucketStore) List(ctx context.Context, prefix string) ([]ObjectInfo, er
 		out = append(out, ObjectInfo{Key: o.Key, Size: o.Size})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
+}
+
+func (s *bucketStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	it := s.b.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
+	for {
+		o, err := it.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if o.IsDir {
+			out = append(out, strings.TrimSuffix(strings.TrimPrefix(o.Key, prefix), "/"))
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 

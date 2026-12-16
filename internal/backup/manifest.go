@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -96,19 +95,19 @@ func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) {
 
 // ReadManifests returns the manifest of every database in st, in id order.
 func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {
-	objs, err := st.List(ctx, "dbs/")
+	ids, err := st.ListDirs(ctx, "dbs/")
 	if err != nil {
 		return nil, err
 	}
 	var out []Manifest
-	for _, o := range objs {
-		id, ok := strings.CutSuffix(strings.TrimPrefix(o.Key, "dbs/"), "/manifest.json")
-		if !ok || id == "" || strings.Contains(id, "/") {
+	for _, id := range ids {
+		key := ManifestKey(id)
+		rc, err := st.Get(ctx, key)
+		if errors.Is(err, ErrNotExist) {
 			continue
 		}
-		rc, err := st.Get(ctx, o.Key)
 		if err != nil {
-			return nil, fmt.Errorf("read manifest %s: %w", o.Key, err)
+			return nil, fmt.Errorf("read manifest %s: %w", key, err)
 		}
 		var m Manifest
 		err = json.NewDecoder(rc).Decode(&m)
@@ -117,7 +116,7 @@ func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {
 		}
 		rc.Close()
 		if err != nil {
-			return nil, fmt.Errorf("decode manifest %s: %w", o.Key, err)
+			return nil, fmt.Errorf("decode manifest %s: %w", key, err)
 		}
 		out = append(out, m)
 	}
