@@ -50,6 +50,8 @@ type runner struct {
 	cancel context.CancelFunc // cancels the loop's in-flight sync
 	stop   chan struct{}      // closed to end the loop
 	done   chan struct{}      // closed when the loop has returned
+	// onPanic runs after the loop recovers from a panic.
+	onPanic func()
 }
 
 func NewService(o Options) *Service {
@@ -89,6 +91,20 @@ func (s *Service) Start(id string, db engine.DB) {
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
+	// A panicked replicator is dropped, so Status stops reporting it as
+	// replicating, and its connections are closed. Stop then has nothing
+	// to do.
+	ru.onPanic = func() {
+		s.mu.Lock()
+		if s.reps[id] == ru {
+			delete(s.reps, id)
+		}
+		s.mu.Unlock()
+		ru.rep.mu.Lock()
+		ru.rep.closed = true
+		ru.rep.closeConns()
+		ru.rep.mu.Unlock()
+	}
 	s.mu.Lock()
 	s.reps[id] = ru
 	s.mu.Unlock()
@@ -100,6 +116,7 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 	defer func() {
 		if p := recover(); p != nil {
 			slog.Error("backup: replicator panicked; replication stopped", "id", ru.rep.id, "panic", p, "stack", string(debug.Stack()))
+			ru.onPanic()
 		}
 	}()
 	t := time.NewTicker(interval)

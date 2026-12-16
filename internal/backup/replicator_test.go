@@ -961,3 +961,17 @@ func TestStaleStateStartsNewChain(t *testing.T) {
 		})
 	}
 }
+
+type panicStore struct{ Store }
+
+func (panicStore) Put(context.Context, string, io.Reader) error { panic("injected put panic") }
+
+func TestLoopPanicStopsReplicating(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.Store = panicStore{o.Store} })
+	db := h.open("a")
+	defer h.close("a", db)
+	waitFor(t, "replication to stop", func() bool {
+		st, err := h.svc.Status(context.Background(), "a")
+		return err == nil && !st.Replicating
+	})
+}
