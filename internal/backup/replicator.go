@@ -509,7 +509,11 @@ func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID ui
 // maxStoredTXID returns the highest txid of any LTX file stored for the
 // database, at any level.
 func (r *walReplicator) maxStoredTXID(ctx context.Context) (uint64, error) {
-	objs, err := r.store.List(ctx, DBRoot(r.id)+"/ltx/")
+	return maxStoredTXID(ctx, r.store, r.id)
+}
+
+func maxStoredTXID(ctx context.Context, st Store, id string) (uint64, error) {
+	objs, err := st.List(ctx, DBRoot(id)+"/ltx/")
 	if err != nil {
 		return 0, fmt.Errorf("list backup files: %w", err)
 	}
@@ -527,6 +531,10 @@ var errUploadEnded = errors.New("backup: upload ended")
 // putLTX streams an LTX file to the store. An encoding error aborts the Put,
 // so no partial file is stored.
 func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
+	return putLTX(ctx, r.store, r.id, key, info, pages)
+}
+
+func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
 	pr, pw := io.Pipe()
 	encErr := make(chan error, 1)
 	go func() {
@@ -534,14 +542,14 @@ func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pa
 		defer func() {
 			if p := recover(); p != nil {
 				err = fmt.Errorf("backup: encoding %s panicked: %v", key, p)
-				slog.Error("backup: encoder panicked", "id", r.id, "key", key, "panic", p, "stack", string(debug.Stack()))
+				slog.Error("backup: encoder panicked", "id", id, "key", key, "panic", p, "stack", string(debug.Stack()))
 			}
 			pw.CloseWithError(err)
 			encErr <- err
 		}()
 		err = EncodeLTX(pw, info, pages)
 	}()
-	err := r.store.Put(ctx, key, pr)
+	err := st.Put(ctx, key, pr)
 	pr.CloseWithError(errUploadEnded)
 	e := <-encErr
 	if e != nil && !errors.Is(e, errUploadEnded) {

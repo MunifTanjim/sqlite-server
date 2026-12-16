@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -153,59 +154,87 @@ func planRestore(ctx context.Context, st Store, id string, at *time.Time) ([]res
 // integrity with eng, then replaces data.db. The caller must keep the
 // database closed.
 func RestoreDB(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time) (RestoreResult, error) {
-	steps, err := planRestore(ctx, st, id, at)
+	sr, err := stageRestore(ctx, st, eng, dataDir, id, at)
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	if err := sr.swap(); err != nil {
+		return RestoreResult{}, err
+	}
+	return sr.result, nil
+}
+
+// stagedRestore is a restored file, checked and ready to replace data.db.
+type stagedRestore struct {
+	dir, staging string
+	result       RestoreResult
+}
+
+// stageRestore writes the backup of id as of at to a staging file next to
+// data.db and checks its integrity.
+func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time) (*stagedRestore, error) {
+	steps, err := planRestore(ctx, st, id, at)
+	if err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(dataDir, "dbs", id)
 	if err := mkdirAllSync(dir); err != nil {
-		return RestoreResult{}, err
+		return nil, err
 	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return RestoreResult{}, err
+		return nil, err
 	}
-	staging := filepath.Join(dir, "restore-"+hex.EncodeToString(rnd[:])+".db")
+	sr := &stagedRestore{dir: dir, staging: filepath.Join(dir, "restore-"+hex.EncodeToString(rnd[:])+".db")}
 	ok := false
 	defer func() {
 		if !ok {
-			removeDBFiles(staging)
+			sr.discard()
 		}
 	}()
 
-	if err := downloadRestore(ctx, st, steps, staging); err != nil {
-		return RestoreResult{}, err
+	if err := downloadRestore(ctx, st, steps, sr.staging); err != nil {
+		return nil, err
 	}
-	if err := checkIntegrity(ctx, eng, staging); err != nil {
-		return RestoreResult{}, err
+	if err := checkIntegrity(ctx, eng, sr.staging); err != nil {
+		return nil, err
 	}
 	// Opening and closing the staging file may leave WAL files; the swap
 	// takes only the main file.
 	for _, sfx := range []string{"-wal", "-shm"} {
-		if err := os.Remove(staging + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return RestoreResult{}, err
+		if err := os.Remove(sr.staging + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
-	target := filepath.Join(dir, "data.db")
+	last := steps[len(steps)-1].info
+	sr.result = RestoreResult{TXID: last.MaxTXID, Timestamp: last.Timestamp}
+	ok = true
+	return sr, nil
+}
+
+func (sr *stagedRestore) discard() { removeDBFiles(sr.staging) }
+
+// swap replaces data.db with the staging file. On failure before the rename
+// the staging file is removed.
+func (sr *stagedRestore) swap() error {
+	target := filepath.Join(sr.dir, "data.db")
 	for _, sfx := range []string{"-wal", "-shm"} {
 		if err := os.Remove(target + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return RestoreResult{}, err
+			sr.discard()
+			return err
 		}
 	}
 	// Make the removals durable first: if only the rename survived a crash,
 	// SQLite would replay the old WAL onto the restored file.
-	if err := syncDir(dir); err != nil {
-		return RestoreResult{}, err
+	if err := syncDir(sr.dir); err != nil {
+		sr.discard()
+		return err
 	}
-	if err := os.Rename(staging, target); err != nil {
-		return RestoreResult{}, err
+	if err := os.Rename(sr.staging, target); err != nil {
+		sr.discard()
+		return err
 	}
-	ok = true
-	if err := syncDir(dir); err != nil {
-		return RestoreResult{}, err
-	}
-	last := steps[len(steps)-1].info
-	return RestoreResult{TXID: last.MaxTXID, Timestamp: last.Timestamp}, nil
+	return syncDir(sr.dir)
 }
 
 func removeDBFiles(path string) {
@@ -311,17 +340,89 @@ func syncDir(dir string) error {
 }
 
 // Restore replaces database id's local file with its backup as of at (the
-// newest state when nil), then starts a new backup chain. The caller must
-// hold Manager.Exclusive so the database stays closed.
+// newest state when nil) and starts a new backup chain with a snapshot of the
+// restored file, so the restored state is the latest backup when Restore
+// returns. The caller must hold Manager.Exclusive so the database stays
+// closed.
 func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (RestoreResult, error) {
-	res, err := RestoreDB(ctx, s.o.Store, s.o.Engine, s.o.DataDir, id, at)
+	sr, err := stageRestore(ctx, s.o.Store, s.o.Engine, s.o.DataDir, id, at)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := ResetBackupState(ctx, s.o.Meta, id, s.o.Now()); err != nil {
+	// The snapshot is uploaded before the swap, so a failed upload leaves
+	// the local file as it was.
+	next, err := s.snapshotRestored(ctx, id, sr.staging)
+	if err != nil {
+		sr.discard()
 		return RestoreResult{}, err
 	}
-	return res, nil
+	if err := sr.swap(); err != nil {
+		return RestoreResult{}, err
+	}
+	if err := s.o.Meta.PutBackupState(ctx, next); err != nil {
+		// The old state's position does not match the restored file, so
+		// the next open starts a new chain from it.
+		return RestoreResult{}, fmt.Errorf("restored, but saving backup state failed: %w", err)
+	}
+	writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
+	slog.Info("backup: chain started by restore", "id", id, "chain", next.Chain, "txid", next.TXID)
+	return sr.result, nil
+}
+
+// snapshotRestored uploads the file at path as the snapshot that starts a
+// new chain, above every stored txid, and returns the state to save once the
+// file is data.db. The state records the file's checksum as a clean stop, so
+// the next open resumes the new chain without another snapshot.
+func (s *Service) snapshotRestored(ctx context.Context, id, path string) (meta.BackupState, error) {
+	st, err := s.o.Meta.GetBackupState(ctx, id)
+	if err != nil {
+		return st, fmt.Errorf("read backup state: %w", err)
+	}
+	maxStored, err := maxStoredTXID(ctx, s.o.Store, id)
+	if err != nil {
+		return st, err
+	}
+	txid := max(st.TXID, maxStored) + 1
+	now := s.o.Now()
+	ts := now
+	for _, t := range []*time.Time{st.LastSyncAt, st.LastSnapshotAt} {
+		if t != nil && t.After(ts) {
+			ts = *t
+		}
+	}
+	pageSize, commit, err := snapshotDims(path, path+"-wal", WALPos{})
+	if err != nil {
+		return st, err
+	}
+	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: txid, Timestamp: ts}
+	err = putLTX(ctx, s.o.Store, id, LTXKey(id, SnapshotLevel, 1, txid), info, func(yield func(uint32, []byte) error) error {
+		ps, c, err := ReadSnapshot(path, path+"-wal", WALPos{}, yield)
+		if err != nil {
+			return err
+		}
+		if ps != pageSize || c != commit {
+			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
+		}
+		return nil
+	})
+	if err != nil {
+		return st, fmt.Errorf("upload snapshot of the restored database: %w", err)
+	}
+	sum, err := fileCRC64(path)
+	if err != nil {
+		return st, err
+	}
+	next := st
+	next.DatabaseID = id
+	next.Chain++
+	next.TXID = txid
+	setPos(&next, WALPos{})
+	next.Sealed = false
+	next.CleanChecksum = &sum
+	next.LastSyncAt = &ts
+	next.LastSnapshotAt = &ts
+	next.UpdatedAt = now
+	return next, nil
 }
 
 // ResetBackupState starts a new chain for id after its file was replaced by a

@@ -59,8 +59,11 @@ func TestRestoreLatest(t *testing.T) {
 		t.Fatalf("restored rows differ: %v vs %v", got, want)
 	}
 	after := h.state("a")
-	if after.Chain != before.Chain+1 || after.WALOffset != 0 || after.CleanChecksum != nil || after.TXID != before.TXID {
+	if after.Chain != before.Chain+1 || after.WALOffset != 0 || after.CleanChecksum == nil || after.TXID <= before.TXID {
 		t.Fatalf("state before %+v, after %+v", before, after)
+	}
+	if snaps := h.keys("a", SnapshotLevel); snaps[len(snaps)-1].max != after.TXID {
+		t.Fatalf("snapshots %+v, state txid %d", snaps, after.TXID)
 	}
 	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(h.dbPath("a")), "restore-*"))
 	if len(matches) != 0 {
@@ -81,6 +84,8 @@ func TestRestorePointInTime(t *testing.T) {
 	exec(t, c, "INSERT INTO t VALUES ('B')")
 	h.sync("a")
 	h.close("a", db)
+	t2 := time.Now()
+	time.Sleep(20 * time.Millisecond)
 
 	res := h.restore("a", &t1)
 	if res.Timestamp.After(t1) {
@@ -91,9 +96,10 @@ func TestRestorePointInTime(t *testing.T) {
 		t.Fatalf("rows at t1 = %v", got)
 	}
 
-	h.restore("a", nil)
+	// The state before the restore stays reachable by time.
+	h.restore("a", &t2)
 	if got := dump(t, h.localConn("a"))["t"]; len(got) != 2 {
-		t.Fatalf("latest rows = %v", got)
+		t.Fatalf("rows at t2 = %v", got)
 	}
 }
 
@@ -277,4 +283,62 @@ func TestPlanChainBoundaries(t *testing.T) {
 	at = ts(5).Add(500 * time.Millisecond)
 	check("between t5 and t6", &at, want(1, 2, 3, 4, 5, 6))
 	check("latest", nil, want(7, 8, 9))
+}
+
+// restoredCopy restores id's backup as of at into a fresh data directory and
+// returns its rows.
+func (h *harness) restoredCopy(id string, at *time.Time) map[string][][]engine.Value {
+	h.t.Helper()
+	dir := h.t.TempDir()
+	if _, err := RestoreDB(context.Background(), h.store, h.eng, dir, id, at); err != nil {
+		h.t.Fatalf("restore copy: %v", err)
+	}
+	return dump(h.t, openRestored(h.t, h.eng, filepath.Join(dir, "dbs", id, "data.db")))
+}
+
+func TestRestoreIsLatestBackupBeforeNextOpen(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (v TEXT)")
+	exec(t, c, "INSERT INTO t VALUES ('A')")
+	h.sync("a")
+	t1 := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	exec(t, c, "INSERT INTO t VALUES ('B')")
+	h.sync("a")
+	c.Close()
+	h.close("a", db)
+
+	h.restore("a", &t1)
+	want := dump(t, h.localConn("a"))
+	if got := want["t"]; len(got) != 1 || got[0][0].Text != "A" {
+		t.Fatalf("rows at t1 = %v", got)
+	}
+
+	// No open in between: the bucket's latest state is the restored one.
+	if got := h.restoredCopy("a", nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("latest backup after restore = %v, want %v", got, want)
+	}
+	now := time.Now()
+	if got := h.restoredCopy("a", &now); !reflect.DeepEqual(got, want) {
+		t.Fatalf("backup as of now after restore = %v, want %v", got, want)
+	}
+	h.restore("a", nil)
+	if got := dump(t, h.localConn("a")); !reflect.DeepEqual(got, want) {
+		t.Fatalf("restore to latest after restore = %v, want %v", got, want)
+	}
+
+	// The next open resumes the restored chain without another snapshot.
+	snaps := len(h.keys("a", SnapshotLevel))
+	db = h.open("a")
+	defer h.close("a", db)
+	c = h.conn(db)
+	exec(t, c, "INSERT INTO t VALUES ('C')")
+	h.sync("a")
+	if got := len(h.keys("a", SnapshotLevel)); got != snaps {
+		t.Fatalf("snapshots %d -> %d after reopening", snaps, got)
+	}
+	h.assertRestoreMatches("a", c)
 }

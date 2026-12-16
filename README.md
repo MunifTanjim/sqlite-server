@@ -188,7 +188,9 @@ state as of that time. The time must not be in the future or older than
 
 Point-in-time granularity is one second: the restore uses the last sync at or
 before the timestamp, and the server syncs every `--backup-sync-interval`
-(1 s by default). A restore starts a new backup chain with a fresh snapshot.
+(1 s by default). A restore starts a new backup chain with a fresh snapshot,
+uploaded before the response, so the restored state is the latest backup as
+soon as the restore returns. Earlier states stay reachable by timestamp.
 
 ### Undelete and purge
 
