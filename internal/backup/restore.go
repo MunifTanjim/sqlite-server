@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
 var (
@@ -317,18 +318,27 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	st, err := s.o.Meta.GetBackupState(ctx, id)
+	if err := ResetBackupState(ctx, s.o.Meta, id, s.o.Now()); err != nil {
+		return RestoreResult{}, err
+	}
+	return res, nil
+}
+
+// ResetBackupState starts a new chain for id after its file was replaced by a
+// restore: the next open takes a snapshot.
+func ResetBackupState(ctx context.Context, ms *meta.Store, id string, now time.Time) error {
+	st, err := ms.GetBackupState(ctx, id)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("restored, but reading backup state failed: %w", err)
+		return fmt.Errorf("restored, but reading backup state failed: %w", err)
 	}
 	st.DatabaseID = id
 	st.Chain++
 	st.WALSalt1, st.WALSalt2, st.WALCksum1, st.WALCksum2, st.WALOffset = 0, 0, 0, 0, 0
 	st.Sealed = false
 	st.CleanChecksum = nil
-	st.UpdatedAt = s.o.Now()
-	if err := s.o.Meta.PutBackupState(ctx, st); err != nil {
-		return RestoreResult{}, fmt.Errorf("restored, but resetting backup state failed: %w", err)
+	st.UpdatedAt = now
+	if err := ms.PutBackupState(ctx, st); err != nil {
+		return fmt.Errorf("restored, but resetting backup state failed: %w", err)
 	}
-	return res, nil
+	return nil
 }

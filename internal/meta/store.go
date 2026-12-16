@@ -21,6 +21,7 @@ type Database struct {
 	ID, TenantID string
 	CreatedAt    time.Time
 	DeletedAt    *time.Time
+	PurgedAt     *time.Time
 	MaxSizeBytes int64
 
 	RowsReadQuota, RowsWrittenQuota, StorageBytes int64
@@ -96,19 +97,20 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	return err
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
 	var created int64
-	var deleted, sampled sql.NullInt64
+	var deleted, sampled, purged sql.NullInt64
 	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
-		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled); err != nil {
+		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged); err != nil {
 		return Database{}, err
 	}
 	d.CreatedAt = toTime(created)
 	d.DeletedAt = toTimePtr(deleted)
 	d.StorageSampledAt = toTimePtr(sampled)
+	d.PurgedAt = toTimePtr(purged)
 	return d, nil
 }
 
@@ -271,4 +273,47 @@ func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
 func (s *Store) RevokeToken(ctx context.Context, jti string, now time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
 	return requireAffected(res, err)
+}
+
+// ListAllDatabases returns every database row, deleted and purged ones
+// included, in id order.
+func (s *Store) ListAllDatabases(ctx context.Context) ([]Database, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+dbCols+` FROM databases ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Database
+	for rows.Next() {
+		d, err := scanDatabase(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// InsertRecovered inserts d with its limits unless a row with its id exists.
+// It reports whether it inserted.
+func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
+	if !ValidID(d.ID) {
+		return false, ErrInvalidID
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// SnapshotTo writes a consistent copy of the store to path with VACUUM INTO.
+// path must not exist.
+func (s *Store) SnapshotTo(ctx context.Context, path string) error {
+	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, path)
+	return err
 }

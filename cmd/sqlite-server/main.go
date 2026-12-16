@@ -31,8 +31,10 @@ func run(args []string) error {
 		return serve(args)
 	case "token-key":
 		return tokenKey(args)
+	case "recover":
+		return recoverNode(args)
 	default:
-		return fmt.Errorf("unknown command %q (want serve or token-key)", cmd)
+		return fmt.Errorf("unknown command %q (want serve, token-key or recover)", cmd)
 	}
 }
 

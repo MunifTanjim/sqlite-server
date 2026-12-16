@@ -136,6 +136,86 @@ and 1 on SQLite, and an index lookup counts 1 read on Turso and 2 on SQLite.
 The SQLite counts match D1's published rules. Quotas and billing numbers
 therefore differ between engines for the same workload.
 
+## Backups and restore
+
+Backups are off unless `--backup-url` is set. With the sqlite engine, the
+server then ships every database's changes to a bucket continuously. With
+`--engine turso` backups are disabled and the server logs a warning.
+
+Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP_URL`):
+
+- `--backup-url`: bucket URL: `file://`, `s3://`, `gs://` or `azblob://`. Empty
+  (the default) disables backups.
+- `--backup-sync-interval` (default `1s`): how often new changes are uploaded.
+- `--backup-snapshot-interval` (default `24h`): how often a full snapshot is taken.
+- `--backup-retention` (default `168h`): how far back point-in-time restore
+  reaches. It must be at least `--backup-snapshot-interval`.
+- `--deleted-retention` (default `168h`): how long a deleted database and its
+  backups are kept before they are purged.
+
+### Layout
+
+Each database is backed up under `dbs/<id>/` in the bucket, in the LTX format
+that Litestream v0.5 uses:
+
+- `dbs/<id>/ltx/0/`: one file per sync.
+- `dbs/<id>/ltx/1/`: hourly compactions. They only make restores faster.
+- `dbs/<id>/ltx/9/`: full snapshots.
+- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time.
+
+The meta database is uploaded to `meta/meta.db` about once a minute when it
+changed, and once more at shutdown.
+
+Litestream can restore a database straight from the bucket:
+
+```sh
+litestream restore -o out <url>/dbs/<id>
+```
+
+### Status
+
+`GET /v1/databases/{id}/backup` returns `enabled`, `replicating`, `chain`,
+`txid`, `last_sync_at`, `last_snapshot_at`, `last_error` and `last_error_at`.
+With backups disabled it returns `{"enabled": false}`.
+
+### Restore
+
+`POST /v1/databases/{id}/restore` replaces the database with its backup. Open
+streams are closed and requests get HTTP 503 until it finishes. With no body it
+restores the latest state. With `{"timestamp": "<RFC 3339>"}` it restores the
+state as of that time. The time must not be in the future or older than
+`--backup-retention`. The response has `txid` and `restored_to`.
+
+Point-in-time granularity is one second: the restore uses the last sync at or
+before the timestamp, and the server syncs every `--backup-sync-interval`
+(1 s by default). A restore starts a new backup chain with a fresh snapshot.
+
+### Undelete and purge
+
+`DELETE /v1/databases/{id}` marks a database deleted. Until
+`--deleted-retention` has passed, `POST /v1/databases/{id}/undelete` brings it
+back. Hourly, the server purges databases deleted longer ago than that: it
+removes their files and backups, and the id cannot be reused.
+
+### Recovering a node
+
+If the node and its disk are lost, rebuild an empty data directory from the
+bucket:
+
+```sh
+sqlite-server recover --backup-url URL --data-dir DIR [--engine-lib PATH] [--deleted-retention 168h]
+```
+
+It refuses to run if `DIR/meta.db` exists. It downloads the meta database, adds
+databases that only have a manifest (created after the last meta upload), and
+restores the latest backup of every database that is live or was deleted within
+`--deleted-retention`. It prints the restored and skipped ids and exits 0, or
+exits 1 on error. Purged databases, databases deleted outside the window and
+databases without a backup are skipped. Start `serve` on the directory
+afterwards; each recovered database starts a new backup chain when first
+opened. Anything written after the last upload is lost, at most about one
+second per database and about one minute of meta changes.
+
 ## Development
 
 Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.

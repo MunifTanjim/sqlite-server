@@ -45,12 +45,13 @@ func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
 }
 
 type harness struct {
-	t       *testing.T
-	eng     engine.Engine
-	dataDir string
-	store   *failStore
-	meta    *meta.Store
-	svc     *Service
+	t        *testing.T
+	eng      engine.Engine
+	dataDir  string
+	metaPath string
+	store    *failStore
+	meta     *meta.Store
+	svc      *Service
 }
 
 func setVar[T any](t *testing.T, p *T, v T) {
@@ -70,12 +71,13 @@ func newHarness(t *testing.T, opt func(*Options)) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	ms, err := meta.Open(filepath.Join(dir, "meta.db"))
+	metaPath := filepath.Join(dir, "meta.db")
+	ms, err := meta.Open(metaPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ms.Close() })
-	h := &harness{t: t, eng: eng, dataDir: filepath.Join(dir, "data"), store: &failStore{Store: st}, meta: ms}
+	h := &harness{t: t, eng: eng, dataDir: filepath.Join(dir, "data"), metaPath: metaPath, store: &failStore{Store: st}, meta: ms}
 	o := Options{
 		Store: h.store, Meta: ms, Engine: eng, DataDir: h.dataDir,
 		SyncInterval: 10 * time.Millisecond, SnapshotInterval: time.Hour, Retention: time.Hour,

@@ -53,6 +53,7 @@ type Server struct {
 	// backups and backupStore are nil when backups are disabled.
 	backups     *backup.Service
 	backupStore backup.Store
+	metaBackup  *backup.MetaBackup
 
 	sinkCloser io.Closer
 	bgCancel   context.CancelFunc
@@ -108,6 +109,7 @@ func New(cfg config.Config) (*Server, error) {
 	}
 	var backups *backup.Service
 	var backupStore backup.Store
+	var metaBackup *backup.MetaBackup
 	switch {
 	case cfg.BackupURL == "":
 	case cfg.Engine == string(capi.ProfileTurso):
@@ -128,6 +130,11 @@ func New(cfg config.Config) (*Server, error) {
 			SnapshotInterval: cfg.BackupSnapshotInterval,
 			Retention:        cfg.BackupRetention,
 		})
+		metaBackup = &backup.MetaBackup{
+			Store:    backupStore,
+			Meta:     store,
+			MetaPath: filepath.Join(cfg.DataDir, "meta.db"),
+		}
 	}
 	// The manager is built before the sampler; OnClose reads s.sampler, which
 	// is set below before any database can open.
@@ -167,6 +174,7 @@ func New(cfg config.Config) (*Server, error) {
 		sinkCloser:  sinkCloser,
 		backups:     backups,
 		backupStore: backupStore,
+		metaBackup:  metaBackup,
 	}
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
@@ -453,6 +461,10 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.bgCancel = bgCancel
 	s.bg.Add(3)
+	if s.metaBackup != nil {
+		s.bg.Add(1)
+		go func() { defer s.bg.Done(); s.metaBackup.Run(bgCtx) }()
+	}
 	go func() { defer s.bg.Done(); s.meter.Run(bgCtx) }()
 	go func() { defer s.bg.Done(); s.sampler.Run(bgCtx, s.manager.OpenIDs) }()
 	go func() { defer s.bg.Done(); s.runPurge(bgCtx) }()
@@ -519,9 +531,6 @@ func (s *Server) doCloseResources() error {
 		if err := s.backups.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
 		}
-		if err := s.backupStore.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("server: close backup store: %w", err))
-		}
 	}
 	fctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()
@@ -533,8 +542,20 @@ func (s *Server) doCloseResources() error {
 			errs = append(errs, fmt.Errorf("server: close usage sink: %w", err))
 		}
 	}
+	if s.metaBackup != nil {
+		// Everything that writes to the meta store has stopped, so this
+		// upload holds the final state.
+		if err := s.metaBackup.Final(fctx); err != nil {
+			errs = append(errs, fmt.Errorf("server: final meta backup: %w", err))
+		}
+	}
 	if err := s.store.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("server: close store: %w", err))
+	}
+	if s.backupStore != nil {
+		if err := s.backupStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("server: close backup store: %w", err))
+		}
 	}
 	return errors.Join(errs...)
 }
