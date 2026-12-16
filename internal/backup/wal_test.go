@@ -429,3 +429,32 @@ func TestReadPagesFailsAfterRestart(t *testing.T) {
 		t.Fatal("ReadPages succeeded on a restarted WAL")
 	}
 }
+
+// shrinkInOneTx makes a transaction whose spilled pages lie past its final
+// database size: with a tiny cache, inserted pages spill to the WAL before
+// the commit, and auto_vacuum=FULL truncates the file at the commit.
+func shrinkInOneTx(t *testing.T, c engine.Conn) {
+	t.Helper()
+	exec(t, c, "PRAGMA auto_vacuum = FULL")
+	exec(t, c, "VACUUM")
+	exec(t, c, "PRAGMA cache_size = 10")
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+	exec(t, c, "BEGIN")
+	exec(t, c, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO t (v) SELECT randomblob(3000) FROM n")
+	exec(t, c, "DELETE FROM t")
+	exec(t, c, "COMMIT")
+}
+
+func TestReadWALDropsSpilledPagesPastCommit(t *testing.T) {
+	_, walPath, c := walFixture(t)
+	shrinkInOneTx(t, c)
+	b, err := ReadWAL(walPath, WALPos{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pg := range b.Frames {
+		if pg > b.Commit {
+			t.Fatalf("page %d beyond commit %d", pg, b.Commit)
+		}
+	}
+}

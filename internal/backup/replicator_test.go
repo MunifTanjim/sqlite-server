@@ -798,3 +798,15 @@ func TestSyncStreamsWALBacklog(t *testing.T) {
 	}
 	h.assertRestoreMatches("a", c)
 }
+
+func TestSyncAfterTransactionShrinksDatabase(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	shrinkInOneTx(t, c)
+	exec(t, c, "INSERT INTO t (v) VALUES (x'01')")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}

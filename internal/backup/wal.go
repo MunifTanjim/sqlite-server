@@ -229,25 +229,30 @@ func ReadWAL(path string, from WALPos) (WALBatch, error) {
 		return batch, nil
 	}
 	pending := map[uint32]int64{}
+	// maxPg bounds the highest page in batch.Frames, so pruning costs
+	// nothing unless a commit shrinks the database.
+	var maxPg uint32
 	r := bufio.NewReaderSize(io.NewSectionReader(f, off, size-off), int(min(1<<20, size-off)))
 	err = scanFrames(r, h, off, c1, c2, 0, func(fr walFrame) error {
 		pending[fr.pgno] = fr.offset
 		if fr.commit == 0 {
 			return nil
 		}
-		// A commit that shrinks the database leaves earlier pages past its
-		// end. Earlier pages are at most the previous commit's size.
-		if batch.Commit != 0 && fr.commit < batch.Commit {
+		for pg, off := range pending {
+			batch.Frames[pg] = off
+			maxPg = max(maxPg, pg)
+		}
+		clear(pending)
+		// A commit that shrinks the database leaves pages past its end,
+		// from earlier commits or spilled by the same transaction.
+		if maxPg > fr.commit {
 			for pg := range batch.Frames {
 				if pg > fr.commit {
 					delete(batch.Frames, pg)
 				}
 			}
+			maxPg = fr.commit
 		}
-		for pg, off := range pending {
-			batch.Frames[pg] = off
-		}
-		clear(pending)
 		batch.Commit = fr.commit
 		batch.End = WALPos{
 			Salt1: h.salt1, Salt2: h.salt2,
