@@ -89,6 +89,10 @@ type OpenOptions struct {
 	MaxPageCount uint32
 	// BusyTimeout is how long a connection waits on a lock; 0 means 5000 ms.
 	BusyTimeout time.Duration
+	// ManualCheckpoint disables automatic WAL checkpoints on every connection
+	// (wal_autocheckpoint=0) and caps the WAL file left after a manual
+	// checkpoint (journal_size_limit=64 MiB). The caller checkpoints.
+	ManualCheckpoint bool
 }
 
 type Engine interface {

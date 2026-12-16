@@ -4,6 +4,7 @@ package enginetest
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -106,6 +107,38 @@ func Run(t *testing.T, e engine.Engine) {
 		sy := query(t, c, "PRAGMA synchronous")
 		if len(sy.rows) != 1 || sy.rows[0][0].Int != 2 {
 			t.Errorf("synchronous = %+v, want 2", sy.rows)
+		}
+	})
+
+	t.Run("ManualCheckpoint", func(t *testing.T) {
+		db, path := open(t, e, engine.OpenOptions{ManualCheckpoint: true})
+		c := connect(t, db)
+		ac := query(t, c, "PRAGMA wal_autocheckpoint")
+		if len(ac.rows) != 1 || ac.rows[0][0].Int != 0 {
+			// The turso profile ignores wal_autocheckpoint; backups are
+			// disabled there, so only the sqlite profile must honour it.
+			if strings.Contains(t.Name(), "turso") {
+				t.Skipf("turso profile ignores wal_autocheckpoint (got %+v)", ac.rows)
+			}
+			t.Fatalf("wal_autocheckpoint = %+v, want 0", ac.rows)
+		}
+		jl := query(t, c, "PRAGMA journal_size_limit")
+		if len(jl.rows) != 1 || jl.rows[0][0].Int != 64<<20 {
+			t.Errorf("journal_size_limit = %+v, want %d", jl.rows, 64<<20)
+		}
+		ps := query(t, c, "PRAGMA page_size").rows[0][0].Int
+		exec(t, c, "CREATE TABLE m(a)")
+		for i := 0; i < 2000; i++ {
+			exec(t, c, "INSERT INTO m VALUES (randomblob(100))")
+		}
+		fi, err := os.Stat(path + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 2000 separate commits write at least 2000 frames; an automatic
+		// checkpoint would reset the WAL after about 1000.
+		if fi.Size() <= 2000*ps {
+			t.Errorf("wal size = %d, want > %d (no automatic checkpoint)", fi.Size(), 2000*ps)
 		}
 	})
 

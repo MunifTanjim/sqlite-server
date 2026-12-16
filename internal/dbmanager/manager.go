@@ -19,6 +19,8 @@ import (
 var (
 	ErrClosed   = errors.New("database manager closed")
 	ErrReleased = errors.New("database handle released")
+	// ErrUnavailable is returned by Acquire while Exclusive holds the id.
+	ErrUnavailable = errors.New("database temporarily unavailable")
 )
 
 const (
@@ -34,6 +36,14 @@ type Options struct {
 	// databases are never closed, so the limit can be exceeded if all open
 	// databases are in use. Default 10000.
 	MaxOpen int
+	// OnOpen, if set, is called once after each successful open, outside the
+	// manager lock, before the opening Acquire returns. Other Acquires of the
+	// same id wait for it.
+	OnOpen func(id string, db engine.DB)
+	// BeforeClose, if set, is called once for each database before its engine
+	// handle closes, outside the manager lock. No Handle references the
+	// database at that point. A new Acquire of the same id waits for it.
+	BeforeClose func(id string, db engine.DB)
 	// OnClose, if set, is called once for each database after its engine
 	// handle closes. It runs outside the manager lock, so it may call
 	// Manager methods. A new Acquire of the same id waits for it to return.
@@ -57,15 +67,18 @@ type entry struct {
 // a DB is closed only when no Handle references it, so engine.DB.Connect is
 // never called on a closed DB.
 type Manager struct {
-	eng     engine.Engine
-	dataDir string
-	idleTO  time.Duration
-	maxOpen int
-	onClose func(id string)
+	eng         engine.Engine
+	dataDir     string
+	idleTO      time.Duration
+	maxOpen     int
+	onClose     func(id string)
+	onOpen      func(id string, db engine.DB)
+	beforeClose func(id string, db engine.DB)
 
 	mu      sync.Mutex
 	entries map[string]*entry
-	idle    *list.List // unreferenced entries; front is most recently used
+	blocked map[string]bool // ids held by Exclusive; Acquire fails for them
+	idle    *list.List      // unreferenced entries; front is most recently used
 	closed  bool
 
 	stop chan struct{}
@@ -80,15 +93,18 @@ func New(e engine.Engine, dataDir string, o Options) *Manager {
 		o.MaxOpen = defaultMaxOpen
 	}
 	m := &Manager{
-		eng:     e,
-		dataDir: dataDir,
-		idleTO:  o.IdleTimeout,
-		maxOpen: o.MaxOpen,
-		onClose: o.OnClose,
-		entries: map[string]*entry{},
-		idle:    list.New(),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		eng:         e,
+		dataDir:     dataDir,
+		idleTO:      o.IdleTimeout,
+		maxOpen:     o.MaxOpen,
+		onClose:     o.OnClose,
+		onOpen:      o.OnOpen,
+		beforeClose: o.BeforeClose,
+		entries:     map[string]*entry{},
+		blocked:     map[string]bool{},
+		idle:        list.New(),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	go m.janitor()
 	return m
@@ -118,6 +134,10 @@ func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOption
 		if m.closed {
 			m.mu.Unlock()
 			return nil, ErrClosed
+		}
+		if m.blocked[id] {
+			m.mu.Unlock()
+			return nil, ErrUnavailable
 		}
 		e := m.entries[id]
 		if e == nil {
@@ -166,6 +186,11 @@ func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOption
 	m.finishAll(evicted)
 
 	db, err := m.open(id, opts)
+	if err == nil && m.onOpen != nil {
+		// Runs before ready is closed, so concurrent Acquires of this id and
+		// the final release (hence BeforeClose) are ordered after it.
+		m.onOpen(id, db)
+	}
 
 	m.mu.Lock()
 	e.err = err
@@ -212,6 +237,9 @@ func (m *Manager) detachLocked(e *entry) pendingClose {
 // finish closes the engine DB outside the lock, then forgets the entry.
 func (m *Manager) finish(p pendingClose) {
 	if p.db != nil {
+		if m.beforeClose != nil {
+			m.beforeClose(p.e.id, p.db)
+		}
 		if err := p.db.Close(); err != nil {
 			slog.Error("close database", "id", p.e.id, "error", err)
 		}
@@ -323,6 +351,68 @@ func (m *Manager) Remove(id string) error {
 	m.mu.Unlock()
 	m.finish(p)
 	return nil
+}
+
+// Exclusive closes database id, keeps it closed while fn runs, then lets it
+// be opened again. Acquire of id returns ErrUnavailable until Exclusive
+// returns. Exclusive waits for outstanding handles to be released and for the
+// close (including BeforeClose and OnClose) to finish; if ctx ends first, it
+// lifts the block and returns ctx.Err() without running fn. A concurrent
+// Exclusive on the same id returns ErrUnavailable.
+func (m *Manager) Exclusive(ctx context.Context, id string, fn func() error) error {
+	if !meta.ValidID(id) {
+		return meta.ErrInvalidID
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrClosed
+	}
+	if m.blocked[id] {
+		m.mu.Unlock()
+		return ErrUnavailable
+	}
+	m.blocked[id] = true
+	unblock := func() {
+		m.mu.Lock()
+		delete(m.blocked, id)
+		m.mu.Unlock()
+	}
+	var closed chan struct{}
+	var pending *pendingClose
+	if e := m.entries[id]; e != nil {
+		closed = e.closed
+		if !e.closing {
+			e.removed = true
+			if e.refs == 0 {
+				p := m.detachLocked(e)
+				pending = &p
+			}
+		}
+	}
+	m.mu.Unlock()
+	if pending != nil {
+		m.finish(*pending)
+	}
+	if closed != nil {
+		select {
+		case <-closed:
+		case <-ctx.Done():
+			unblock()
+			return ctx.Err()
+		}
+	}
+	defer unblock()
+	m.mu.Lock()
+	closedMgr := m.closed
+	m.mu.Unlock()
+	if closedMgr {
+		return ErrClosed
+	}
+	return fn()
 }
 
 // OpenCount returns the number of databases currently open or opening.

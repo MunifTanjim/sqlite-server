@@ -831,3 +831,332 @@ func TestOpenIDs(t *testing.T) {
 	hb.Release()
 	eventually(t, "b gone", func() bool { return slices.Equal(m.OpenIDs(), []string{"a"}) })
 }
+
+type eventLog struct {
+	mu sync.Mutex
+	ev []string
+}
+
+func (l *eventLog) add(s string) {
+	l.mu.Lock()
+	l.ev = append(l.ev, s)
+	l.mu.Unlock()
+}
+
+func (l *eventLog) get() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ev...)
+}
+
+func TestOnOpenAndBeforeCloseOrder(t *testing.T) {
+	f := newFake()
+	l := &eventLog{}
+	m, _ := newMgr(t, f, Options{
+		IdleTimeout: time.Hour,
+		OnOpen: func(id string, db engine.DB) {
+			if db == nil {
+				t.Error("OnOpen: nil db")
+			}
+			l.add("open:" + id)
+		},
+		BeforeClose: func(id string, db engine.DB) {
+			if db == nil || db.(*fakeDB).closed.Load() {
+				t.Error("BeforeClose: db nil or already closed")
+			}
+			l.add("before:" + id)
+		},
+		OnClose: func(id string) { l.add("close:" + id) },
+	})
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2.Release()
+		h.Release()
+		if err := m.Remove("a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"open:a", "before:a", "close:a", "open:a", "before:a", "close:a"}
+	if got := l.get(); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	f.checkFaults(t)
+}
+
+func TestOnOpenRaceCalledOnce(t *testing.T) {
+	f := newFake()
+	f.gate = make(chan struct{})
+	f.entered = make(chan struct{}, 8)
+	var opens atomic.Int32
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour, OnOpen: func(string, engine.DB) { opens.Add(1) }})
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if opens.Load() != 1 {
+				t.Errorf("Acquire returned before OnOpen finished")
+			}
+			h.Release()
+		}()
+	}
+	<-f.entered
+	close(f.gate)
+	wg.Wait()
+	if n := opens.Load(); n != 1 {
+		t.Fatalf("OnOpen called %d times", n)
+	}
+}
+
+func TestExclusiveBlocksAcquire(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	err = m.Exclusive(ctx, "a", func() error {
+		if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+			t.Errorf("db not closed inside fn: closes=%d", c)
+		}
+		if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("Acquire during fn: %v", err)
+		}
+		if _, err := m.Acquire(ctx, "other", engine.OpenOptions{}); err != nil {
+			t.Errorf("other id: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err = m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatalf("Acquire after: %v", err)
+	}
+	h.Release()
+	if o, _ := f.counts(dbPath(dir, "a")); o != 2 {
+		t.Fatalf("opens=%d, want 2", o)
+	}
+}
+
+func TestExclusiveReturnsFnError(t *testing.T) {
+	m, _ := newMgr(t, newFake(), Options{})
+	want := errors.New("boom")
+	if err := m.Exclusive(context.Background(), "a", func() error { return want }); !errors.Is(err, want) {
+		t.Fatalf("got %v", err)
+	}
+	h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+}
+
+func TestExclusiveWaitsForHandles(t *testing.T) {
+	f := newFake()
+	l := &eventLog{}
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour, BeforeClose: func(id string, _ engine.DB) { l.add("before") }})
+	ctx := context.Background()
+	h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		done <- m.Exclusive(ctx, "a", func() error {
+			l.add("fn")
+			ran.Store(true)
+			return nil
+		})
+	}()
+	waitFor(t, "block set", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.blocked["a"]
+	})
+	if ran.Load() {
+		t.Fatal("fn ran while handle outstanding")
+	}
+	if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Acquire while waiting: %v", err)
+	}
+	h.Release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := l.get(); !slices.Equal(got, []string{"before", "fn"}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestExclusiveContextCanceled(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	var ran atomic.Bool
+	err = m.Exclusive(cctx, "a", func() error { ran.Store(true); return nil })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	if ran.Load() {
+		t.Fatal("fn ran")
+	}
+	h.Release() // entry was marked removed; closes now
+	h2, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatalf("block not lifted: %v", err)
+	}
+	h2.Release()
+	if err := m.Exclusive(ctx, "a", func() error { return nil }); err != nil {
+		t.Fatalf("Exclusive after cancel: %v", err)
+	}
+}
+
+func TestExclusiveConcurrent(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	in := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- m.Exclusive(ctx, "a", func() error { close(in); <-release; return nil })
+	}()
+	<-in
+	if err := m.Exclusive(ctx, "a", func() error { t.Error("second fn ran"); return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("second Exclusive: %v", err)
+	}
+	// A different id is unaffected.
+	if err := m.Exclusive(ctx, "b", func() error { return nil }); err != nil {
+		t.Fatalf("other id: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Exclusive(ctx, "a", func() error { return nil }); err != nil {
+		t.Fatalf("after release: %v", err)
+	}
+}
+
+func TestExclusiveBlocksConcurrentAcquire(t *testing.T) {
+	f := newFake()
+	m, dir := newMgr(t, f, Options{IdleTimeout: 5 * time.Millisecond, MaxOpen: 1})
+	ctx := context.Background()
+	err := m.Exclusive(ctx, "a", func() error {
+		errc := make(chan error, 1)
+		go func() {
+			_, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+			errc <- err
+		}()
+		if err := <-errc; !errors.Is(err, ErrUnavailable) {
+			t.Errorf("Acquire from another goroutine: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond) // let the janitor tick
+		if o, _ := f.counts(dbPath(dir, "a")); o != 0 {
+			t.Errorf("db opened during Exclusive: opens=%d", o)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExclusiveDuringOpen(t *testing.T) {
+	f := newFake()
+	f.gate = make(chan struct{})
+	f.entered = make(chan struct{}, 1)
+	l := &eventLog{}
+	m, _ := newMgr(t, f, Options{
+		IdleTimeout: time.Hour,
+		BeforeClose: func(string, engine.DB) { l.add("before") },
+	})
+	ctx := context.Background()
+	hc := make(chan *Handle, 1)
+	go func() {
+		h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+		if err != nil {
+			t.Error(err)
+		}
+		hc <- h
+	}()
+	<-f.entered
+	done := make(chan error, 1)
+	go func() {
+		done <- m.Exclusive(ctx, "a", func() error { l.add("fn"); return nil })
+	}()
+	waitFor(t, "block set", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.blocked["a"]
+	})
+	select {
+	case err := <-done:
+		t.Fatalf("Exclusive returned during open: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if got := l.get(); len(got) != 0 {
+		t.Fatalf("events during open: %v", got)
+	}
+	close(f.gate)
+	h := <-hc
+	if h == nil {
+		t.FailNow()
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Exclusive returned while handle held: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	h.Release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := l.get(); !slices.Equal(got, []string{"before", "fn"}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestExclusiveAfterManagerClose(t *testing.T) {
+	m, _ := newMgr(t, newFake(), Options{})
+	m.Close()
+	if err := m.Exclusive(context.Background(), "a", func() error { t.Error("ran"); return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
+	}
+}

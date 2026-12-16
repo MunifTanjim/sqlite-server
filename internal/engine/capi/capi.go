@@ -57,7 +57,7 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 	if timeout <= 0 {
 		timeout = defaultBusyTimeoutMs
 	}
-	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout}
+	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint}
 	if e.lib.profile == ProfileSQLite {
 		// journal_mode=WAL is stored in the database file, so setting it on
 		// one connection applies to every later one.
@@ -76,6 +76,8 @@ type db struct {
 	path     string
 	maxPages uint32
 	busyMs   int64
+
+	manualCkpt bool
 }
 
 func (d *db) setWAL() error {
@@ -151,6 +153,9 @@ func (d *db) Connect() (engine.Conn, error) {
 	}
 	if d.maxPages > 0 {
 		pragmas = append(pragmas, fmt.Sprintf("PRAGMA max_page_count = %d", d.maxPages))
+	}
+	if d.manualCkpt {
+		pragmas = append(pragmas, "PRAGMA wal_autocheckpoint = 0", "PRAGMA journal_size_limit = 67108864")
 	}
 	for _, sql := range pragmas {
 		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, nil); err != nil {
