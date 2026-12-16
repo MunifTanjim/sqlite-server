@@ -245,7 +245,14 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
-	d, err := h.d.Store.UndeleteDatabase(r.Context(), id, h.d.Now().Add(-h.d.DeletedRetention), h.d.Now())
+	// Purge holds the id exclusively, so undelete cannot race with it.
+	now := h.d.Now()
+	var d meta.Database
+	err := h.d.Manager.Exclusive(r.Context(), id, func() error {
+		var err error
+		d, err = h.d.Store.UndeleteDatabase(r.Context(), id, now.Add(-h.d.DeletedRetention), now)
+		return err
+	})
 	switch {
 	case err == nil:
 		h.writeManifest(r, d)
@@ -254,6 +261,9 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 	case errors.Is(err, meta.ErrExists):
 		writeErr(w, http.StatusConflict, "database is not deleted")
+	case errors.Is(err, dbmanager.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "database is busy")
 	default:
 		internalErr(w, r, err)
 	}

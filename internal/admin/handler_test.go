@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -645,4 +647,68 @@ func TestRestoreTimesOutOnStalledStorage(t *testing.T) {
 		t.Fatalf("id still blocked after the timeout: %v", err)
 	}
 	h.Release()
+}
+
+func TestUndeleteWaitsForExclusive(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	want(t, f.do("DELETE", "/v1/databases/abc", ""), 204)
+
+	err := f.mgr.Exclusive(context.Background(), "abc", func() error {
+		rec := f.do("POST", "/v1/databases/abc/undelete", "")
+		want(t, rec, 503)
+		if got := rec.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("Retry-After %q, want 1", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want(t, f.do("POST", "/v1/databases/abc/undelete", ""), 200)
+}
+
+// Regression guard: the stored manifest is that of the stored row.
+func TestDeleteManifestMatchesStoredRow(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 678_000_000, time.UTC)
+	f, st := backupFix(t, func() time.Time { return now })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	now = now.Add(time.Minute)
+	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
+
+	d, err := f.store.GetDatabaseIncludingDeleted(context.Background(), "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, exp := manifest(t, st, "a1"), backup.ManifestOf(d); !reflect.DeepEqual(got, exp) {
+		t.Fatalf("manifest %+v, row manifest %+v", got, exp)
+	}
+}
+
+// blockingPutStore blocks Put until its context ends.
+type blockingPutStore struct{ backup.Store }
+
+func (blockingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestManifestWriteIsBounded(t *testing.T) {
+	t.Cleanup(backup.SetManifestTimeout(100 * time.Millisecond))
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := newFixWith(t, func(d *Deps) {
+		d.Backups = backup.NewService(backup.Options{Store: blockingPutStore{st}, Meta: d.Store})
+	})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`) }()
+	select {
+	case rec := <-done:
+		want(t, rec, 201)
+	case <-time.After(time.Second):
+		t.Fatal("create did not return within 1s on blocked storage")
+	}
 }

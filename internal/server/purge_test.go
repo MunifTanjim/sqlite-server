@@ -180,3 +180,41 @@ func TestCreateWithSoftDeletedIDConflicts(t *testing.T) {
 		t.Fatalf("create: %d %v", code, m)
 	}
 }
+
+// A purge pass that listed an id before it was undeleted must leave it alone.
+func TestPurgeSkipsUndeletedDatabase(t *testing.T) {
+	f := backupFixture(t)
+	ctx := context.Background()
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)", "INSERT INTO t VALUES (1)")
+	f.waitSynced("abc")
+
+	now := time.Now()
+	if err := f.s.store.DeleteDatabase(ctx, "abc", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.manager.Remove("abc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.store.UndeleteDatabase(ctx, "abc", now.Add(-time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.s.purgeID(ctx, "abc", now.Add(time.Hour), now); err != nil {
+		t.Fatalf("purgeID: %v", err)
+	}
+	if _, err := os.Stat(f.dbDir("abc")); err != nil {
+		t.Fatalf("files removed: %v", err)
+	}
+	objs, err := f.s.backupStore.List(ctx, backup.DBRoot("abc")+"/")
+	if err != nil || len(objs) == 0 {
+		t.Fatalf("backup objects: %d, %v", len(objs), err)
+	}
+	d, err := f.s.store.GetDatabaseIncludingDeleted(ctx, "abc")
+	if err != nil || d.PurgedAt != nil || d.DeletedAt != nil {
+		t.Fatalf("row after purgeID: %+v, %v", d, err)
+	}
+	if n := f.count("abc"); n != 1 {
+		t.Fatalf("row count %d, want 1", n)
+	}
+}

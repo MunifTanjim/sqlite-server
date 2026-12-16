@@ -14,8 +14,16 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
-// manifestTimeout bounds the manifest write at a chain start.
-const manifestTimeout = 10 * time.Second
+// manifestTimeout bounds each manifest write.
+var manifestTimeout = 10 * time.Second
+
+// SetManifestTimeout changes manifestTimeout and returns a function that
+// restores it. It is for tests only and is not safe for concurrent use.
+func SetManifestTimeout(d time.Duration) (restore func()) {
+	old := manifestTimeout
+	manifestTimeout = d
+	return func() { manifestTimeout = old }
+}
 
 // Manifest describes a database in its backup, so the meta database can be
 // rebuilt from the bucket alone. DeletedAt is nil for a live database.
@@ -60,8 +68,10 @@ func writeManifest(ctx context.Context, st Store, m Manifest) error {
 	return st.Put(ctx, ManifestKey(m.ID), bytes.NewReader(b))
 }
 
-// WriteManifest stores m as the manifest of m.ID.
+// WriteManifest stores m as the manifest of m.ID, within manifestTimeout.
 func (s *Service) WriteManifest(ctx context.Context, m Manifest) error {
+	ctx, cancel := context.WithTimeout(ctx, manifestTimeout)
+	defer cancel()
 	return writeManifest(ctx, s.o.Store, m)
 }
 
