@@ -58,14 +58,37 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 		timeout = defaultBusyTimeoutMs
 	}
 	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint}
+	c, err := d.Connect()
+	if err != nil {
+		return nil, err
+	}
 	if e.lib.profile == ProfileSQLite {
 		// journal_mode=WAL is stored in the database file, so setting it on
 		// one connection applies to every later one.
-		if err := d.setWAL(); err != nil {
+		if err := setWAL(c); err != nil {
+			_ = c.Close()
 			return nil, err
 		}
 	}
-	if err := d.verifyDurability(); err != nil {
+	if err := verifyDurability(c); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	if d.manualCkpt && e.lib.profile == ProfileSQLite {
+		// When the last connection to a database closes, SQLite checkpoints
+		// the WAL into the database and deletes it. Keeping this connection
+		// open until Close keeps a WAL left by a crash, so the backup can
+		// ship its frames. The read makes it open the WAL and hold a shared
+		// lock on the database file, which is what stops other connections
+		// from checkpointing on close.
+		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT count(*) FROM sqlite_schema", WantRows: true}, &firstRowSink{dst: new([]engine.Value)}); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		d.keeper = c
+		return d, nil
+	}
+	if err := c.Close(); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -78,24 +101,17 @@ type db struct {
 	busyMs   int64
 
 	manualCkpt bool
+
+	mu     sync.Mutex
+	keeper engine.Conn
 }
 
-func (d *db) setWAL() error {
-	c, err := d.Connect()
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	_, err = c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA journal_mode=WAL", WantRows: true}, &firstRowSink{dst: new([]engine.Value)})
+func setWAL(c engine.Conn) error {
+	_, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA journal_mode=WAL", WantRows: true}, &firstRowSink{dst: new([]engine.Value)})
 	return err
 }
 
-func (d *db) verifyDurability() error {
-	c, err := d.Connect()
-	if err != nil {
-		return err
-	}
-	defer c.Close()
+func verifyDurability(c engine.Conn) error {
 	for _, p := range []struct {
 		pragma string
 		ok     func(engine.Value) bool
@@ -177,8 +193,18 @@ func openError(lib *Lib, h uintptr, rc int32) error {
 	return mapError(rc, msg)
 }
 
-// Close releases nothing shared; each Conn owns its handle.
-func (d *db) Close() error { return nil }
+// Close closes the connection Open kept with ManualCheckpoint. Each Conn
+// owns its handle, so nothing else is released. Close is idempotent.
+func (d *db) Close() error {
+	d.mu.Lock()
+	k := d.keeper
+	d.keeper = nil
+	d.mu.Unlock()
+	if k == nil {
+		return nil
+	}
+	return k.Close()
+}
 
 type conn struct {
 	lib    *Lib

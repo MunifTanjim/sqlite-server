@@ -142,6 +142,67 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("ManualCheckpointKeepsWALOnReopen", func(t *testing.T) {
+		// Backups are disabled on the turso profile, so only the sqlite
+		// profile must keep the WAL.
+		if strings.Contains(t.Name(), "turso") {
+			t.Skip("turso profile does not support backups")
+		}
+		opts := engine.OpenOptions{ManualCheckpoint: true}
+		db, path := open(t, e, opts)
+		c, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(t, c, "CREATE TABLE k(a)")
+		for i := 0; i < 10; i++ {
+			exec(t, c, "INSERT INTO k VALUES (1)")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Copying the files while db is open gives the image a crash leaves.
+		crash := filepath.Join(t.TempDir(), "data.db")
+		for _, sfx := range []string{"", "-wal", "-shm"} {
+			b, err := os.ReadFile(path + sfx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(crash+sfx, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cdb, err := e.Open(crash, opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		fi, err := os.Stat(crash + "-wal")
+		if err != nil {
+			_ = cdb.Close()
+			t.Fatalf("WAL after Open: %v", err)
+		}
+		if fi.Size() <= 32 {
+			_ = cdb.Close()
+			t.Fatalf("WAL after Open is %d bytes, want > 32", fi.Size())
+		}
+		if err := cdb.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cdb.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+
+		rdb, err := e.Open(crash, engine.OpenOptions{})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = rdb.Close() })
+		if n := query(t, connect(t, rdb), "SELECT count(*) FROM k").rows[0][0].Int; n != 10 {
+			t.Fatalf("rows after reopen = %d, want 10", n)
+		}
+	})
+
 	t.Run("QueryOnlyWriteIsReadonly", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)

@@ -492,8 +492,8 @@ func TestCleanStopResumesChain(t *testing.T) {
 
 // TestCrashResume drops the replicator without a final sync, then starts a
 // new one. With the database still open the WAL is intact. Closing it makes
-// SQLite checkpoint and delete the WAL; engine.Open does the same with a WAL
-// left by a crash, as its setup connections close last.
+// SQLite checkpoint and delete the WAL, so the next replicator cannot verify
+// its position.
 func TestCrashResume(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -548,6 +548,78 @@ func TestCrashResume(t *testing.T) {
 			h.assertRestoreMatches("a", c)
 		})
 	}
+}
+
+// crashImage copies id's database files, as a crash leaves them, into a new
+// data dir. It returns a harness over that dir that shares h's store and meta
+// store.
+func (h *harness) crashImage(id string) *harness {
+	h.t.Helper()
+	n := *h
+	n.dataDir = filepath.Join(h.t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Dir(n.dbPath(id)), 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		b, err := os.ReadFile(h.dbPath(id) + sfx)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(n.dbPath(id)+sfx, b, 0o600); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	o := h.svc.o
+	o.DataDir = n.dataDir
+	n.svc = NewService(o)
+	h.t.Cleanup(func() { n.svc.Close() })
+	return &n
+}
+
+// TestCrashResumeContinuesChain restarts from a crash image whose WAL holds
+// commits that were never shipped. Opening it must keep the WAL so the
+// replicator verifies its saved position and continues the chain.
+func TestCrashResumeContinuesChain(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	t.Cleanup(func() { db.Close() })
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i := 0; i < 3; i++ {
+		exec(t, c, "INSERT INTO t (v) VALUES ('shipped')")
+	}
+	h.sync("a")
+	h.svc.abandon("a")
+	for i := 0; i < 3; i++ {
+		exec(t, c, "INSERT INTO t (v) VALUES ('not shipped')")
+	}
+	saved := h.state("a")
+	if saved.CleanChecksum != nil {
+		t.Fatalf("state %+v has a clean checksum", saved)
+	}
+	snaps := len(h.keys("a", SnapshotLevel))
+	l0 := len(h.keys("a", 0))
+
+	n := h.crashImage("a")
+	ndb := n.open("a")
+	defer n.close("a", ndb)
+	nc := n.conn(ndb)
+	n.sync("a")
+
+	if got := len(n.keys("a", SnapshotLevel)); got != snaps {
+		t.Fatalf("snapshots = %d, want %d", got, snaps)
+	}
+	keys := n.keys("a", 0)
+	if len(keys) != l0+1 || keys[len(keys)-1].min != saved.TXID+1 {
+		t.Fatalf("level 0 = %+v, want one new file at txid %d", keys, saved.TXID+1)
+	}
+	if after := n.state("a"); after.Chain != saved.Chain {
+		t.Fatalf("chain %d -> %d", saved.Chain, after.Chain)
+	}
+	if got := queryInt(t, nc, "SELECT count(*) FROM t"); got != 6 {
+		t.Fatalf("local count = %d, want 6", got)
+	}
+	n.assertRestoreMatches("a", nc)
 }
 
 func TestStoreOutageRecovers(t *testing.T) {
