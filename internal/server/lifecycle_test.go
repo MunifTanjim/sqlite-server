@@ -165,8 +165,8 @@ func TestDeleteDBWithLiveStream(t *testing.T) {
 func TestShutdownFlushesUsage(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.s.cfg
-	cfg.Engine = "capi"
-	cfg.EngineLib = enginetest.LibPath(t, "turso")
+	cfg.Engine = "sqlite"
+	cfg.EngineLib = enginetest.LibPath(t, "sqlite")
 	f = rebuild(t, f, cfg)
 	f.createDB("abc")
 	tok := f.token("abc")

@@ -27,7 +27,6 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/turso"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
@@ -157,18 +156,22 @@ func New(cfg config.Config) (*Server, error) {
 }
 
 func newEngine(cfg config.Config) (engine.Engine, error) {
+	var p capi.Profile
+	var hint string
 	switch cfg.Engine {
-	case "capi":
-		lib, err := capi.Load(cfg.EngineLib, capi.ProfileTurso)
-		if err != nil {
-			return nil, fmt.Errorf("server: load engine library %s: %w (build it with \"make engine\")", cfg.EngineLib, err)
-		}
-		return capi.New(lib), nil
+	case "sqlite":
+		p, hint = capi.ProfileSQLite, "make engine"
 	case "turso":
-		slog.Warn("engine turso: rows read and rows written are not metered, and running statements cannot be interrupted")
-		return turso.New(), nil
+		p, hint = capi.ProfileTurso, "ENGINE=turso make engine"
+	default:
+		return nil, fmt.Errorf("server: unknown engine %q (want sqlite or turso)", cfg.Engine)
 	}
-	return nil, fmt.Errorf("server: unknown engine %q (want capi or turso)", cfg.Engine)
+	lib, err := capi.Load(cfg.EngineLib, p)
+	if err != nil {
+		return nil, fmt.Errorf("server: load engine library %s: %w (build it with %q)", cfg.EngineLib, err, hint)
+	}
+	slog.Info("engine library loaded", "profile", string(p), "path", cfg.EngineLib)
+	return capi.New(lib), nil
 }
 
 // withDefaults fills limits left zero by callers that build Config directly.
@@ -192,7 +195,7 @@ func withDefaults(cfg config.Config) config.Config {
 		cfg.Engine = config.DefaultEngine
 	}
 	if cfg.EngineLib == "" {
-		cfg.EngineLib = capi.DefaultLibPath(capi.ProfileTurso)
+		cfg.EngineLib = capi.DefaultLibPath(capi.Profile(cfg.Engine))
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = config.DefaultStatementTimeout

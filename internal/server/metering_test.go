@@ -15,8 +15,8 @@ func newMeteringFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := newFixture(t)
 	cfg := f.s.cfg
-	cfg.Engine = "capi"
-	cfg.EngineLib = enginetest.LibPath(t, "turso")
+	cfg.Engine = "sqlite"
+	cfg.EngineLib = enginetest.LibPath(t, "sqlite")
 	return rebuild(t, f, cfg)
 }
 
@@ -66,8 +66,8 @@ func TestMeterRecordsUsageAndActive(t *testing.T) {
 	if !u.Active {
 		t.Error("database not active")
 	}
-	if u.RowsWritten != 5 {
-		t.Errorf("RowsWritten = %d, want 5 (4 inserted rows and the schema row)", u.RowsWritten)
+	if u.RowsWritten != 6 {
+		t.Errorf("RowsWritten = %d, want 6 (4 inserted rows, and 2 for CREATE TABLE)", u.RowsWritten)
 	}
 }
 

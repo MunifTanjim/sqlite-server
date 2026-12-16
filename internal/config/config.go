@@ -36,9 +36,9 @@ type Config struct {
 	ReadTimeout time.Duration
 	// HTTPIdleTimeout bounds how long an idle keep-alive client connection stays open.
 	HTTPIdleTimeout time.Duration
-	// Engine selects the database engine adapter: "capi" or "turso".
+	// Engine selects the engine library profile: "sqlite" or "turso".
 	Engine string
-	// EngineLib is the path of the turso_sqlite3 library used by the capi engine.
+	// EngineLib is the path of the engine library; it defaults by Engine.
 	EngineLib string
 	// StatementTimeout interrupts a statement that runs longer.
 	StatementTimeout time.Duration
@@ -62,7 +62,7 @@ const (
 	DefaultMaxStreams            = 10000
 	DefaultReadTimeout           = 30 * time.Second
 	DefaultHTTPIdleTimeout       = 120 * time.Second
-	DefaultEngine                = "capi"
+	DefaultEngine                = "sqlite"
 	DefaultStatementTimeout      = 30 * time.Second
 	DefaultUsageSink             = "none"
 	DefaultUsageFlushInterval    = 30 * time.Second
@@ -91,7 +91,6 @@ func Load(args []string, env func(string) string) (Config, error) {
 		ReadTimeout:        DefaultReadTimeout,
 		HTTPIdleTimeout:    DefaultHTTPIdleTimeout,
 		Engine:             DefaultEngine,
-		EngineLib:          capi.DefaultLibPath(capi.ProfileTurso),
 		StatementTimeout:   DefaultStatementTimeout,
 
 		UsageSink:             DefaultUsageSink,
@@ -115,8 +114,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
 	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
-	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "capi" or "turso"`)
-	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the turso_sqlite3 library used by the capi engine")
+	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
+	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the engine library (default lib/<os>_<arch>/ for the engine)")
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
@@ -142,6 +141,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("config: unexpected argument %q", fs.Arg(0))
 	}
+	if c.EngineLib == "" {
+		c.EngineLib = capi.DefaultLibPath(capi.Profile(c.Engine))
+	}
 	if c.KeyFile == "" {
 		c.KeyFile = filepath.Join(c.DataDir, "token-key.pem")
 	}
@@ -155,8 +157,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 }
 
 func (c Config) validateLimits() error {
-	if c.Engine != "capi" && c.Engine != "turso" {
-		return fmt.Errorf("config: engine must be capi or turso, got %q", c.Engine)
+	if c.Engine != string(capi.ProfileSQLite) && c.Engine != string(capi.ProfileTurso) {
+		return fmt.Errorf(`config: engine must be "sqlite" or "turso", got %q`, c.Engine)
 	}
 	for _, d := range []struct {
 		name string

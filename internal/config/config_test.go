@@ -27,7 +27,7 @@ func TestDefaults(t *testing.T) {
 		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected limit defaults: %+v", c)
 	}
-	if c.Engine != "capi" || c.EngineLib != capi.DefaultLibPath(capi.ProfileTurso) || c.StatementTimeout != 30*time.Second {
+	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second {
 		t.Fatalf("unexpected engine defaults: %+v", c)
 	}
 	if c.UsageSink != "none" || c.UsageWebhookToken != "" || c.UsageFlushInterval != 30*time.Second || c.StorageSampleInterval != 5*time.Minute {
@@ -126,7 +126,7 @@ func TestRejectsNonPositive(t *testing.T) {
 
 func TestEngineFlags(t *testing.T) {
 	c, err := Load([]string{"--admin-token", tok, "--engine", "turso", "--engine-lib", "/x/lib.so", "--statement-timeout", "5s"},
-		envOf(map[string]string{"SQLITE_SERVER_ENGINE": "capi", "SQLITE_SERVER_STATEMENT_TIMEOUT": "9s"}))
+		envOf(map[string]string{"SQLITE_SERVER_ENGINE": "sqlite", "SQLITE_SERVER_STATEMENT_TIMEOUT": "9s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,18 @@ func TestEngineFlags(t *testing.T) {
 }
 
 func TestRejectsUnknownEngine(t *testing.T) {
-	if _, err := Load([]string{"--admin-token", tok, "--engine", "sqlite"}, envOf(nil)); err == nil {
-		t.Error("unknown engine accepted")
+	_, err := Load([]string{"--admin-token", tok, "--engine", "capi"}, envOf(nil))
+	if err == nil || !strings.Contains(err.Error(), `"sqlite" or "turso"`) {
+		t.Errorf("err = %v, want it to name %q", err, `"sqlite" or "turso"`)
+	}
+}
+
+func TestEngineLibDefaultFollowsEngine(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--engine", "turso"}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := capi.DefaultLibPath(capi.ProfileTurso); c.EngineLib != want {
+		t.Errorf("EngineLib = %q, want %q", c.EngineLib, want)
 	}
 }

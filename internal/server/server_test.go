@@ -12,6 +12,7 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
@@ -36,7 +37,8 @@ func newFixture(t *testing.T) *fixture {
 		ShutdownTimeout:  time.Second,
 		MaxRequestBytes:  10 << 20,
 		MaxResponseBytes: 10 << 20,
-		Engine:           "turso",
+		Engine:           "sqlite",
+		EngineLib:        enginetest.LibPath(t, "sqlite"),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -36,17 +36,17 @@ type env struct {
 	admin  string
 }
 
-// e2eEngine picks capi when the engine library is available (same lookup as
-// enginetest.LibPath) and falls back to the turso adapter otherwise. With
-// REQUIRE_TURSO_LIB=1 a missing library fails the run.
+// e2eEngine picks the sqlite engine when its library is available (same
+// lookup as enginetest.LibPath). With REQUIRE_ENGINE_LIB=1 a missing library
+// fails the run.
 func e2eEngine() (string, string) {
-	if lib := enginetest.FindLib("turso"); lib != "" {
-		return "capi", lib
+	if lib := enginetest.FindLib("sqlite"); lib != "" {
+		return "sqlite", lib
 	}
-	if os.Getenv("REQUIRE_TURSO_LIB") == "1" {
-		panic("turso engine library missing and REQUIRE_TURSO_LIB=1")
+	if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
+		panic("sqlite engine library missing and REQUIRE_ENGINE_LIB=1")
 	}
-	return "turso", ""
+	return "", ""
 }
 
 func startServer(t *testing.T) *env { return startServerWith(t, nil) }
@@ -208,7 +208,7 @@ func TestGoClient(t *testing.T) {
 		}
 		_, err := rod.Exec("INSERT INTO t (id, name) VALUES (9, 'x')")
 		// The Go client reports only the error message, not the code.
-		if err == nil || !strings.Contains(err.Error(), "query_only mode") {
+		if err == nil || !strings.Contains(err.Error(), "readonly database") {
 			t.Fatalf("want read-only error, got %v", err)
 		}
 		if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 2 {
@@ -338,8 +338,8 @@ func (e *env) adminDo(t *testing.T, method, path string, body any) map[string]an
 }
 
 func TestMetering(t *testing.T) {
-	if name, _ := e2eEngine(); name != "capi" {
-		t.Skip("metering needs the capi engine; run `make engine`")
+	if name, _ := e2eEngine(); name != "sqlite" {
+		t.Skip("metering needs the sqlite engine; run `make engine`")
 	}
 	sinkFile := filepath.Join(t.TempDir(), "usage.jsonl")
 	e := startServerWith(t, func(c *config.Config) { c.UsageSink = "file:" + sinkFile })
