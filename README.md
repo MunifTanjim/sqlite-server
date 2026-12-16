@@ -153,6 +153,12 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
 - `--deleted-retention` (default `168h`): how long a deleted database and its
   backups are kept before they are purged.
 
+With backups on, each open database uses about 8 file descriptors (data, WAL
+and the shm mapping across 3 engine connections, plus clients). The hard
+`nofile` limit must be at least about 8 times the number of databases open at
+once (the open-database cap is 10000, which is not a flag, so up to about
+80000). Go raises the soft limit to the hard limit at startup.
+
 ### Layout
 
 Each database is backed up under `dbs/<id>/` in the bucket, in the LTX format
