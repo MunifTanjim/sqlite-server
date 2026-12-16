@@ -207,8 +207,11 @@ func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOption
 	return &Handle{m: m, e: e}, nil
 }
 
+// DBDir returns the directory that holds database id under dataDir.
+func DBDir(dataDir, id string) string { return filepath.Join(dataDir, "dbs", id) }
+
 func (m *Manager) open(id string, opts engine.OpenOptions) (engine.DB, error) {
-	dir := filepath.Join(m.dataDir, "dbs", id)
+	dir := DBDir(m.dataDir, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}

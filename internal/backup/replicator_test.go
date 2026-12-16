@@ -28,9 +28,16 @@ type failStore struct {
 	Store
 	fail     atomic.Bool
 	failNext atomic.Int32
+	failKey  atomic.Pointer[func(string) bool]
 }
 
+// failPut makes Put fail for keys that match.
+func (s *failStore) failPut(match func(key string) bool) { s.failKey.Store(&match) }
+
 func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if f := s.failKey.Load(); f != nil && (*f)(key) {
+		return errors.New("injected put failure")
+	}
 	if s.fail.Load() || s.failNext.Add(-1) >= 0 {
 		return errors.New("injected put failure")
 	}

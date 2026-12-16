@@ -175,8 +175,9 @@ func New(cfg config.Config) (*Server, error) {
 		Registry: reg,
 		Meter:    s.meter,
 
-		Backups:         backups,
-		BackupRetention: cfg.BackupRetention,
+		Backups:          backups,
+		BackupRetention:  cfg.BackupRetention,
+		DeletedRetention: cfg.DeletedRetention,
 	}, cfg.AdminToken)
 	// ReadTimeout covers the request body. Responses get per-write deadlines
 	// in the hrana handler instead of a WriteTimeout, which would cut off
@@ -451,9 +452,10 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	// The background loops outlive HTTP shutdown; closeResources stops them.
 	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.bgCancel = bgCancel
-	s.bg.Add(2)
+	s.bg.Add(3)
 	go func() { defer s.bg.Done(); s.meter.Run(bgCtx) }()
 	go func() { defer s.bg.Done(); s.sampler.Run(bgCtx, s.manager.OpenIDs) }()
+	go func() { defer s.bg.Done(); s.runPurge(bgCtx) }()
 
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()

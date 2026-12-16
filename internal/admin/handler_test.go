@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
@@ -31,7 +32,9 @@ type fix struct {
 	h     http.Handler
 }
 
-func newFix(t *testing.T) *fix {
+func newFix(t *testing.T) *fix { return newFixWith(t, nil) }
+
+func newFixWith(t *testing.T, mod func(*Deps)) *fix {
 	t.Helper()
 	store, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
@@ -48,13 +51,18 @@ func newFix(t *testing.T) *fix {
 	}
 	meter := metering.New(store, nil, metering.Options{})
 	t.Cleanup(func() { reg.Close(); mgr.Close(); store.Close() })
-	h := NewHandler(Deps{
-		Store:    store,
-		Issuer:   &auth.Issuer{Key: key, Store: store},
-		Manager:  mgr,
-		Registry: reg,
-		Meter:    meter,
-	}, adminTok)
+	deps := Deps{
+		Store:            store,
+		Issuer:           &auth.Issuer{Key: key, Store: store},
+		Manager:          mgr,
+		Registry:         reg,
+		Meter:            meter,
+		DeletedRetention: time.Hour,
+	}
+	if mod != nil {
+		mod(&deps)
+	}
+	h := NewHandler(deps, adminTok)
 	return &fix{t: t, store: store, mgr: mgr, reg: reg, meter: meter, h: h}
 }
 
@@ -441,4 +449,99 @@ func TestBackupDisabled(t *testing.T) {
 		t.Fatalf("body %s", rec.Body)
 	}
 	want(t, f.do("POST", "/v1/databases/nope/restore", ""), 404)
+}
+
+// backupFix is a fixture whose backup service writes to a file:// store.
+func backupFix(t *testing.T, now func() time.Time) (*fix, backup.Store) {
+	t.Helper()
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f := newFixWith(t, func(d *Deps) {
+		d.Backups = backup.NewService(backup.Options{Store: st, Meta: d.Store})
+		d.Now = now
+	})
+	return f, st
+}
+
+func manifest(t *testing.T, st backup.Store, id string) backup.Manifest {
+	t.Helper()
+	ms, err := backup.ReadManifests(context.Background(), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms {
+		if m.ID == id {
+			return m
+		}
+	}
+	t.Fatalf("no manifest for %s in %+v", id, ms)
+	return backup.Manifest{}
+}
+
+func TestManifestWrittenOnLifecycle(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f, st := backupFix(t, func() time.Time { return now })
+
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1","max_size_bytes":200000}`), 201)
+	m := manifest(t, st, "a1")
+	if m.TenantID != "t1" || m.MaxSizeBytes != 200000 || m.DeletedAt != nil || !m.CreatedAt.Equal(now) {
+		t.Fatalf("after create: %+v", m)
+	}
+
+	want(t, f.do("PATCH", "/v1/databases/a1", `{"rows_read_quota":50,"rows_written_quota":60}`), 200)
+	if m := manifest(t, st, "a1"); m.RowsReadQuota != 50 || m.RowsWrittenQuota != 60 {
+		t.Fatalf("after patch: %+v", m)
+	}
+
+	now = now.Add(time.Minute)
+	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
+	if m := manifest(t, st, "a1"); m.DeletedAt == nil || !m.DeletedAt.Equal(now) {
+		t.Fatalf("after delete: %+v", m)
+	}
+
+	want(t, f.do("POST", "/v1/databases/a1/undelete", ""), 200)
+	if m := manifest(t, st, "a1"); m.DeletedAt != nil || m.RowsReadQuota != 50 {
+		t.Fatalf("after undelete: %+v", m)
+	}
+}
+
+func TestUndelete(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f := newFixWith(t, func(d *Deps) { d.Now = func() time.Time { return now } })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	want(t, f.do("POST", "/v1/databases", `{"id":"a2","tenant_id":"t1"}`), 201)
+
+	rec := f.do("POST", "/v1/databases/a1/undelete", "")
+	want(t, rec, 409)
+	if decode(t, rec)["error"] != "database is not deleted" {
+		t.Fatalf("body %s", rec.Body)
+	}
+
+	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
+	want(t, f.do("GET", "/v1/databases/a1", ""), 404)
+	rec = f.do("POST", "/v1/databases/a1/undelete", "")
+	want(t, rec, 200)
+	if m := decode(t, rec); m["id"] != "a1" || m["tenant_id"] != "t1" {
+		t.Fatalf("body %v", m)
+	}
+	want(t, f.do("GET", "/v1/databases/a1", ""), 200)
+
+	want(t, f.do("POST", "/v1/databases/nope/undelete", ""), 404)
+	want(t, f.do("POST", "/v1/databases/A_/undelete", ""), 404)
+
+	want(t, f.do("DELETE", "/v1/databases/a2", ""), 204)
+	now = now.Add(time.Hour + time.Second) // past --deleted-retention
+	want(t, f.do("POST", "/v1/databases/a2/undelete", ""), 404)
+}
+
+func TestUndeleteAtWindowEdge(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f := newFixWith(t, func(d *Deps) { d.Now = func() time.Time { return now } })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
+	now = now.Add(time.Hour)
+	want(t, f.do("POST", "/v1/databases/a1/undelete", ""), 200)
 }

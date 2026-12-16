@@ -432,6 +432,7 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	r.pos, r.sealed = end, false
 	r.needChain, r.broken = false, false
 	r.lastSnapTXID = txid
+	writeManifestOf(ctx, r.store, r.meta, r.id)
 	slog.Info("backup: chain started", "id", r.id, "chain", next.Chain, "txid", txid)
 	return nil
 }

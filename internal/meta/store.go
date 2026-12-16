@@ -154,6 +154,77 @@ func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) er
 	return requireAffected(res, err)
 }
 
+// GetDatabaseIncludingDeleted is GetDatabase without the deleted filter. It
+// also returns purged databases.
+func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Database, error) {
+	if !ValidID(id) {
+		return Database{}, ErrNotFound
+	}
+	d, err := scanDatabase(s.db.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Database{}, ErrNotFound
+	}
+	return d, err
+}
+
+// UndeleteDatabase clears deleted_at of id if it was deleted at or after
+// notBefore and has not been purged. It returns ErrNotFound for an unknown or
+// purged id or one deleted before notBefore, and ErrExists if id is not deleted.
+func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore time.Time) (Database, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Database{}, err
+	}
+	defer tx.Rollback()
+	d, err := scanDatabase(tx.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ? AND purged_at IS NULL`, id))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return Database{}, ErrNotFound
+	case err != nil:
+		return Database{}, err
+	case d.DeletedAt == nil:
+		return Database{}, ErrExists
+	case ms(*d.DeletedAt) < ms(notBefore):
+		return Database{}, ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL WHERE id = ?`, id); err != nil {
+		return Database{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Database{}, err
+	}
+	d.DeletedAt = nil
+	return d, nil
+}
+
+// ListPurgeable returns the ids of databases deleted before deletedBefore
+// that are not yet purged, in id order.
+func (s *Store) ListPurgeable(ctx context.Context, deletedBefore time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM databases WHERE deleted_at IS NOT NULL AND deleted_at < ? AND purged_at IS NULL ORDER BY id`,
+		ms(deletedBefore))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// MarkPurged records that the files and backups of deleted database id are gone.
+func (s *Store) MarkPurged(ctx context.Context, id string, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases SET purged_at = ? WHERE id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL`, ms(now), id)
+	return requireAffected(res, err)
+}
+
 func requireAffected(res sql.Result, err error) error {
 	if err != nil {
 		return err

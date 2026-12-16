@@ -243,3 +243,79 @@ func TestPurgedAtColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUndeleteWindow(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	deleted := time.UnixMilli(1700000000000)
+	mk := func(id string) {
+		t.Helper()
+		if err := s.CreateDatabase(ctx, Database{ID: id, TenantID: "t1", CreatedAt: deleted.Add(-time.Hour), MaxSizeBytes: 1024}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteDatabase(ctx, id, deleted); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mk("edge")
+	d, err := s.UndeleteDatabase(ctx, "edge", deleted) // deleted_at == notBefore is inside the window
+	if err != nil || d.ID != "edge" || d.DeletedAt != nil || d.TenantID != "t1" {
+		t.Fatalf("undelete at edge: %+v, %v", d, err)
+	}
+	if _, err := s.GetDatabase(ctx, "edge"); err != nil {
+		t.Fatalf("not live after undelete: %v", err)
+	}
+	if _, err := s.UndeleteDatabase(ctx, "edge", deleted); !errors.Is(err, ErrExists) {
+		t.Fatalf("undelete of a live database: %v", err)
+	}
+
+	mk("late")
+	if _, err := s.UndeleteDatabase(ctx, "late", deleted.Add(time.Millisecond)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undelete after window: %v", err)
+	}
+	if _, err := s.UndeleteDatabase(ctx, "unknown", deleted); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undelete of unknown id: %v", err)
+	}
+}
+
+func TestPurgedCannotBeUndeleted(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	deleted := time.UnixMilli(1700000000000)
+	for _, id := range []string{"p1", "p2", "live"} {
+		if err := s.CreateDatabase(ctx, Database{ID: id, CreatedAt: deleted, MaxSizeBytes: 1024}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"p1", "p2"} {
+		if err := s.DeleteDatabase(ctx, id, deleted); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Strictly older than the cutoff is purgeable; equal is still undeletable.
+	if ids, err := s.ListPurgeable(ctx, deleted); err != nil || len(ids) != 0 {
+		t.Fatalf("ListPurgeable at edge: %v, %v", ids, err)
+	}
+	ids, err := s.ListPurgeable(ctx, deleted.Add(time.Millisecond))
+	if err != nil || len(ids) != 2 || ids[0] != "p1" || ids[1] != "p2" {
+		t.Fatalf("ListPurgeable: %v, %v", ids, err)
+	}
+	if err := s.MarkPurged(ctx, "p1", deleted.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := s.ListPurgeable(ctx, deleted.Add(time.Hour)); len(ids) != 1 || ids[0] != "p2" {
+		t.Fatalf("purged id still listed: %v", ids)
+	}
+	if _, err := s.UndeleteDatabase(ctx, "p1", deleted.Add(-time.Hour)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undelete of purged: %v", err)
+	}
+	if err := s.MarkPurged(ctx, "live", deleted); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkPurged of a live database: %v", err)
+	}
+	// A purged id stays taken.
+	if err := s.CreateDatabase(ctx, Database{ID: "p1", CreatedAt: deleted}); !errors.Is(err, ErrExists) {
+		t.Fatalf("create over purged id: %v", err)
+	}
+}

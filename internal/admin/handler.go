@@ -40,7 +40,9 @@ type Deps struct {
 	Backups *backup.Service
 	// BackupRetention bounds how far back a restore may reach.
 	BackupRetention time.Duration
-	Now             func() time.Time
+	// DeletedRetention is how long after deletion a database can be undeleted.
+	DeletedRetention time.Duration
+	Now              func() time.Time
 }
 
 type handler struct{ d Deps }
@@ -58,6 +60,7 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 	mux.HandleFunc("GET /v1/databases/{id}", h.getDatabase)
 	mux.HandleFunc("PATCH /v1/databases/{id}", h.updateDatabase)
 	mux.HandleFunc("DELETE /v1/databases/{id}", h.deleteDatabase)
+	mux.HandleFunc("POST /v1/databases/{id}/undelete", h.undeleteDatabase)
 	mux.HandleFunc("GET /v1/databases/{id}/usage", h.getDatabaseUsage)
 	mux.HandleFunc("POST /v1/databases/{id}/usage/reset", h.resetUsage)
 	mux.HandleFunc("GET /v1/databases/{id}/backup", h.getBackup)
@@ -158,6 +161,7 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: h.d.Now().UTC(), MaxSizeBytes: max}
 	switch err := h.d.Store.CreateDatabase(r.Context(), db); {
 	case err == nil:
+		h.writeManifest(r, db)
 		writeJSON(w, http.StatusCreated, toJSON(db))
 	case errors.Is(err, meta.ErrInvalidID):
 		writeErr(w, http.StatusBadRequest, "invalid database id")
@@ -199,7 +203,12 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
-	switch err := h.d.Store.DeleteDatabase(r.Context(), id, h.d.Now()); {
+	now := h.d.Now()
+	d, err := h.d.Store.GetDatabase(r.Context(), id)
+	if err == nil {
+		err = h.d.Store.DeleteDatabase(r.Context(), id, now)
+	}
+	switch {
 	case err == nil:
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "database not found")
@@ -208,12 +217,45 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, r, err)
 		return
 	}
+	d.DeletedAt = &now
+	h.writeManifest(r, d)
 	h.d.Registry.CloseDB(id)
 	if err := h.d.Manager.Remove(id); err != nil {
 		internalErr(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeManifest stores the manifest of d when backups are enabled. A failure
+// is logged and does not fail the request.
+func (h *handler) writeManifest(r *http.Request, d meta.Database) {
+	if h.d.Backups == nil {
+		return
+	}
+	if err := h.d.Backups.WriteManifest(r.Context(), backup.ManifestOf(d)); err != nil {
+		slog.Error("admin: write manifest", "db", d.ID, "err", err)
+	}
+}
+
+func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !meta.ValidID(id) {
+		writeErr(w, http.StatusNotFound, "database not found")
+		return
+	}
+	d, err := h.d.Store.UndeleteDatabase(r.Context(), id, h.d.Now().Add(-h.d.DeletedRetention))
+	switch {
+	case err == nil:
+		h.writeManifest(r, d)
+		writeJSON(w, http.StatusOK, toJSON(d))
+	case errors.Is(err, meta.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "database not found")
+	case errors.Is(err, meta.ErrExists):
+		writeErr(w, http.StatusConflict, "database is not deleted")
+	default:
+		internalErr(w, r, err)
+	}
 }
 
 func (h *handler) createToken(w http.ResponseWriter, r *http.Request) {
@@ -336,6 +378,7 @@ func (h *handler) updateDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.d.Meter.Invalidate(id)
+	h.writeManifest(r, d)
 	if req.MaxSizeBytes != nil && *req.MaxSizeBytes != old.MaxSizeBytes {
 		if err := h.d.Manager.Remove(id); err != nil {
 			slog.Error("admin: close database after size change", "db", id, "err", err)
