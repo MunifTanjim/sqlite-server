@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync/atomic"
 
 	"github.com/superfly/ltx"
 )
@@ -160,9 +161,13 @@ func scanFrames(r io.Reader, h walHeader, off int64, c1, c2 uint32, limit int64,
 	}
 }
 
+// walReads counts readWALHeader calls, for tests.
+var walReads atomic.Int64
+
 // readWALHeader opens path and returns the file, its size and its header.
 // ok=false means there is no usable WAL (missing, empty or invalid header).
 func readWALHeader(path string) (f *os.File, size int64, h walHeader, ok bool, err error) {
+	walReads.Add(1)
 	f, err = os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, h, false, nil

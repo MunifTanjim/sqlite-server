@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -104,8 +105,11 @@ type walReplicator struct {
 	// store has not yet been checked for files above it.
 	checkStored bool
 	broken      bool // the chain was broken by the outage limit
-	pageSize    uint32
-	lastTS      time.Time
+	// idle describes the WAL as of the last sync that found nothing to
+	// ship; while it matches, syncs skip reading the WAL.
+	idle     walFingerprint
+	pageSize uint32
+	lastTS   time.Time
 
 	lastSnapTXID uint64
 	// failingSince is when syncs started failing, for any reason; zero
@@ -347,12 +351,48 @@ func (r *walReplicator) ship(ctx context.Context) error {
 	return nil
 }
 
+// walFingerprint identifies the WAL file's state at a shipped position.
+type walFingerprint struct {
+	size  int64
+	mtime time.Time
+	ino   uint64
+	pos   WALPos
+	ok    bool
+}
+
+func fingerprintOf(fi os.FileInfo, pos WALPos) walFingerprint {
+	fp := walFingerprint{size: fi.Size(), mtime: fi.ModTime(), pos: pos}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		fp.ino = st.Ino
+	}
+	return fp
+}
+
+func (fp walFingerprint) matches(o walFingerprint) bool {
+	return fp.ok && fp.pos == o.pos && fp.size == o.size && fp.ino == o.ino && fp.mtime.Equal(o.mtime)
+}
+
 // shipWAL uploads the commits after pos. It sets needChain, without
 // uploading, when the WAL does not continue from pos.
+//
+// When the WAL file is unchanged since a sync that found nothing to ship at
+// pos, it returns without reading the WAL. SQLite restarts the WAL without
+// truncating it, so the size alone does not show a change; the mtime does,
+// but only when it was older than the timestamp granularity when recorded.
 func (r *walReplicator) shipWAL(ctx context.Context) error {
 	if r.needChain {
 		return nil
 	}
+	cutoff := time.Now().Add(-time.Second)
+	fi, statErr := os.Stat(r.walPath)
+	var cur walFingerprint
+	if statErr == nil {
+		cur = fingerprintOf(fi, r.pos)
+		if r.idle.matches(cur) {
+			return nil
+		}
+	}
+	r.idle = walFingerprint{}
 	ok, err := r.verifyPos()
 	if err != nil {
 		return err
@@ -384,6 +424,11 @@ func (r *walReplicator) shipWAL(ctx context.Context) error {
 			// Sealed: nothing before the restart is unshipped, and the new
 			// WAL has no commit yet. Its header is an equivalent position.
 			r.pos, r.sealed = batch.End, false
+		}
+		if statErr == nil {
+			cur.pos = r.pos
+			cur.ok = cur.mtime.Before(cutoff)
+			r.idle = cur
 		}
 		return nil
 	}

@@ -1078,3 +1078,111 @@ func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// ageWAL sets the WAL's mtime 5s back, so a sync that finds nothing to ship
+// trusts its fingerprint.
+func (h *harness) ageWAL(id string) {
+	h.t.Helper()
+	old := time.Now().Add(-5 * time.Second)
+	if err := os.Chtimes(h.dbPath(id)+"-wal", old, old); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func noBackgroundSync(o *Options) { o.SyncInterval = time.Hour }
+
+func TestIdleSyncSkipsWALReads(t *testing.T) {
+	h := newHarness(t, noBackgroundSync)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
+	h.sync("a")
+	h.ageWAL("a")
+	h.sync("a")
+
+	walReads.Store(0)
+	for i := 0; i < 3; i++ {
+		h.sync("a")
+	}
+	if n := walReads.Load(); n != 0 {
+		t.Fatalf("idle syncs read the WAL %d times", n)
+	}
+
+	before := h.state("a")
+	l0 := len(h.keys("a", 0))
+	exec(t, c, "INSERT INTO t (v) VALUES ('two')")
+	h.sync("a")
+	if got := len(h.keys("a", 0)); got != l0+1 {
+		t.Fatalf("level-0 files = %d, want %d", got, l0+1)
+	}
+	if after := h.state("a"); after.TXID <= before.TXID {
+		t.Fatalf("txid did not advance: before %d, after %d", before.TXID, after.TXID)
+	}
+	h.assertRestoreMatches("a", c)
+}
+
+func TestFreshWALIsNotTrusted(t *testing.T) {
+	h := newHarness(t, noBackgroundSync)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
+	h.sync("a")
+	h.sync("a")
+
+	walReads.Store(0)
+	h.sync("a")
+	if walReads.Load() == 0 {
+		t.Fatal("sync trusted a fingerprint of a freshly written WAL")
+	}
+}
+
+// TestSameSizeWALRestartIsShipped restarts the WAL after a sealed
+// checkpoint with a write shorter than the old WAL, so the file keeps its
+// size and only its mtime and contents change.
+func TestSameSizeWALRestartIsShipped(t *testing.T) {
+	h := newHarness(t, noBackgroundSync)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i := 0; i < 20; i++ {
+		exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(500)))")
+	}
+	setVar(t, &checkpointThreshold, 1)
+	h.sync("a")
+	if h.rep("a").checkpoints.Load() == 0 {
+		t.Fatal("no checkpoint ran")
+	}
+	checkpointThreshold = 1000
+	h.ageWAL("a")
+	h.sync("a")
+	walReads.Store(0)
+	h.sync("a")
+	if n := walReads.Load(); n != 0 {
+		t.Fatalf("idle sync read the WAL %d times", n)
+	}
+
+	walPath := h.dbPath("a") + "-wal"
+	fi, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := h.state("a")
+	exec(t, c, "UPDATE t SET v = 'x' WHERE id = 1")
+	fi2, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi2.Size() != fi.Size() {
+		t.Fatalf("WAL size changed from %d to %d; the write did not restart the WAL", fi.Size(), fi2.Size())
+	}
+	h.sync("a")
+	if after := h.state("a"); after.Chain != before.Chain || after.TXID != before.TXID+1 {
+		t.Fatalf("before %+v, after %+v", before, after)
+	}
+	h.assertRestoreMatches("a", c)
+}
