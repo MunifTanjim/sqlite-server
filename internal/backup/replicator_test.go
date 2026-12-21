@@ -1131,6 +1131,11 @@ func TestFreshWALIsNotTrusted(t *testing.T) {
 	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
 	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
 	h.sync("a")
+	// A future mtime is never older than the cutoff, however slow the test.
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(h.dbPath("a")+"-wal", future, future); err != nil {
+		t.Fatal(err)
+	}
 	h.sync("a")
 
 	walReads.Store(0)

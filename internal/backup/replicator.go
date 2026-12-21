@@ -383,6 +383,12 @@ func (r *walReplicator) shipWAL(ctx context.Context) error {
 	if r.needChain {
 		return nil
 	}
+	// A fingerprint is trusted only if the WAL mtime is older than this
+	// cutoff when recorded. This assumes file mtime granularity of 1 s or
+	// finer (true for ext4/xfs, not FAT/exFAT) and no backward wall-clock
+	// step of more than 1 s between recording and checking. Even if a
+	// change is missed, the walEnd != r.pos check under the checkpoint
+	// barrier prevents sealing over a skipped frame.
 	cutoff := time.Now().Add(-time.Second)
 	fi, statErr := os.Stat(r.walPath)
 	var cur walFingerprint

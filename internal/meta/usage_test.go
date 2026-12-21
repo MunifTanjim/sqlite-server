@@ -178,6 +178,28 @@ func TestSetStorage(t *testing.T) {
 	}
 }
 
+func TestSetStoragesKeepsNewerSample(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "")
+	mkDB(t, s, "b", "")
+	t1, t2 := time.UnixMilli(1000), time.UnixMilli(2000)
+	if err := s.SetStorage(ctx, "a", 222, t2); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.SetStorages(ctx, []StorageSample{{"a", 111, t1}, {"b", 5, t1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(updated, []string{"b"}) {
+		t.Errorf("updated = %v, want [b]", updated)
+	}
+	d, _ := s.GetDatabase(ctx, "a")
+	if d.StorageBytes != 222 || d.StorageSampledAt == nil || !d.StorageSampledAt.Equal(t2) {
+		t.Fatalf("older sample overwrote newer: %+v", d)
+	}
+}
+
 func TestSetStoragesSkipsDeleted(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()

@@ -162,14 +162,15 @@ func (s *Store) SetStorages(ctx context.Context, samples []StorageSample) ([]str
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx,
-		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`)
+		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL
+		   AND (storage_sampled_at IS NULL OR storage_sampled_at <= ?)`)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Close()
 	var updated []string
 	for _, sm := range samples {
-		res, err := stmt.ExecContext(ctx, sm.Bytes, ms(sm.At), sm.DatabaseID)
+		res, err := stmt.ExecContext(ctx, sm.Bytes, ms(sm.At), sm.DatabaseID, ms(sm.At))
 		if err != nil {
 			return nil, err
 		}
