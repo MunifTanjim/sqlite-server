@@ -44,7 +44,7 @@ type Sampler struct {
 
 	mu          sync.Mutex
 	pending     map[string]meta.StorageSample
-	setStorages func(context.Context, []meta.StorageSample) error // test seam; defaults to Store.SetStorages
+	setStorages func(context.Context, []meta.StorageSample) ([]string, error) // test seam; defaults to Store.SetStorages
 }
 
 func (s *Sampler) now() time.Time {
@@ -110,7 +110,8 @@ func (s *Sampler) Flush(ctx context.Context) error {
 	if write == nil {
 		write = s.Store.SetStorages
 	}
-	if err := write(ctx, samples); err != nil {
+	updated, err := write(ctx, samples)
+	if err != nil {
 		s.mu.Lock()
 		if s.pending == nil {
 			s.pending = make(map[string]meta.StorageSample, len(batch))
@@ -123,8 +124,8 @@ func (s *Sampler) Flush(ctx context.Context) error {
 		s.mu.Unlock()
 		return err
 	}
-	for _, sm := range samples {
-		s.Meter.SetStorage(sm.DatabaseID, sm.Bytes)
+	for _, id := range updated {
+		s.Meter.SetStorage(id, batch[id].Bytes)
 	}
 	return nil
 }

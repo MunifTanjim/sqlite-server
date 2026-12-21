@@ -579,7 +579,10 @@ func (s *Server) doCloseResources() error {
 	// fast; the meta backup is then at most one interval old.
 	fctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	if err := s.sampler.Flush(fctx); err != nil {
+	// Local store write: it must outlive the deadline, like the meter's commit.
+	sfctx, scancel := context.WithTimeout(context.WithoutCancel(fctx), onCloseSampleTimeout)
+	defer scancel()
+	if err := s.sampler.Flush(sfctx); err != nil {
 		errs = append(errs, fmt.Errorf("server: flush storage samples: %w", err))
 	}
 	if err := s.meter.Close(fctx); err != nil {

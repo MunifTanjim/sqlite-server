@@ -194,10 +194,10 @@ func TestFlushErrorKeepsSamples(t *testing.T) {
 	ctx := context.Background()
 	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
 	fail := true
-	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) error {
+	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) ([]string, error) {
 		if fail {
 			fail = false
-			return errors.New("boom")
+			return nil, errors.New("boom")
 		}
 		return e.store.SetStorages(ctx, samples)
 	}
@@ -227,12 +227,12 @@ func TestFlushKeepsNewerSampleOnError(t *testing.T) {
 	writeDBFile(t, dir, "a", "data.db", 100)
 	ctx := context.Background()
 	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
-	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) error {
+	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) ([]string, error) {
 		writeDBFile(t, dir, "a", "data.db", 200)
 		if err := s.QueueOne("a"); err != nil {
 			t.Error(err)
 		}
-		return errors.New("boom")
+		return nil, errors.New("boom")
 	}
 	if err := s.QueueOne("a"); err != nil {
 		t.Fatal(err)
@@ -247,5 +247,35 @@ func TestFlushKeepsNewerSampleOnError(t *testing.T) {
 	d, _ := e.store.GetDatabase(ctx, "a")
 	if d.StorageBytes != 200 {
 		t.Fatalf("got %d, want 200", d.StorageBytes)
+	}
+}
+
+func TestFlushSkipsDeletedDatabase(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	dir := t.TempDir()
+	ctx := context.Background()
+	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
+	if err := s.QueueOne("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.DeleteDatabase(ctx, "a", jan); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if recs := e.sink.all(); len(recs) != 0 {
+		t.Fatalf("records for deleted database: %+v", recs)
+	}
+	us, err := e.store.ListUsage(ctx, "2027-01", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(us) != 0 {
+		t.Fatalf("usage rows for deleted database: %+v", us)
 	}
 }

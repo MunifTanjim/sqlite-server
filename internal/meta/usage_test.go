@@ -2,6 +2,8 @@ package meta
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 )
@@ -189,11 +191,15 @@ func TestSetStoragesSkipsDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.UnixMilli(123456)
-	err := s.SetStorages(ctx, []StorageSample{
+	updated, err := s.SetStorages(ctx, []StorageSample{
 		{"a", 100, at}, {"b", 200, at}, {"c", 300, at}, {"ghost", 400, at},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	sort.Strings(updated)
+	if !reflect.DeepEqual(updated, []string{"a", "c"}) {
+		t.Errorf("updated = %v, want [a c]", updated)
 	}
 	for id, want := range map[string]int64{"a": 100, "c": 300} {
 		d, _ := s.GetDatabase(ctx, id)

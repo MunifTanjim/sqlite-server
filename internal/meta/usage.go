@@ -150,27 +150,37 @@ type StorageSample struct {
 	At         time.Time
 }
 
-// SetStorages records the samples in one transaction. Missing and deleted
-// databases are skipped.
-func (s *Store) SetStorages(ctx context.Context, samples []StorageSample) error {
+// SetStorages records the samples in one transaction and returns the ids of
+// the rows it updated. Missing and deleted databases are skipped.
+func (s *Store) SetStorages(ctx context.Context, samples []StorageSample) ([]string, error) {
 	if len(samples) == 0 {
-		return nil
+		return nil, nil
 	}
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx,
 		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stmt.Close()
+	var updated []string
 	for _, sm := range samples {
-		if _, err := stmt.ExecContext(ctx, sm.Bytes, ms(sm.At), sm.DatabaseID); err != nil {
-			return err
+		res, err := stmt.ExecContext(ctx, sm.Bytes, ms(sm.At), sm.DatabaseID)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n > 0 {
+			updated = append(updated, sm.DatabaseID)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
