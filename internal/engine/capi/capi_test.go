@@ -2,6 +2,7 @@ package capi_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,5 +98,67 @@ type rowCount struct{ rows []string }
 func (r *rowCount) Begin([]engine.Col) error { return nil }
 func (r *rowCount) Row(v []engine.Value) error {
 	r.rows = append(r.rows, fmt.Sprintf("%s:%d", v[0].Text, v[1].Int))
+	return nil
+}
+
+func TestExecuteTailErrors(t *testing.T) {
+	eachProfile(t, testExecuteTailErrors)
+}
+
+func testExecuteTailErrors(t *testing.T, lib *capi.Lib) {
+	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "d.db"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	exec := func(sql string) error {
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, nil)
+		return err
+	}
+
+	var ee *engine.Error
+	for _, sql := range []string{
+		"SELECT 1; SELEC 2",
+		"CREATE TABLE t(x); INSERT INTO t VALUES(1)",
+		"SELECT 1; SELECT * FROM nosuch",
+	} {
+		err := exec(sql)
+		if !errors.As(err, &ee) || ee.Code != "SQL_MANY_STATEMENTS" {
+			t.Errorf("%q: err = %v, want SQL_MANY_STATEMENTS", sql, err)
+		}
+	}
+	err = exec("SELECT 1; SELEC 2")
+	if !errors.As(err, &ee) || !strings.Contains(ee.Message, "SELEC") {
+		t.Errorf("SELECT 1; SELEC 2: err = %v, want message naming SELEC", err)
+	}
+	var n int
+	_, err = c.Execute(context.Background(), engine.Stmt{SQL: "SELECT count(*) FROM sqlite_master WHERE name = 't'", WantRows: true}, firstIntSink{&n})
+	if err != nil || n != 0 {
+		t.Errorf("table t: err = %v, rows with value = %d, want table not created", err, n)
+	}
+
+	err = exec("SELECT 1; SELECT 2")
+	if !errors.As(err, &ee) || ee.Code != "SQL_MANY_STATEMENTS" {
+		t.Errorf("SELECT 1; SELECT 2: err = %v, want SQL_MANY_STATEMENTS", err)
+	}
+
+	for _, sql := range []string{"SELECT 1; -- x", "SELECT 1;  "} {
+		if err := exec(sql); err != nil {
+			t.Errorf("%q: %v", sql, err)
+		}
+	}
+}
+
+// firstIntSink stores the first column of the first row.
+type firstIntSink struct{ n *int }
+
+func (firstIntSink) Begin([]engine.Col) error { return nil }
+func (s firstIntSink) Row(v []engine.Value) error {
+	*s.n = int(v[0].Int)
 	return nil
 }

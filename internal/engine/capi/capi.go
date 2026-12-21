@@ -244,18 +244,24 @@ func cstring(s string) ([]byte, uintptr) {
 // prepare compiles the first statement of sql. It returns a zero statement
 // when sql holds none, and the byte offset just past the statement.
 func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
+	st, off, _, err = c.prepareRC(sql)
+	return st, off, err
+}
+
+// prepareRC is prepare that also returns the result code of a failure.
+func (c *conn) prepareRC(sql string) (st uintptr, off int, rc int32, err error) {
 	buf, p := cstring(sql)
 	var tail uintptr
-	rc := c.lib.prepare(c.h, p, -1, &st, &tail)
+	rc = c.lib.prepare(c.h, p, -1, &st, &tail)
 	runtime.KeepAlive(buf)
 	if rc != rcOK {
-		return 0, 0, c.errorFor(rc)
+		return 0, 0, rc, c.errorFor(rc)
 	}
 	off = int(tail - p)
 	if off < 0 || off > len(sql) {
 		off = len(sql)
 	}
-	return st, off, nil
+	return st, off, rcOK, nil
 }
 
 // takeString copies the NUL-terminated string at p, a sqlite3_column_name or
@@ -365,11 +371,19 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 	}
 	defer c.release(st)
 
-	next, _, terr := c.prepare(s.SQL[off:])
-	if terr != nil || next != 0 {
-		if next != 0 {
-			c.release(next)
+	// The tail is prepared before the first statement runs, so a statement
+	// that depends on it (a table it creates) can fail to prepare. A plain
+	// SQLITE_ERROR means a second statement exists. Any other code (busy,
+	// interrupt, out of memory) says nothing about the tail and is returned.
+	next, _, trc, terr := c.prepareRC(s.SQL[off:])
+	if terr != nil {
+		if trc&0xff == rcError {
+			return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement (second statement: " + terr.Error() + ")"}
 		}
+		return engine.ExecResult{}, terr
+	}
+	if next != 0 {
+		c.release(next)
 		return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement"}
 	}
 
