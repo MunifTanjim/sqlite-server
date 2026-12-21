@@ -233,12 +233,16 @@ func (c *conn) Close() error {
 	return nil
 }
 
-// cstring returns s as a NUL-terminated buffer and its address. The caller
-// must keep the buffer alive (runtime.KeepAlive) while the address is used.
-func cstring(s string) ([]byte, uintptr) {
+// cstring returns s as a NUL-terminated, never-empty buffer. Callers pass
+// &b[0] as a *byte. purego converts that pointer to a uintptr for the C call,
+// but a pointer passed to its indirect call escapes, so the buffer is
+// heap-allocated and does not move.
+// Passing a uintptr instead, or a direct call the compiler can see through,
+// would let the buffer stay on the goroutine stack and bring back the bug.
+func cstring(s string) []byte {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
-	return b, uintptr(unsafe.Pointer(&b[0]))
+	return b
 }
 
 // prepare compiles the first statement of sql. It returns a zero statement
@@ -250,14 +254,14 @@ func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
 
 // prepareRC is prepare that also returns the result code of a failure.
 func (c *conn) prepareRC(sql string) (st uintptr, off int, rc int32, err error) {
-	buf, p := cstring(sql)
+	buf := cstring(sql)
 	var tail uintptr
-	rc = c.lib.prepare(c.h, p, -1, &st, &tail)
+	rc = c.lib.prepare(c.h, &buf[0], -1, &st, &tail)
 	runtime.KeepAlive(buf)
 	if rc != rcOK {
 		return 0, 0, rc, c.errorFor(rc)
 	}
-	off = int(tail - p)
+	off = int(tail - uintptr(unsafe.Pointer(&buf[0])))
 	if off < 0 || off > len(sql) {
 		off = len(sql)
 	}
@@ -601,12 +605,12 @@ func (c *conn) bindValue(st uintptr, pos int, v engine.Value) error {
 		rc = c.lib.bindDouble(st, i, v.Float)
 	case engine.KindText:
 		// The buffer is never empty, so empty text binds as '' and not NULL.
-		buf, p := cstring(v.Text)
-		rc = c.lib.bindText(st, i, p, int32(len(v.Text)), sqliteTransient)
+		buf := cstring(v.Text)
+		rc = c.lib.bindText(st, i, &buf[0], int32(len(v.Text)), sqliteTransient)
 		runtime.KeepAlive(buf)
 	case engine.KindBlob:
-		buf, p := cstring(string(v.Blob))
-		rc = c.lib.bindBlob(st, i, p, int32(len(v.Blob)), sqliteTransient)
+		buf := cstring(string(v.Blob))
+		rc = c.lib.bindBlob(st, i, &buf[0], int32(len(v.Blob)), sqliteTransient)
 		runtime.KeepAlive(buf)
 	default:
 		rc = c.lib.bindNull(st, i)

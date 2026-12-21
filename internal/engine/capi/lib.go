@@ -20,15 +20,15 @@ type Lib struct {
 
 	open             func(path string, db *uintptr, flags int32, vfs uintptr) int32
 	closeDB          func(db uintptr) int32
-	prepare          func(db, sql uintptr, nbyte int32, stmt, tail *uintptr) int32
+	prepare          func(db uintptr, sql *byte, nbyte int32, stmt, tail *uintptr) int32
 	step             func(stmt uintptr) int32
 	reset            func(stmt uintptr) int32
 	finalize         func(stmt uintptr) int32
 	bindNull         func(stmt uintptr, i int32) int32
 	bindInt64        func(stmt uintptr, i int32, v int64) int32
 	bindDouble       func(stmt uintptr, i int32, v float64) int32
-	bindText         func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
-	bindBlob         func(stmt uintptr, i int32, p uintptr, n int32, dtor uintptr) int32
+	bindText         func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
+	bindBlob         func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
 	bindParamCount   func(stmt uintptr) int32
 	bindParamName    func(stmt uintptr, i int32) string
 	bindParamIndex   func(stmt uintptr, name string) int32
@@ -238,9 +238,9 @@ func (l *Lib) probeRowCounters() error {
 // probeRun steps sql to the end on h and returns its rows-read and
 // rows-written counters.
 func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
-	buf, p := cstring(sql)
+	buf := cstring(sql)
 	var st, tail uintptr
-	rc := l.prepare(h, p, -1, &st, &tail)
+	rc := l.prepare(h, &buf[0], -1, &st, &tail)
 	runtime.KeepAlive(buf)
 	if st != 0 {
 		defer l.finalize(st)
