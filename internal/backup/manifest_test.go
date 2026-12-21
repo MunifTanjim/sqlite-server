@@ -37,7 +37,7 @@ func TestManifestFailureDoesNotStallSync(t *testing.T) {
 	h.store.failPut(func(key string) bool { return key == ManifestKey("a") })
 	db := h.open("a")
 	defer h.close("a", db)
-	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 && h.state("a").Chain != 0 })
 	if st := h.state("a"); st.Chain != 1 {
 		t.Fatalf("state %+v", st)
 	}

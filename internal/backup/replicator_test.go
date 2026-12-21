@@ -67,6 +67,19 @@ func setVar[T any](t *testing.T, p *T, v T) {
 	t.Cleanup(func() { *p = old })
 }
 
+// setCheckpointThreshold changes checkpointThreshold under the replicator's
+// lock, which Sync holds while reading it, so the runner's own syncs cannot
+// race the write. It returns the previous value.
+func (h *harness) setCheckpointThreshold(id string, n int64) int64 {
+	h.t.Helper()
+	r := h.rep(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old := checkpointThreshold
+	checkpointThreshold = n
+	return old
+}
+
 func newHarness(t *testing.T, opt func(*Options)) *harness {
 	t.Helper()
 	setVar(t, &retryMin, 5*time.Millisecond)
@@ -657,7 +670,7 @@ func TestStoreOutageRecovers(t *testing.T) {
 		db := h.open("a")
 		defer h.close("a", db)
 		c := h.conn(db)
-		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 && h.state("a").Chain != 0 })
 		chain := h.state("a").Chain
 
 		h.store.fail.Store(true)
@@ -785,7 +798,7 @@ func TestOutageLimitNeedsOutageAndBacklog(t *testing.T) {
 		db := h.open("a")
 		defer h.close("a", db)
 		c := h.conn(db)
-		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+		waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 && h.state("a").Chain != 0 })
 		chain := h.state("a").Chain
 
 		h.store.fail.Store(true)
@@ -897,7 +910,7 @@ func TestOutageLimitAppliesToNonStoreErrors(t *testing.T) {
 	db := h.open("a")
 	defer h.close("a", db)
 	c := h.conn(db)
-	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 })
+	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 && h.state("a").Chain != 0 })
 	chain := h.state("a").Chain
 
 	h.store.failEncode.Store(true)
@@ -1157,12 +1170,14 @@ func TestSameSizeWALRestartIsShipped(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		exec(t, c, "INSERT INTO t (v) VALUES (hex(randomblob(500)))")
 	}
-	setVar(t, &checkpointThreshold, 1)
+	orig := h.setCheckpointThreshold("a", 1)
+	// Runs after the deferred close, when no sync can read the variable.
+	t.Cleanup(func() { checkpointThreshold = orig })
 	h.sync("a")
 	if h.rep("a").checkpoints.Load() == 0 {
 		t.Fatal("no checkpoint ran")
 	}
-	checkpointThreshold = 1000
+	h.setCheckpointThreshold("a", orig)
 	h.ageWAL("a")
 	h.sync("a")
 	walReads.Store(0)
