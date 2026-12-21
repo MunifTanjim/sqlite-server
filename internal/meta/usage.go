@@ -11,7 +11,7 @@ type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // ni
 
 // UpdateLimits applies l to the live database id and sets updated_at to now.
 func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.Time) (Database, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET
 			max_size_bytes = COALESCE(?, max_size_bytes),
 			rows_read_quota = COALESCE(?, rows_read_quota),
@@ -22,11 +22,11 @@ func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.
 	if err := requireAffected(res, err); err != nil {
 		return Database{}, err
 	}
-	return s.GetDatabase(ctx, id)
+	return getDatabase(ctx, s.w, id)
 }
 
 func (s *Store) SetStorage(ctx context.Context, id string, bytes int64, at time.Time) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`,
 		bytes, ms(at), id)
 	return requireAffected(res, err)
@@ -50,7 +50,7 @@ func (s *Store) ApplyUsage(ctx context.Context, deltas []UsageDelta, now time.Ti
 	if len(deltas) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func scanUsage(r interface{ Scan(...any) error }, month string) (Usage, error) {
 
 // GetUsage returns zero counters when the database has no usage row for the month.
 func (s *Store) GetUsage(ctx context.Context, id, month string) (Usage, error) {
-	u, err := scanUsage(s.db.QueryRowContext(ctx, usageSelect+` WHERE d.id = ?`, month, id), month)
+	u, err := scanUsage(s.r.QueryRowContext(ctx, usageSelect+` WHERE d.id = ?`, month, id), month)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Usage{DatabaseID: id, Month: month}, nil
 	}
@@ -121,7 +121,7 @@ func (s *Store) ListUsage(ctx context.Context, month, tenantID string) ([]Usage,
 		args = append(args, tenantID)
 	}
 	q += ` ORDER BY d.id`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.r.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +139,7 @@ func (s *Store) ListUsage(ctx context.Context, month, tenantID string) ([]Usage,
 
 // ResetQuotaUsage zeroes the quota counters only; billing counters are kept.
 func (s *Store) ResetQuotaUsage(ctx context.Context, id, month string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.w.ExecContext(ctx,
 		`UPDATE usage SET quota_rows_read = 0, quota_rows_written = 0 WHERE database_id = ? AND month = ?`, id, month)
 	return err
 }

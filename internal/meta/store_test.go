@@ -239,7 +239,7 @@ func TestBackupStateRoundTrip(t *testing.T) {
 
 func TestPurgedAtColumn(t *testing.T) {
 	s := openTest(t)
-	if _, err := s.db.Exec(`UPDATE databases SET purged_at = 1`); err != nil {
+	if _, err := s.w.Exec(`UPDATE databases SET purged_at = 1`); err != nil {
 		t.Fatal(err)
 	}
 }

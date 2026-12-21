@@ -33,7 +33,7 @@ func (s *Store) GetBackupState(ctx context.Context, id string) (BackupState, err
 	var clean, lastSync, lastSnap, lastErrAt sql.NullInt64
 	var lastErr sql.NullString
 	var updated int64
-	err := s.db.QueryRowContext(ctx,
+	err := s.r.QueryRowContext(ctx,
 		`SELECT database_id, chain, txid, wal_salt1, wal_salt2, wal_cksum1, wal_cksum2, wal_offset, sealed,
 			clean_checksum, last_sync_at, last_snapshot_at, last_error, last_error_at, updated_at
 		FROM backups WHERE database_id = ?`, id).
@@ -73,7 +73,7 @@ func (s *Store) PutBackupState(ctx context.Context, b BackupState) error {
 	if b.Sealed {
 		sealed = 1
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.w.ExecContext(ctx,
 		`INSERT INTO backups (database_id, chain, txid, wal_salt1, wal_salt2, wal_cksum1, wal_cksum2, wal_offset, sealed,
 			clean_checksum, last_sync_at, last_snapshot_at, last_error, last_error_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -92,6 +92,6 @@ func (s *Store) PutBackupState(ctx context.Context, b BackupState) error {
 
 // DeleteBackupState removes the state of id; a missing row is not an error.
 func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, id)
+	_, err := s.w.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, id)
 	return err
 }

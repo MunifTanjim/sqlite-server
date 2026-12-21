@@ -37,26 +37,39 @@ type Token struct {
 	RevokedAt                         *time.Time
 }
 
-type Store struct{ db *sql.DB }
+// Store keeps writes on a single connection (w, BEGIN IMMEDIATE) so they queue
+// in Go instead of contending in SQLite's busy handler; reads use r.
+type Store struct{ r, w *sql.DB }
 
 func Open(path string) (*Store, error) {
-	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "synchronous(NORMAL)")
-	dsn := (&url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath(), RawQuery: q.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
+	dsn := func(txlock string) string {
+		q := url.Values{}
+		q.Add("_pragma", "busy_timeout(5000)")
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+		if txlock != "" {
+			q.Set("_txlock", txlock)
+		}
+		return (&url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath(), RawQuery: q.Encode()}).String()
+	}
+	w, err := sql.Open("sqlite", dsn("immediate"))
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(context.Background(), db); err != nil {
-		db.Close()
+	w.SetMaxOpenConns(1)
+	if err := migrate(context.Background(), w); err != nil {
+		w.Close()
 		return nil, fmt.Errorf("meta: migrate: %w", err)
 	}
-	return &Store{db: db}, nil
+	r, err := sql.Open("sqlite", dsn(""))
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	return &Store{r: r, w: w}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error { return errors.Join(s.r.Close(), s.w.Close()) }
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
@@ -90,7 +103,7 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	if !ValidID(d.ID) {
 		return ErrInvalidID
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.w.ExecContext(ctx,
 		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, ms(d.CreatedAt))
 	if isConstraint(err) {
@@ -121,7 +134,11 @@ func (s *Store) GetDatabase(ctx context.Context, id string) (Database, error) {
 	if !ValidID(id) {
 		return Database{}, ErrNotFound
 	}
-	d, err := scanDatabase(s.db.QueryRowContext(ctx,
+	return getDatabase(ctx, s.r, id)
+}
+
+func getDatabase(ctx context.Context, db *sql.DB, id string) (Database, error) {
+	d, err := scanDatabase(db.QueryRowContext(ctx,
 		`SELECT `+dbCols+` FROM databases WHERE id = ? AND deleted_at IS NULL`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Database{}, ErrNotFound
@@ -137,7 +154,7 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 		args = append(args, tenantID)
 	}
 	q += ` ORDER BY created_at, id`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.r.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +171,7 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 }
 
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), ms(now), id)
 	return requireAffected(res, err)
 }
@@ -165,7 +182,7 @@ func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Dat
 	if !ValidID(id) {
 		return Database{}, ErrNotFound
 	}
-	d, err := scanDatabase(s.db.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ?`, id))
+	d, err := scanDatabase(s.r.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Database{}, ErrNotFound
 	}
@@ -177,7 +194,7 @@ func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Dat
 // purged id or one deleted before notBefore, and ErrExists if id is not deleted.
 // It sets updated_at to now.
 func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now time.Time) (Database, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return Database{}, err
 	}
@@ -207,7 +224,7 @@ func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now 
 // ListPurgeable returns the ids of databases deleted before deletedBefore
 // that are not yet purged, in id order.
 func (s *Store) ListPurgeable(ctx context.Context, deletedBefore time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.r.QueryContext(ctx,
 		`SELECT id FROM databases WHERE deleted_at IS NOT NULL AND deleted_at < ? AND purged_at IS NULL ORDER BY id`,
 		ms(deletedBefore))
 	if err != nil {
@@ -227,7 +244,7 @@ func (s *Store) ListPurgeable(ctx context.Context, deletedBefore time.Time) ([]s
 
 // MarkPurged records that the files and backups of deleted database id are gone.
 func (s *Store) MarkPurged(ctx context.Context, id string, now time.Time) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET purged_at = ? WHERE id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL`, ms(now), id)
 	return requireAffected(res, err)
 }
@@ -247,7 +264,7 @@ func requireAffected(res sql.Result, err error) error {
 }
 
 func (s *Store) CreateToken(ctx context.Context, t Token) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.w.ExecContext(ctx,
 		`INSERT INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		t.JTI, t.DatabaseID, t.TenantID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt))
 	if isConstraint(err) {
@@ -260,7 +277,7 @@ func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
 	var t Token
 	var created int64
 	var exp, rev sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.r.QueryRowContext(ctx,
 		`SELECT jti, database_id, tenant_id, access, created_at, expires_at, revoked_at FROM tokens WHERE jti = ?`, jti).
 		Scan(&t.JTI, &t.DatabaseID, &t.TenantID, &t.Access, &created, &exp, &rev)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -276,14 +293,14 @@ func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
 }
 
 func (s *Store) RevokeToken(ctx context.Context, jti string, now time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
+	res, err := s.w.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
 	return requireAffected(res, err)
 }
 
 // ListAllDatabases returns every database row, deleted and purged ones
 // included, in id order.
 func (s *Store) ListAllDatabases(ctx context.Context) ([]Database, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+dbCols+` FROM databases ORDER BY id`)
+	rows, err := s.r.QueryContext(ctx, `SELECT `+dbCols+` FROM databases ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +322,7 @@ func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
 	if !ValidID(d.ID) {
 		return false, ErrInvalidID
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota, ms(d.UpdatedAt))
@@ -320,7 +337,7 @@ func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
 // row d.ID with those of d, if the row is not purged and its updated_at is
 // older than d.UpdatedAt. It reports whether it changed the row.
 func (s *Store) ApplyManifest(ctx context.Context, d Database) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET max_size_bytes = ?, rows_read_quota = ?, rows_written_quota = ?, deleted_at = ?, updated_at = ?
 		WHERE id = ? AND purged_at IS NULL AND updated_at < ?`,
 		d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota, msPtr(d.DeletedAt), ms(d.UpdatedAt),
@@ -335,6 +352,6 @@ func (s *Store) ApplyManifest(ctx context.Context, d Database) (bool, error) {
 // SnapshotTo writes a consistent copy of the store to path with VACUUM INTO.
 // path must not exist.
 func (s *Store) SnapshotTo(ctx context.Context, path string) error {
-	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, path)
+	_, err := s.r.ExecContext(ctx, `VACUUM INTO ?`, path)
 	return err
 }

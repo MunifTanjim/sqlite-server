@@ -11,7 +11,7 @@ import (
 func userVersion(t *testing.T, s *Store) int {
 	t.Helper()
 	var v int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+	if err := s.w.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
 	return v
