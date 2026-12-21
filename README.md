@@ -79,6 +79,9 @@ and checks that the library links only system libraries. It needs `cc`,
   databases and flush usage and metadata. The orchestrator's stop grace period
   (Docker `--stop-timeout`, Kubernetes `terminationGracePeriodSeconds`) must
   exceed it, or the process is killed mid-shutdown.
+- `--idle-timeout DURATION` (default `1m`, env `SQLITE_SERVER_IDLE_TIMEOUT`):
+  how long a database with no activity stays open before it is closed. Closing
+  frees its memory and file descriptors; the next request reopens it.
 
 ## Usage metering and quotas
 
@@ -159,12 +162,27 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
   reaches. It must be at least `--backup-snapshot-interval`.
 - `--deleted-retention` (default `168h`): how long a deleted database and its
   backups are kept before they are purged.
+- `--backup-upload-concurrency` (default `64`): the most backup uploads in
+  flight at once. Lower it if memory is tight. Each in-flight upload buffers
+  data in memory, up to a per-backend limit (see below).
+
+Upload memory depends on the object size and the bucket backend (gocloud.dev
+v0.50.0 defaults):
+
+- Small WAL uploads hold about their own size.
+- Large snapshot and compaction uploads hold up to: S3, about 64 MiB (a 16 MiB
+  first part plus 6 buffers of 8 MiB; objects under 16 MiB are held whole);
+  GCS, 16 MiB; Azure, 40 MiB (5 buffers of 8 MiB).
+
+The worst case with the default of 64 concurrent uploads is about 4 GiB on S3,
+1 GiB on GCS and 2.5 GiB on Azure. It is reached only when that many large
+uploads run at once; with typical WAL uploads it is far lower.
 
 With backups on, each open database uses about 8 file descriptors (data, WAL
 and the shm mapping across 3 engine connections, plus clients). The hard
 `nofile` limit must be at least about 8 times the number of databases open at
-once (the open-database cap is 10000, which is not a flag, so up to about
-80000). Go raises the soft limit to the hard limit at startup.
+once (the cap is `--max-open`, so up to about 8 times that value). Go raises
+the soft limit to the hard limit at startup.
 
 ### Layout
 
@@ -231,6 +249,17 @@ databases without a backup are skipped. Start `serve` on the directory
 afterwards; each recovered database starts a new backup chain when first
 opened. Anything written after the last upload is lost, at most about one
 second per database and about one minute of meta changes.
+
+## Sizing open databases
+
+`--max-open` (default `10000`) is a soft limit on open databases. When it is
+reached, the least recently used unreferenced database is closed. Memory is
+about the number of open databases times 0.5 MB. Under churn, the number of
+open databases is about the open rate times `--idle-timeout`. Choose
+`--max-open` so that the limit times 0.5 MB fits in memory. With backups on,
+add the upload memory (see `--backup-upload-concurrency` under Backups): the
+concurrency times the per-upload figure for your backend, up to 4 GiB on S3 at
+the default. The file descriptor limit also scales with `--max-open`.
 
 ## Development
 

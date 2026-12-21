@@ -86,7 +86,7 @@ func newHarness(t *testing.T, opt func(*Options)) *harness {
 	setVar(t, &retryMax, 20*time.Millisecond)
 	eng := enginetest.Engine(t)
 	dir := t.TempDir()
-	st, err := OpenStore(context.Background(), "file://"+filepath.Join(dir, "bucket")+"?create_dir=true")
+	st, err := OpenStore(context.Background(), "file://"+filepath.Join(dir, "bucket")+"?create_dir=true", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

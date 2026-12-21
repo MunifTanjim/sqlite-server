@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/config"
 )
 
 func TestDBLimiter(t *testing.T) {
@@ -135,4 +137,17 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 		<-w.unblock
 	}
 	return w.ResponseRecorder.Write(p)
+}
+
+func TestMaxOpenFlagBoundsOpenDatabases(t *testing.T) {
+	f := newFixtureWith(t, func(c *config.Config) { c.MaxOpen = 2 })
+	for _, id := range []string{"a", "b", "c"} {
+		f.createDB(id)
+		if rec := f.post("/db/"+id+"/v3/pipeline", f.token(id)); rec.Code != 200 {
+			t.Fatalf("%s: status %d: %s", id, rec.Code, rec.Body)
+		}
+		if n := f.s.manager.OpenCount(); n > 2 {
+			t.Fatalf("%d databases open after %s, want at most 2", n, id)
+		}
+	}
 }

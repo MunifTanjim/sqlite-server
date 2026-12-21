@@ -16,7 +16,7 @@ const cpPageSize = 512
 
 func cpStore(t *testing.T) Store {
 	t.Helper()
-	st, err := OpenStore(context.Background(), "file://"+filepath.Join(t.TempDir(), "bucket")+"?create_dir=true")
+	st, err := OpenStore(context.Background(), "file://"+filepath.Join(t.TempDir(), "bucket")+"?create_dir=true", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

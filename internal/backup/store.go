@@ -41,34 +41,38 @@ type Store interface {
 	Close() error
 }
 
-// OpenStore opens a bucket URL: file://, s3://, gs:// or azblob://.
-func OpenStore(ctx context.Context, url string) (Store, error) {
+// DefaultMaxConcurrentPuts is the upload limit used when OpenStore gets
+// maxPuts <= 0.
+const DefaultMaxConcurrentPuts = 64
+
+// OpenStore opens a bucket URL: file://, s3://, gs:// or azblob://. At most
+// maxPuts uploads run at once; each may buffer several upload parts, so
+// without a bound memory would grow with the number of open databases after
+// an outage or a restart. maxPuts <= 0 means DefaultMaxConcurrentPuts.
+func OpenStore(ctx context.Context, url string, maxPuts int) (Store, error) {
 	b, err := blob.OpenBucket(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("open backup store: %w", err)
 	}
-	return &bucketStore{b: b}, nil
+	if maxPuts <= 0 {
+		maxPuts = DefaultMaxConcurrentPuts
+	}
+	return &bucketStore{b: b, slots: make(chan struct{}, maxPuts)}, nil
 }
 
-type bucketStore struct{ b *blob.Bucket }
-
-// maxConcurrentPuts bounds uploads in flight across all stores. Each Put may
-// buffer several upload parts, so without a bound memory would grow with the
-// number of open databases after an outage or a restart.
-const maxConcurrentPuts = 16
-
-// putSlots holds one token per Put in flight. A variable so tests can
-// change it.
-var putSlots = make(chan struct{}, maxConcurrentPuts)
+type bucketStore struct {
+	b *blob.Bucket
+	// slots holds one token per Put in flight.
+	slots chan struct{}
+}
 
 func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
-	slots := putSlots
 	select {
-	case slots <- struct{}{}:
+	case s.slots <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer func() { <-slots }()
+	defer func() { <-s.slots }()
 	// Cancelling the context before Close discards a partial write.
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()

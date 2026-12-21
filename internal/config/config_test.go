@@ -33,6 +33,9 @@ func TestDefaults(t *testing.T) {
 	if c.UsageSink != "none" || c.UsageWebhookToken != "" || c.UsageFlushInterval != 30*time.Second || c.StorageSampleInterval != 5*time.Minute {
 		t.Fatalf("unexpected metering defaults: %+v", c)
 	}
+	if c.BackupUploadConcurrency != 64 || c.MaxOpen != 10000 {
+		t.Fatalf("BackupUploadConcurrency = %d, MaxOpen = %d", c.BackupUploadConcurrency, c.MaxOpen)
+	}
 	if c.KeyFile != filepath.Join("./data", "token-key.pem") {
 		t.Fatalf("KeyFile = %q", c.KeyFile)
 	}
@@ -183,5 +186,38 @@ func TestBackupRetentionBelowSnapshotInterval(t *testing.T) {
 	_, err := Load([]string{"--admin-token", tok, "--backup-retention", "1h", "--backup-snapshot-interval", "2h"}, envOf(nil))
 	if err == nil || !strings.Contains(err.Error(), "backup-retention must be at least backup-snapshot-interval") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOpenLimitFlags(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--max-open", "500", "--backup-upload-concurrency", "8"}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxOpen != 500 || c.BackupUploadConcurrency != 8 {
+		t.Fatalf("MaxOpen = %d, BackupUploadConcurrency = %d", c.MaxOpen, c.BackupUploadConcurrency)
+	}
+	for _, f := range []string{"--max-open", "--backup-upload-concurrency"} {
+		if _, err := Load([]string{"--admin-token", tok, f, "0"}, envOf(nil)); err == nil {
+			t.Fatalf("%s 0 accepted", f)
+		}
+	}
+}
+
+func TestOpenLimitEnv(t *testing.T) {
+	for _, k := range []string{"SQLITE_SERVER_MAX_OPEN", "SQLITE_SERVER_BACKUP_UPLOAD_CONCURRENCY"} {
+		if _, err := Load([]string{"--admin-token", tok}, envOf(map[string]string{k: "0"})); err == nil {
+			t.Errorf("%s=0 accepted", k)
+		}
+	}
+	c, err := Load([]string{"--admin-token", tok}, envOf(map[string]string{
+		"SQLITE_SERVER_MAX_OPEN":                  "7",
+		"SQLITE_SERVER_BACKUP_UPLOAD_CONCURRENCY": "7",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxOpen != 7 || c.BackupUploadConcurrency != 7 {
+		t.Fatalf("MaxOpen = %d, BackupUploadConcurrency = %d, want 7", c.MaxOpen, c.BackupUploadConcurrency)
 	}
 }

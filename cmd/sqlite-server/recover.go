@@ -45,7 +45,7 @@ func recoverNode(args []string) error {
 	if err != nil {
 		return fmt.Errorf("recover: load engine library %w (build it with %q)", err, "make engine")
 	}
-	st, err := backup.OpenStore(ctx, *url)
+	st, err := backup.OpenStore(ctx, *url, 0)
 	if err != nil {
 		return fmt.Errorf("recover: %w", err)
 	}

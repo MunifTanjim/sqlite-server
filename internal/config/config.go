@@ -16,13 +16,15 @@ import (
 const minAdminTokenLen = 32
 
 type Config struct {
-	Listen           string
-	AdminListen      string
-	DataDir          string
-	BaseDomain       string
-	AdminToken       string
-	KeyFile          string
-	IdleTimeout      time.Duration
+	Listen      string
+	AdminListen string
+	DataDir     string
+	BaseDomain  string
+	AdminToken  string
+	KeyFile     string
+	IdleTimeout time.Duration
+	// MaxOpen is a soft limit on open databases.
+	MaxOpen          int
 	StreamTimeout    time.Duration
 	ShutdownTimeout  time.Duration
 	MaxRequestBytes  int64
@@ -59,6 +61,8 @@ type Config struct {
 	BackupSnapshotInterval time.Duration
 	// BackupRetention is how far back point-in-time restore reaches.
 	BackupRetention time.Duration
+	// BackupUploadConcurrency bounds backup uploads in flight.
+	BackupUploadConcurrency int
 	// DeletedRetention is how long a deleted database's backups are kept.
 	DeletedRetention time.Duration
 }
@@ -81,7 +85,10 @@ const (
 	DefaultBackupSyncInterval     = time.Second
 	DefaultBackupSnapshotInterval = 24 * time.Hour
 	DefaultBackupRetention        = 168 * time.Hour
-	DefaultDeletedRetention       = 168 * time.Hour
+
+	DefaultBackupUploadConcurrency = 64
+	DefaultMaxOpen                 = 10000
+	DefaultDeletedRetention        = 168 * time.Hour
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -112,10 +119,12 @@ func Load(args []string, env func(string) string) (Config, error) {
 		UsageFlushInterval:    DefaultUsageFlushInterval,
 		StorageSampleInterval: DefaultStorageSampleInterval,
 
-		BackupSyncInterval:     DefaultBackupSyncInterval,
-		BackupSnapshotInterval: DefaultBackupSnapshotInterval,
-		BackupRetention:        DefaultBackupRetention,
-		DeletedRetention:       DefaultDeletedRetention,
+		BackupSyncInterval:      DefaultBackupSyncInterval,
+		BackupSnapshotInterval:  DefaultBackupSnapshotInterval,
+		BackupRetention:         DefaultBackupRetention,
+		BackupUploadConcurrency: DefaultBackupUploadConcurrency,
+		MaxOpen:                 DefaultMaxOpen,
+		DeletedRetention:        DefaultDeletedRetention,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -125,6 +134,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.AdminToken, "admin-token", "", "admin API token (at least 32 characters)")
 	fs.StringVar(&c.KeyFile, "key-file", "", "token signing key file (default <data-dir>/token-key.pem)")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", c.IdleTimeout, "idle time before a database is closed")
+	fs.IntVar(&c.MaxOpen, "max-open", c.MaxOpen, "maximum open databases")
 	fs.DurationVar(&c.StreamTimeout, "stream-timeout", c.StreamTimeout, "idle time before a stream expires")
 	fs.DurationVar(&c.ShutdownTimeout, "shutdown-timeout", c.ShutdownTimeout, "graceful shutdown timeout")
 	fs.Int64Var(&c.MaxRequestBytes, "max-request-bytes", c.MaxRequestBytes, "maximum request body size")
@@ -145,6 +155,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.BackupSyncInterval, "backup-sync-interval", c.BackupSyncInterval, "interval for shipping new changes to the backup bucket")
 	fs.DurationVar(&c.BackupSnapshotInterval, "backup-snapshot-interval", c.BackupSnapshotInterval, "interval between full backup snapshots")
 	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
+	fs.IntVar(&c.BackupUploadConcurrency, "backup-upload-concurrency", c.BackupUploadConcurrency, "maximum backup uploads in flight")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention, "how long a deleted database's backups are kept")
 
 	// Apply env values as defaults, so explicit flags override them.
@@ -218,6 +229,8 @@ func (c Config) validateLimits() error {
 		{"max-concurrent-per-db", int64(c.MaxConcurrentPerDB)},
 		{"max-streams-per-db", int64(c.MaxStreamsPerDB)},
 		{"max-streams", int64(c.MaxStreams)},
+		{"max-open", int64(c.MaxOpen)},
+		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
 	} {
 		if n.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)

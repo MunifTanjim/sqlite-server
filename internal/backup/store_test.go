@@ -16,7 +16,7 @@ import (
 
 func TestFileStoreRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	s, err := OpenStore(ctx, "file://"+t.TempDir())
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,9 +107,8 @@ func (r *gateReader) Read(p []byte) (int, error) {
 }
 
 func TestPutConcurrencyIsBounded(t *testing.T) {
-	setVar(t, &putSlots, make(chan struct{}, 3))
 	ctx := context.Background()
-	s, err := OpenStore(ctx, "file://"+t.TempDir())
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +149,7 @@ func TestPutConcurrencyIsBounded(t *testing.T) {
 
 func TestListDirs(t *testing.T) {
 	ctx := context.Background()
-	s, err := OpenStore(ctx, "file://"+t.TempDir())
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,4 +166,36 @@ func TestListDirs(t *testing.T) {
 	if got, err := s.ListDirs(ctx, "none/"); err != nil || len(got) != 0 {
 		t.Fatalf("ListDirs of a missing prefix = %v, %v", got, err)
 	}
+}
+
+func TestOpenStoreDefaultLimit(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	gate := make(chan struct{})
+	var reached atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < DefaultMaxConcurrentPuts+1; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Put(ctx, fmt.Sprintf("k/%d", i), &gateReader{gate: gate, reached: &reached}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	waitFor(t, "puts to start", func() bool { return reached.Load() >= int32(DefaultMaxConcurrentPuts) })
+	time.Sleep(50 * time.Millisecond)
+	if n := reached.Load(); n != int32(DefaultMaxConcurrentPuts) {
+		t.Fatalf("%d Puts in flight, want %d", n, DefaultMaxConcurrentPuts)
+	}
+	if DefaultMaxConcurrentPuts != 64 {
+		t.Fatalf("default = %d, want 64", DefaultMaxConcurrentPuts)
+	}
+	close(gate)
+	wg.Wait()
 }

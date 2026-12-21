@@ -127,7 +127,7 @@ func New(cfg config.Config) (*Server, error) {
 	case cfg.Engine == string(capi.ProfileTurso):
 		slog.Warn("backups are disabled with --engine turso")
 	default:
-		backupStore, err = backup.OpenStore(context.Background(), cfg.BackupURL)
+		backupStore, err = backup.OpenStore(context.Background(), cfg.BackupURL, cfg.BackupUploadConcurrency)
 		if err != nil {
 			reg.Close()
 			store.Close()
@@ -154,6 +154,7 @@ func New(cfg config.Config) (*Server, error) {
 	var s *Server
 	mopts := dbmanager.Options{
 		IdleTimeout: cfg.IdleTimeout,
+		MaxOpen:     cfg.MaxOpen,
 		OnClose:     func(id string) { s.sampleOnClose(id) },
 	}
 	if backups != nil {

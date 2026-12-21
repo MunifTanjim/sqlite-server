@@ -458,7 +458,7 @@ func TestBackupDisabled(t *testing.T) {
 // backupFix is a fixture whose backup service writes to a file:// store.
 func backupFix(t *testing.T, now func() time.Time) (*fix, backup.Store) {
 	t.Helper()
-	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +620,7 @@ func TestRestoreTimesOutOnStalledStorage(t *testing.T) {
 	old := restoreTimeout
 	restoreTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { restoreTimeout = old })
-	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func (blockingPutStore) Put(ctx context.Context, key string, r io.Reader) error 
 
 func TestManifestWriteIsBounded(t *testing.T) {
 	t.Cleanup(backup.SetManifestTimeout(100 * time.Millisecond))
-	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir())
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
