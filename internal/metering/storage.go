@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -40,6 +41,10 @@ type Sampler struct {
 	Interval time.Duration // default 5m
 	Now      func() time.Time
 	Logger   *slog.Logger
+
+	mu          sync.Mutex
+	pending     map[string]meta.StorageSample
+	setStorages func(context.Context, []meta.StorageSample) error // test seam; defaults to Store.SetStorages
 }
 
 func (s *Sampler) now() time.Time {
@@ -66,6 +71,61 @@ func (s *Sampler) SampleOne(ctx context.Context, id string) error {
 		return err
 	}
 	s.Meter.SetStorage(id, n)
+	return nil
+}
+
+// QueueOne measures database id now and keeps the sample until the next Flush.
+// A later sample for the same id replaces an earlier one.
+func (s *Sampler) QueueOne(id string) error {
+	n, err := DatabaseSize(s.DataDir, id)
+	if err != nil {
+		return err
+	}
+	sm := meta.StorageSample{DatabaseID: id, Bytes: n, At: s.now()}
+	s.mu.Lock()
+	if s.pending == nil {
+		s.pending = map[string]meta.StorageSample{}
+	}
+	s.pending[id] = sm
+	s.mu.Unlock()
+	return nil
+}
+
+// Flush writes the queued samples in one transaction and then queues each for
+// the next usage record. On error the samples are kept, except those replaced
+// by a newer QueueOne in the meantime.
+func (s *Sampler) Flush(ctx context.Context) error {
+	s.mu.Lock()
+	batch := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+	if len(batch) == 0 {
+		return nil
+	}
+	samples := make([]meta.StorageSample, 0, len(batch))
+	for _, sm := range batch {
+		samples = append(samples, sm)
+	}
+	write := s.setStorages
+	if write == nil {
+		write = s.Store.SetStorages
+	}
+	if err := write(ctx, samples); err != nil {
+		s.mu.Lock()
+		if s.pending == nil {
+			s.pending = make(map[string]meta.StorageSample, len(batch))
+		}
+		for id, sm := range batch {
+			if _, newer := s.pending[id]; !newer {
+				s.pending[id] = sm
+			}
+		}
+		s.mu.Unlock()
+		return err
+	}
+	for _, sm := range samples {
+		s.Meter.SetStorage(sm.DatabaseID, sm.Bytes)
+	}
 	return nil
 }
 

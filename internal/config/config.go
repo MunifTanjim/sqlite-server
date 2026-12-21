@@ -96,7 +96,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		DataDir:          "./data",
 		IdleTimeout:      60 * time.Second,
 		StreamTimeout:    15 * time.Second,
-		ShutdownTimeout:  15 * time.Second,
+		ShutdownTimeout:  30 * time.Second,
 		MaxRequestBytes:  defaultMaxBytes,
 		MaxResponseBytes: defaultMaxBytes,
 

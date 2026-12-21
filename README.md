@@ -74,6 +74,11 @@ and checks that the library links only system libraries. It needs `cc`,
   and fails with code `SQLITE_INTERRUPT` and message
   `statement timed out after 30s`. It applies to each execute, batch step,
   cursor step and to a whole sequence.
+- `--shutdown-timeout DURATION` (default `30s`, env
+  `SQLITE_SERVER_SHUTDOWN_TIMEOUT`): the time allowed to drain requests, close
+  databases and flush usage and metadata. The orchestrator's stop grace period
+  (Docker `--stop-timeout`, Kubernetes `terminationGracePeriodSeconds`) must
+  exceed it, or the process is killed mid-shutdown.
 
 ## Usage metering and quotas
 
@@ -87,7 +92,9 @@ at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
   metadata store and the sink. A crash loses at most one interval.
 - `--storage-sample-interval DURATION` (default `5m`, env
   `SQLITE_SERVER_STORAGE_SAMPLE_INTERVAL`): how often open databases are sized.
-  Every database is also sized at startup, and when it closes.
+  Every database is also sized at startup, and when it closes. Sizes taken on
+  close are queued and written in one transaction every 5 seconds and at
+  shutdown.
 
 Row counts come from the engine's per-statement counters, which are C `int`s:
 a single statement's count saturates at 2^31-1 (2,147,483,647), so a statement

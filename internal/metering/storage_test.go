@@ -2,11 +2,14 @@ package metering
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
 func writeDBFile(t *testing.T, dir, id, name string, n int) {
@@ -151,4 +154,98 @@ func TestRunSamplesOpenIDsEveryInterval(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestQueueOneWritesOnFlush(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	dir := t.TempDir()
+	writeDBFile(t, dir, "a", "data.db", 4096)
+	ctx := context.Background()
+	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
+	if err := s.QueueOne("a"); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := e.store.GetDatabase(ctx, "a")
+	if d.StorageBytes != 0 {
+		t.Fatalf("stored before flush: %d", d.StorageBytes)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = e.store.GetDatabase(ctx, "a")
+	if d.StorageBytes != 4096 || d.StorageSampledAt == nil || !d.StorageSampledAt.Equal(jan) {
+		t.Fatalf("got %d at %v", d.StorageBytes, d.StorageSampledAt)
+	}
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recs := e.sink.all()
+	if len(recs) != 1 || recs[0].StorageBytes != 4096 {
+		t.Fatalf("records %+v", recs)
+	}
+}
+
+func TestFlushErrorKeepsSamples(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	dir := t.TempDir()
+	writeDBFile(t, dir, "a", "data.db", 4096)
+	ctx := context.Background()
+	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
+	fail := true
+	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) error {
+		if fail {
+			fail = false
+			return errors.New("boom")
+		}
+		return e.store.SetStorages(ctx, samples)
+	}
+	if err := s.QueueOne("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("want error")
+	}
+	d, _ := e.store.GetDatabase(ctx, "a")
+	if d.StorageBytes != 0 {
+		t.Fatalf("stored after failed flush: %d", d.StorageBytes)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = e.store.GetDatabase(ctx, "a")
+	if d.StorageBytes != 4096 {
+		t.Fatalf("got %d", d.StorageBytes)
+	}
+}
+
+func TestFlushKeepsNewerSampleOnError(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	dir := t.TempDir()
+	writeDBFile(t, dir, "a", "data.db", 100)
+	ctx := context.Background()
+	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Now: e.clock.Now}
+	s.setStorages = func(ctx context.Context, samples []meta.StorageSample) error {
+		writeDBFile(t, dir, "a", "data.db", 200)
+		if err := s.QueueOne("a"); err != nil {
+			t.Error(err)
+		}
+		return errors.New("boom")
+	}
+	if err := s.QueueOne("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("want error")
+	}
+	s.setStorages = nil
+	if err := s.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := e.store.GetDatabase(ctx, "a")
+	if d.StorageBytes != 200 {
+		t.Fatalf("got %d, want 200", d.StorageBytes)
+	}
 }

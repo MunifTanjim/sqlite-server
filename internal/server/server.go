@@ -73,6 +73,9 @@ var wrapBackupStore = func(s backup.Store) backup.Store { return s }
 
 const onCloseSampleTimeout = 5 * time.Second
 
+// storageFlushInterval is how often size samples taken on close are written.
+const storageFlushInterval = 5 * time.Second
+
 func New(cfg config.Config) (*Server, error) {
 	cfg = withDefaults(cfg)
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "dbs")} {
@@ -470,7 +473,7 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	// The background loops outlive HTTP shutdown; closeResources stops them.
 	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.bgCancel = bgCancel
-	s.bg.Add(3)
+	s.bg.Add(4)
 	if s.metaBackup != nil {
 		s.bg.Add(1)
 		go func() { defer s.bg.Done(); s.metaBackup.Run(bgCtx) }()
@@ -478,6 +481,7 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	go func() { defer s.bg.Done(); s.meter.Run(bgCtx) }()
 	go func() { defer s.bg.Done(); s.sampler.Run(bgCtx, s.manager.OpenIDs) }()
 	go func() { defer s.bg.Done(); s.runPurge(bgCtx) }()
+	go func() { defer s.bg.Done(); s.runStorageFlush(bgCtx) }()
 
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()
@@ -518,10 +522,25 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 }
 
 func (s *Server) sampleOnClose(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), onCloseSampleTimeout)
-	defer cancel()
-	if err := s.sampler.SampleOne(ctx, id); err != nil && !errors.Is(err, meta.ErrNotFound) {
+	if err := s.sampler.QueueOne(id); err != nil {
 		slog.Error("metering: sample storage on close", "db", id, "err", err)
+	}
+}
+
+func (s *Server) runStorageFlush(ctx context.Context) {
+	t := time.NewTicker(storageFlushInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fctx, cancel := context.WithTimeout(ctx, onCloseSampleTimeout)
+			if err := s.sampler.Flush(fctx); err != nil && ctx.Err() == nil {
+				slog.Error("metering: flush storage samples", "err", err)
+			}
+			cancel()
+		}
 	}
 }
 
@@ -555,11 +574,14 @@ func (s *Server) doCloseResources() error {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
 		}
 	}
-	// The usage flush and the final meta upload share the one shutdown
-	// deadline with the final syncs above. Past it they fail fast; the meta
-	// backup is then at most one interval old.
+	// The size-sample flush, the usage flush and the final meta upload share
+	// the one shutdown deadline with the final syncs above. Past it they fail
+	// fast; the meta backup is then at most one interval old.
 	fctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	if err := s.sampler.Flush(fctx); err != nil {
+		errs = append(errs, fmt.Errorf("server: flush storage samples: %w", err))
+	}
 	if err := s.meter.Close(fctx); err != nil {
 		errs = append(errs, fmt.Errorf("server: flush usage: %w", err))
 	}

@@ -143,3 +143,34 @@ func (s *Store) ResetQuotaUsage(ctx context.Context, id, month string) error {
 		`UPDATE usage SET quota_rows_read = 0, quota_rows_written = 0 WHERE database_id = ? AND month = ?`, id, month)
 	return err
 }
+
+type StorageSample struct {
+	DatabaseID string
+	Bytes      int64
+	At         time.Time
+}
+
+// SetStorages records the samples in one transaction. Missing and deleted
+// databases are skipped.
+func (s *Store) SetStorages(ctx context.Context, samples []StorageSample) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx,
+		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, sm := range samples {
+		if _, err := stmt.ExecContext(ctx, sm.Bytes, ms(sm.At), sm.DatabaseID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

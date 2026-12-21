@@ -19,7 +19,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Listen != ":8080" || c.AdminListen != "127.0.0.1:8081" || c.DataDir != "./data" ||
-		c.IdleTimeout != 60*time.Second || c.StreamTimeout != 15*time.Second || c.ShutdownTimeout != 15*time.Second ||
+		c.IdleTimeout != 60*time.Second || c.StreamTimeout != 15*time.Second || c.ShutdownTimeout != 30*time.Second ||
 		c.MaxRequestBytes != 10<<20 || c.MaxResponseBytes != 10<<20 || c.BaseDomain != "" {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}

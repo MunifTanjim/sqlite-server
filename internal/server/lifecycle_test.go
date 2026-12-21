@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -228,5 +230,66 @@ func TestNewRejectsBadUsageSink(t *testing.T) {
 	cfg.UsageSink = "bogus"
 	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "--usage-sink") {
 		t.Fatalf("err = %v, want error naming --usage-sink", err)
+	}
+}
+
+func TestShutdownFlushesCloseSamples(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.s.cfg
+	cfg.Engine = "sqlite"
+	cfg.EngineLib = enginetest.LibPath(t, "sqlite")
+	f = rebuild(t, f, cfg)
+	f.createDB("abc")
+	tok := f.token("abc")
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+
+	body := pipe("", "CREATE TABLE t(x)", "INSERT INTO t VALUES (1),(2),(3)", "close")
+	req, _ := http.NewRequest("POST", "http://"+cl.Addr().String()+"/db/abc/v3/pipeline", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+
+	fi, err := os.Stat(filepath.Join(f.s.cfg.DataDir, "dbs", "abc", "data.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(f.s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.closeResources()
+	d, err := s2.store.GetDatabase(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.StorageBytes != fi.Size() || d.StorageSampledAt == nil {
+		t.Fatalf("storage_bytes=%d sampled_at=%v, want %d and set", d.StorageBytes, d.StorageSampledAt, fi.Size())
 	}
 }

@@ -175,3 +175,38 @@ func TestSetStorage(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestSetStoragesSkipsDeleted(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "")
+	mkDB(t, s, "b", "")
+	mkDB(t, s, "c", "")
+	if err := s.SetStorage(ctx, "b", 7, time.UnixMilli(5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDatabase(ctx, "b", time.UnixMilli(10)); err != nil {
+		t.Fatal(err)
+	}
+	at := time.UnixMilli(123456)
+	err := s.SetStorages(ctx, []StorageSample{
+		{"a", 100, at}, {"b", 200, at}, {"c", 300, at}, {"ghost", 400, at},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int64{"a": 100, "c": 300} {
+		d, _ := s.GetDatabase(ctx, id)
+		if d.StorageBytes != want || d.StorageSampledAt == nil || !d.StorageSampledAt.Equal(at) {
+			t.Errorf("%s: got %+v", id, d)
+		}
+	}
+	var bytes int64
+	var sampled int64
+	if err := s.r.QueryRowContext(ctx, `SELECT storage_bytes, storage_sampled_at FROM databases WHERE id = 'b'`).Scan(&bytes, &sampled); err != nil {
+		t.Fatal(err)
+	}
+	if bytes != 7 || sampled != 5 {
+		t.Errorf("deleted row changed: bytes=%d sampled=%d", bytes, sampled)
+	}
+}
