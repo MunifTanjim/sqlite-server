@@ -70,10 +70,16 @@ type countingStore struct {
 	applying, release chan struct{}
 	// If set, called after ApplyUsage commits.
 	afterApply func()
+	// If set, called at GetDatabase entry, at GetUsage entry, and after
+	// GetUsage has read the store but before it returns.
+	beforeGetD, beforeGetU, afterGetU func(id string)
 }
 
 func (c *countingStore) GetDatabase(ctx context.Context, id string) (meta.Database, error) {
 	c.calls.Add(1)
+	if c.beforeGetD != nil {
+		c.beforeGetD(id)
+	}
 	if c.failGetD.Load() {
 		return meta.Database{}, errInjected
 	}
@@ -82,7 +88,45 @@ func (c *countingStore) GetDatabase(ctx context.Context, id string) (meta.Databa
 
 func (c *countingStore) GetUsage(ctx context.Context, id, month string) (meta.Usage, error) {
 	c.calls.Add(1)
-	return c.s.GetUsage(ctx, id, month)
+	if c.beforeGetU != nil {
+		c.beforeGetU(id)
+	}
+	u, err := c.s.GetUsage(ctx, id, month)
+	if c.afterGetU != nil {
+		c.afterGetU(id)
+	}
+	return u, err
+}
+
+// gate blocks the first call to wait until release is closed.
+type gate struct {
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func newGate() *gate {
+	return &gate{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gate) wait() {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		<-g.release
+	}
+}
+
+// waitFor fails the test if ch does not become ready within 5s.
+func waitFor[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
 }
 
 func (c *countingStore) ApplyUsage(ctx context.Context, d []meta.UsageDelta, now time.Time) error {
@@ -349,6 +393,211 @@ func TestStatusCountsBatchDuringCommit(t *testing.T) {
 	}
 	if !e.status(t, "a").WriteBlocked {
 		t.Fatal("10 of 10 after commit")
+	}
+}
+
+func TestStatusLoadDoesNotWaitForFlush(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	e.mkDB(t, "b", "t1", 0, 0)
+	e.m.Record("a", 0, 1)
+	e.cs.applying, e.cs.release = make(chan struct{}), make(chan struct{})
+	flushed := make(chan error, 1)
+	go func() { flushed <- e.m.Flush(context.Background()) }()
+	waitFor(t, e.cs.applying, "ApplyUsage")
+
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := e.m.Status(context.Background(), "b")
+		loaded <- err
+	}()
+	timedOut := false
+	select {
+	case err := <-loaded:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(time.Second):
+		timedOut = true
+		t.Error("cold Status waited for the flush's store commit")
+	}
+	close(e.cs.release)
+	if err := waitFor(t, flushed, "Flush"); err != nil {
+		t.Fatal(err)
+	}
+	if timedOut {
+		waitFor(t, loaded, "Status")
+	}
+}
+
+// A cold load racing a commit must count every row exactly once. The load's
+// store read happens (a) before the commit's ApplyUsage or (b) after it, but
+// before commit has cleared inflight.
+func TestStatusLoadRacingCommitIsExact(t *testing.T) {
+	setup := func(t *testing.T) *env {
+		e := newEnv(t, nil)
+		e.mkDB(t, "a", "t1", 0, 10)
+		e.m.Record("a", 0, 3)
+		if err := e.m.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.m.Invalidate("a") // stored quota usage 3, not cached
+		return e
+	}
+	statusAsync := func(e *env) <-chan error {
+		ch := make(chan error, 1)
+		go func() {
+			_, err := e.m.Status(context.Background(), "a")
+			ch <- err
+		}()
+		return ch
+	}
+	flushAsync := func(e *env) <-chan error {
+		ch := make(chan error, 1)
+		go func() { ch <- e.m.Flush(context.Background()) }()
+		return ch
+	}
+	onlyA := func(f func()) func(string) {
+		return func(id string) {
+			if id == "a" {
+				f()
+			}
+		}
+	}
+
+	t.Run("read before apply", func(t *testing.T) {
+		e := setup(t)
+		g := newGate()
+		e.cs.afterGetU = onlyA(g.wait) // the value is read at entry
+		loaded := statusAsync(e)
+		waitFor(t, g.entered, "GetUsage")
+		e.m.Record("a", 0, 5)
+		if err := waitFor(t, flushAsync(e), "Flush"); err != nil {
+			t.Fatal(err)
+		}
+		close(g.release)
+		if err := waitFor(t, loaded, "Status"); err != nil {
+			t.Fatal(err)
+		}
+		e.m.Record("a", 0, 2)
+		if !e.status(t, "a").WriteBlocked {
+			t.Fatal("3 stored + 5 flushed during load + 2 pending of 10 must block")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		last    uint64
+		blocked bool
+	}{{"read after apply at quota", 2, true}, {"read after apply below quota", 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			readGate, applyGate := newGate(), newGate()
+			readDone := make(chan struct{})
+			var readOnce sync.Once
+			e.cs.beforeGetU = onlyA(readGate.wait)
+			e.cs.afterGetU = onlyA(func() { readOnce.Do(func() { close(readDone) }) })
+			e.cs.afterApply = applyGate.wait
+
+			loaded := statusAsync(e)
+			waitFor(t, readGate.entered, "GetUsage")
+			e.m.Record("a", 0, 5)
+			flushed := flushAsync(e)
+			waitFor(t, applyGate.entered, "ApplyUsage committed")
+			close(readGate.release)
+			waitFor(t, readDone, "GetUsage read")
+			close(applyGate.release)
+			if err := waitFor(t, flushed, "Flush"); err != nil {
+				t.Fatal(err)
+			}
+			if err := waitFor(t, loaded, "Status"); err != nil {
+				t.Fatal(err)
+			}
+			e.m.Record("a", 0, tc.last)
+			if got := e.status(t, "a").WriteBlocked; got != tc.blocked {
+				t.Fatalf("3+5+%d of 10: WriteBlocked = %v, want %v", tc.last, got, tc.blocked)
+			}
+		})
+	}
+}
+
+func TestConcurrentStatusLoadsShareOneRead(t *testing.T) {
+	const n = 20
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	started := make(chan struct{}, n)
+	var getD atomic.Int64
+	e.cs.beforeGetD = func(id string) {
+		if id != "a" {
+			return
+		}
+		if getD.Add(1) == 1 {
+			for range n {
+				<-started
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started <- struct{}{}
+			if _, err := e.m.Status(context.Background(), "a"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	waitFor(t, done, "Status calls")
+	if c := getD.Load(); c != 1 {
+		t.Fatalf("GetDatabase called %d times, want 1", c)
+	}
+}
+
+func TestInvalidateDuringSharedLoad(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 10)
+	g := newGate()
+	// Block after the limits have been read, so the first read is stale.
+	e.cs.beforeGetU = func(id string) {
+		if id == "a" {
+			g.wait()
+		}
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := e.m.Status(context.Background(), "a")
+		first <- err
+	}()
+	waitFor(t, g.entered, "GetUsage")
+
+	e.m.Invalidate("a")
+	q := int64(5)
+	if _, err := e.store.UpdateLimits(context.Background(), "a", meta.Limits{RowsWrittenQuota: &q}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Record("a", 0, 5)
+	type result struct {
+		st  Status
+		err error
+	}
+	second := make(chan result, 1)
+	go func() {
+		st, err := e.m.Status(context.Background(), "a")
+		second <- result{st, err}
+	}()
+	close(g.release)
+	if err := waitFor(t, first, "first Status"); err != nil {
+		t.Fatal(err)
+	}
+	r := waitFor(t, second, "second Status")
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if !r.st.WriteBlocked {
+		t.Fatal("Status started after Invalidate must see the new quota (5 of 5)")
 	}
 }
 

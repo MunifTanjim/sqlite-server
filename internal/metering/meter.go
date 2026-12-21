@@ -75,10 +75,21 @@ type entry struct {
 // Meter locking:
 //   - flushMu serializes Flush, including the sink publish.
 //   - commitMu covers the pending swap, the store commit and the cache update
-//     in Flush, and the store reads in cache loads and Snapshot. While it is
-//     held by a reader, no batch is in flight, so the store holds exactly the
-//     counts that are not in pending.
-//   - mu guards the maps and closed. It is never held across a store or sink call.
+//     in Flush, and the store read in Snapshot. While it is held by a reader,
+//     no batch is in flight, so the store holds exactly the counts that are
+//     not in pending.
+//   - mu guards the maps, commitSeq and closed. It is never held across a
+//     store or sink call.
+//
+// Cache loads do not take commitMu. commit bumps commitSeq at the pending swap
+// (odd while a batch is in flight) and again when it finishes. A load waits
+// for the commit in flight if its batch has the load's (db, month); otherwise
+// that commit does not change the row being read. After the reads, the load
+// installs the entry only if gen is unchanged and no other commit started
+// since before the reads (commitSeq unchanged, or advanced by one from odd:
+// the untouching commit ended); otherwise it retries. So the store held
+// exactly the counts that are not in pending or inflight. One load runs per
+// database; concurrent loads wait for it.
 //
 // Lock order: flushMu, commitMu, mu.
 type Meter struct {
@@ -95,8 +106,15 @@ type Meter struct {
 	cache    map[string]map[string]*entry // db -> month -> entry
 	tenants  map[string]string
 	gen      map[string]uint64 // bumped by Invalidate
-	closed   bool
+	loads    map[string]*statusLoad
+	// commitSeq is odd while a commit has a batch in flight.
+	commitSeq uint64
+	closed    bool
 }
+
+// statusLoad is a cache load in progress for one database. done is closed
+// when it ends, whether or not it installed an entry.
+type statusLoad struct{ done chan struct{} }
 
 // New returns a meter backed by store. sink may be nil.
 func New(store *meta.Store, sink Sink, o Options) *Meter {
@@ -119,6 +137,7 @@ func newMeter(st store, sink Sink, o Options) *Meter {
 		cache:   map[string]map[string]*entry{},
 		tenants: map[string]string{},
 		gen:     map[string]uint64{},
+		loads:   map[string]*statusLoad{},
 	}
 }
 
@@ -166,8 +185,6 @@ func (m *Meter) Status(ctx context.Context, dbID string) (Status, error) {
 }
 
 func (m *Meter) loadStatus(ctx context.Context, k key) (Status, error) {
-	m.commitMu.Lock()
-	defer m.commitMu.Unlock()
 	for {
 		m.mu.Lock()
 		if e := m.cache[k.db][k.month]; e != nil {
@@ -175,8 +192,47 @@ func (m *Meter) loadStatus(ctx context.Context, k key) (Status, error) {
 			m.mu.Unlock()
 			return st, nil
 		}
-		g := m.gen[k.db]
+		if l := m.loads[k.db]; l != nil {
+			m.mu.Unlock()
+			select {
+			case <-l.done:
+				continue
+			case <-ctx.Done():
+				return Status{}, ctx.Err()
+			}
+		}
+		l := &statusLoad{done: make(chan struct{})}
+		m.loads[k.db] = l
 		m.mu.Unlock()
+		return m.runLoad(ctx, k, l)
+	}
+}
+
+// runLoad runs load for the registered l and always ends l, even on panic.
+func (m *Meter) runLoad(ctx context.Context, k key, l *statusLoad) (Status, error) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.loads, k.db)
+		m.mu.Unlock()
+		close(l.done)
+	}()
+	return m.load(ctx, k)
+}
+
+// load reads limits and flushed usage for k and caches them. It retries reads
+// that a commit touching k may have overlapped; see the locking comment above
+// Meter.
+func (m *Meter) load(ctx context.Context, k key) (Status, error) {
+	for {
+		m.mu.Lock()
+		s0, g := m.commitSeq, m.gen[k.db]
+		_, touched := m.inflight[k]
+		m.mu.Unlock()
+		if touched { // the in-flight batch changes k's row; wait for its commit to end
+			m.commitMu.Lock()
+			m.commitMu.Unlock()
+			continue
+		}
 
 		d, err := m.st.GetDatabase(ctx, k.db)
 		if errors.Is(err, meta.ErrNotFound) {
@@ -191,7 +247,10 @@ func (m *Meter) loadStatus(ctx context.Context, k key) (Status, error) {
 		}
 
 		m.mu.Lock()
-		if m.gen[k.db] != g { // invalidated during the load; the read may be stale
+		// A commit that started during the reads, or Invalidate, may have made
+		// them stale. The commit in flight at s0, if any, does not touch k.
+		ended := s0%2 == 1 && m.commitSeq == s0+1
+		if (m.commitSeq != s0 && !ended) || m.gen[k.db] != g {
 			m.mu.Unlock()
 			continue
 		}
@@ -311,6 +370,7 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 	}
 	m.pending = map[key]counts{}
 	m.inflight = batch
+	m.commitSeq++
 	tenants := map[string]string{}
 	var unknown []string
 	for k := range batch {
@@ -323,12 +383,41 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 	}
 	m.mu.Unlock()
 
+	// The end-of-commit bookkeeping is deferred so a panicking store call
+	// cannot leave commitSeq odd or the batch in flight. A panic counts as a
+	// failure: the batch goes back to pending, so it is never dropped from the
+	// quota (it may be counted twice if the store committed it).
+	found := map[string]string{}
+	committed := false
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.inflight = nil
+		m.commitSeq++
+		if !committed {
+			for k, c := range batch {
+				p := m.pending[k]
+				p.add(c)
+				m.pending[k] = p
+			}
+			return
+		}
+		for k, c := range batch {
+			if e := m.cache[k.db][k.month]; e != nil {
+				e.flushedRead += c.read
+				e.flushedWritten += c.written
+			}
+		}
+		for id, t := range found {
+			m.tenants[id] = t
+		}
+	}()
+
 	// The store is the local meta database. It must commit even when ctx has
 	// expired (a hung object store can use up the shutdown deadline first),
 	// so it ignores ctx and has its own bound.
 	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 	defer scancel()
-	found := map[string]string{}
 	var err error
 	for _, id := range unknown {
 		var d meta.Database
@@ -357,27 +446,10 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 		})
 		err = m.st.ApplyUsage(sctx, deltas, m.opts.Now())
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.inflight = nil
 	if err != nil {
-		for k, c := range batch {
-			p := m.pending[k]
-			p.add(c)
-			m.pending[k] = p
-		}
 		return nil, err
 	}
-	for k, c := range batch {
-		if e := m.cache[k.db][k.month]; e != nil {
-			e.flushedRead += c.read
-			e.flushedWritten += c.written
-		}
-	}
-	for id, t := range found {
-		m.tenants[id] = t
-	}
+	committed = true
 	return deltas, nil
 }
 
