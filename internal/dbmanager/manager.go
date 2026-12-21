@@ -549,7 +549,7 @@ func (m *Manager) janitor() {
 				pending = append(pending, m.detachLocked(e))
 			}
 			m.mu.Unlock()
-			m.finishAll(pending)
+			m.finishParallel(pending)
 		}
 	}
 }

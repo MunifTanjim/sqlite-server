@@ -1241,3 +1241,54 @@ func setCloseConcurrency(t *testing.T, n int) {
 	closeConcurrency = n
 	t.Cleanup(func() { closeConcurrency = old })
 }
+
+func TestIdleClosesRunInParallel(t *testing.T) {
+	setCloseConcurrency(t, 4)
+	f := newFake()
+	const n, want = 8, 4
+	var cur, peak, closed atomic.Int32
+	reached := make(chan struct{})
+	var once sync.Once
+	m, _ := newMgr(t, f, Options{
+		IdleTimeout: 200 * time.Millisecond,
+		BeforeClose: func(string, engine.DB) {
+			c := cur.Add(1)
+			for {
+				p := peak.Load()
+				if c <= p || peak.CompareAndSwap(p, c) {
+					break
+				}
+			}
+			if c == want {
+				once.Do(func() { close(reached) })
+			}
+			select {
+			case <-reached:
+			case <-time.After(2 * time.Second):
+			}
+			cur.Add(-1)
+		},
+		OnClose: func(string) { closed.Add(1) },
+	})
+	ctx := context.Background()
+	var hs []*Handle
+	for i := 0; i < n; i++ {
+		h, err := m.Acquire(ctx, string(rune('a'+i)), engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs = append(hs, h)
+	}
+	for _, h := range hs {
+		h.Release()
+	}
+	eventually(t, "all idle closes", func() bool { return closed.Load() == n })
+	select {
+	case <-reached:
+	default:
+		t.Fatalf("never reached %d concurrent BeforeClose hooks", want)
+	}
+	if p := peak.Load(); p != want {
+		t.Fatalf("peak concurrent BeforeClose = %d, want %d", p, want)
+	}
+}
