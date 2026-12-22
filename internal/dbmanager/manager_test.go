@@ -1292,3 +1292,119 @@ func TestIdleClosesRunInParallel(t *testing.T) {
 		t.Fatalf("peak concurrent BeforeClose = %d, want %d", p, want)
 	}
 }
+
+// approvals is a CanIdleClose driven by a map; unset ids are not approved.
+type approvals struct {
+	mu sync.Mutex
+	ok map[string]bool
+}
+
+func (a *approvals) set(id string, v bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ok == nil {
+		a.ok = map[string]bool{}
+	}
+	a.ok[id] = v
+}
+
+func (a *approvals) check(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ok[id]
+}
+
+func acquireRelease(t *testing.T, m *Manager, id string) {
+	t.Helper()
+	h, err := m.Acquire(context.Background(), id, engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+}
+
+func TestIdleCloseSkipsNotCaughtUp(t *testing.T) {
+	f := newFake()
+	var a approvals
+	const idleTO = 40 * time.Millisecond
+	m, dir := newMgr(t, f, Options{IdleTimeout: idleTO, CanIdleClose: a.check})
+	acquireRelease(t, m, "a")
+	time.Sleep(8 * idleTO)
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("closed while CanIdleClose said false")
+	}
+	if m.OpenCount() != 1 {
+		t.Fatalf("OpenCount = %d", m.OpenCount())
+	}
+	a.set("a", true)
+	start := time.Now()
+	eventually(t, "idle close", func() bool { _, c := f.counts(dbPath(dir, "a")); return c == 1 })
+	if d := time.Since(start); d > 2*idleTO+100*time.Millisecond {
+		t.Fatalf("closed %v after approval", d)
+	}
+}
+
+func TestIdleCloseSkipDoesNotBlockOthers(t *testing.T) {
+	f := newFake()
+	var a approvals
+	m, dir := newMgr(t, f, Options{IdleTimeout: 40 * time.Millisecond, CanIdleClose: a.check})
+	acquireRelease(t, m, "a")
+	time.Sleep(5 * time.Millisecond)
+	acquireRelease(t, m, "b")
+	a.set("b", true)
+	eventually(t, "b closed", func() bool { _, c := f.counts(dbPath(dir, "b")); return c == 1 })
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("a closed without approval")
+	}
+}
+
+func TestIdleCloseSkippedEntryReacquired(t *testing.T) {
+	f := newFake()
+	var a approvals
+	m, dir := newMgr(t, f, Options{IdleTimeout: 20 * time.Millisecond, CanIdleClose: a.check})
+	acquireRelease(t, m, "a")
+	time.Sleep(100 * time.Millisecond)
+	h, err := m.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.set("a", true)
+	time.Sleep(100 * time.Millisecond)
+	if _, c := f.counts(dbPath(dir, "a")); c != 0 {
+		t.Fatal("referenced db closed by idle")
+	}
+	h.Release()
+	eventually(t, "idle close", func() bool { _, c := f.counts(dbPath(dir, "a")); return c == 1 })
+	f.checkFaults(t)
+}
+
+func TestEvictionIgnoresCaughtUp(t *testing.T) {
+	f := newFake()
+	var a approvals
+	m, dir := newMgr(t, f, Options{IdleTimeout: time.Hour, MaxOpen: 1, CanIdleClose: a.check})
+	acquireRelease(t, m, "a")
+	acquireRelease(t, m, "b")
+	if _, c := f.counts(dbPath(dir, "a")); c != 1 {
+		t.Fatalf("a closes = %d, want 1", c)
+	}
+}
+
+func TestShutdownIgnoresCaughtUp(t *testing.T) {
+	f := newFake()
+	var a approvals
+	m := New(f, t.TempDir(), Options{IdleTimeout: time.Hour, CanIdleClose: a.check})
+	acquireRelease(t, m, "a")
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for p, c := range f.closes {
+		if c != 1 {
+			t.Fatalf("%s closes = %d", p, c)
+		}
+	}
+	if len(f.closes) != 1 {
+		t.Fatalf("closes = %v", f.closes)
+	}
+}

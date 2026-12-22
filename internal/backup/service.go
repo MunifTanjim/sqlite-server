@@ -269,3 +269,14 @@ func (s *Service) Status(ctx context.Context, id string) (Status, error) {
 	}
 	return out, nil
 }
+
+// CaughtUp reports whether database id can close without discarding
+// unshipped WAL frames. It is true when the last sync found nothing to ship
+// and the WAL has not changed since, or when the last sync failed (waiting
+// would not help), or when id has no replicator.
+func (s *Service) CaughtUp(id string) bool {
+	s.mu.Lock()
+	ru := s.reps[id]
+	s.mu.Unlock()
+	return ru == nil || ru.rep.caughtUp()
+}

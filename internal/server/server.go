@@ -160,6 +160,7 @@ func New(cfg config.Config) (*Server, error) {
 	if backups != nil {
 		mopts.OnOpen = backups.Start
 		mopts.BeforeClose = func(id string, _ engine.DB) { backups.Stop(id) }
+		mopts.CanIdleClose = backups.CaughtUp
 	}
 	mgr := dbmanager.New(eng, cfg.DataDir, mopts)
 

@@ -52,6 +52,10 @@ type Options struct {
 	// handle closes. It runs outside the manager lock, so it may call
 	// Manager methods. A new Acquire of the same id waits for it to return.
 	OnClose func(id string)
+	// CanIdleClose, if set, is asked before the janitor closes an expired
+	// idle database; false defers the close to a later tick. It runs outside
+	// the manager lock. Eviction at MaxOpen and Close do not consult it.
+	CanIdleClose func(id string) bool
 }
 
 type entry struct {
@@ -71,13 +75,14 @@ type entry struct {
 // a DB is closed only when no Handle references it, so engine.DB.Connect is
 // never called on a closed DB.
 type Manager struct {
-	eng         engine.Engine
-	dataDir     string
-	idleTO      time.Duration
-	maxOpen     int
-	onClose     func(id string)
-	onOpen      func(id string, db engine.DB)
-	beforeClose func(id string, db engine.DB)
+	eng          engine.Engine
+	dataDir      string
+	idleTO       time.Duration
+	maxOpen      int
+	onClose      func(id string)
+	onOpen       func(id string, db engine.DB)
+	beforeClose  func(id string, db engine.DB)
+	canIdleClose func(id string) bool
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -97,18 +102,19 @@ func New(e engine.Engine, dataDir string, o Options) *Manager {
 		o.MaxOpen = defaultMaxOpen
 	}
 	m := &Manager{
-		eng:         e,
-		dataDir:     dataDir,
-		idleTO:      o.IdleTimeout,
-		maxOpen:     o.MaxOpen,
-		onClose:     o.OnClose,
-		onOpen:      o.OnOpen,
-		beforeClose: o.BeforeClose,
-		entries:     map[string]*entry{},
-		blocked:     map[string]bool{},
-		idle:        list.New(),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		eng:          e,
+		dataDir:      dataDir,
+		idleTO:       o.IdleTimeout,
+		maxOpen:      o.MaxOpen,
+		onClose:      o.OnClose,
+		onOpen:       o.OnOpen,
+		beforeClose:  o.BeforeClose,
+		canIdleClose: o.CanIdleClose,
+		entries:      map[string]*entry{},
+		blocked:      map[string]bool{},
+		idle:         list.New(),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	go m.janitor()
 	return m
@@ -535,21 +541,44 @@ func (m *Manager) janitor() {
 		case <-m.stop:
 			return
 		case now := <-t.C:
-			var pending []pendingClose
-			m.mu.Lock()
-			for {
-				back := m.idle.Back()
-				if back == nil {
-					break
-				}
-				e := back.Value.(*entry)
-				if now.Sub(e.lastUsed) < m.idleTO {
-					break
-				}
-				pending = append(pending, m.detachLocked(e))
-			}
-			m.mu.Unlock()
-			m.finishParallel(pending)
+			m.closeExpired(now)
 		}
 	}
+}
+
+// closeExpired closes the idle databases unused for idleTO that canIdleClose
+// approves. The ones it declines stay open and are asked again next tick.
+func (m *Manager) closeExpired(now time.Time) {
+	type candidate struct {
+		e        *entry
+		lastUsed time.Time
+	}
+	var cands []candidate
+	m.mu.Lock()
+	for el := m.idle.Back(); el != nil; el = el.Prev() {
+		e := el.Value.(*entry)
+		if now.Sub(e.lastUsed) < m.idleTO {
+			break
+		}
+		cands = append(cands, candidate{e, e.lastUsed})
+	}
+	m.mu.Unlock()
+	if len(cands) == 0 {
+		return
+	}
+	approved := make([]bool, len(cands))
+	for i, c := range cands {
+		approved[i] = m.canIdleClose == nil || m.canIdleClose(c.e.id)
+	}
+	var pending []pendingClose
+	m.mu.Lock()
+	for i, c := range cands {
+		e := c.e
+		// The entry may have been used, evicted or closed while unlocked.
+		if approved[i] && !e.removed && e.refs == 0 && e.elem != nil && e.lastUsed.Equal(c.lastUsed) {
+			pending = append(pending, m.detachLocked(e))
+		}
+	}
+	m.mu.Unlock()
+	m.finishParallel(pending)
 }

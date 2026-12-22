@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc64"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"runtime/debug"
@@ -122,6 +123,9 @@ type walReplicator struct {
 
 	checkpoints atomic.Int64 // sealed checkpoints, for tests
 
+	// snap is the outcome of the last Sync, read by Service.CaughtUp.
+	snap atomic.Pointer[syncSnapshot]
+
 	// manifestDirty is set when a manifest write failed and not cleared
 	// until one succeeds; manifestBusy means a retry goroutine is running.
 	manifestDirty atomic.Bool
@@ -194,6 +198,7 @@ func (r *walReplicator) syncLocked(ctx context.Context) (err error) {
 		} else if r.failingSince.IsZero() {
 			r.failingSince = time.Now()
 		}
+		r.snap.Store(&syncSnapshot{failed: err != nil, needChain: r.needChain, idle: r.idle})
 	}()
 	if err := r.init(ctx); err != nil {
 		return err
@@ -393,6 +398,36 @@ func (r *walReplicator) ship(ctx context.Context) error {
 		return r.newChain(ctx)
 	}
 	return nil
+}
+
+// syncSnapshot is the state at the end of a Sync that CaughtUp needs.
+type syncSnapshot struct {
+	failed    bool
+	needChain bool
+	idle      walFingerprint
+}
+
+// caughtUp reports whether closing the database now loses no unshipped WAL
+// frames, or whether the last sync failed, so waiting would not help.
+func (r *walReplicator) caughtUp() bool {
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	if snap.failed {
+		return true
+	}
+	if snap.needChain {
+		return false
+	}
+	fi, err := os.Stat(r.walPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return snap.idle.matches(fingerprintOf(fi, snap.idle.pos))
 }
 
 // walFingerprint identifies the WAL file's state at a shipped position.
