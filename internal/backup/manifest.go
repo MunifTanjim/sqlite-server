@@ -75,29 +75,29 @@ func (s *Service) WriteManifest(ctx context.Context, m Manifest) error {
 }
 
 // writeManifestOf writes the manifest of the current meta row of id. It
-// returns nil when the row does not exist, as there is nothing to write.
+// returns the zero time, with nothing written, when the row does not exist
+// or is purged; otherwise it returns the updated_at of the row it wrote.
 // After the write it re-reads the row: if an update landed in between, the
 // stored manifest may be older than the row, so it writes once more. Callers
 // log failures.
-func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) error {
-	var written time.Time
+func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) (written time.Time, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		d, err := manifestRow(ctx, ms, id)
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
-		if d == nil {
-			return nil
+		if d == nil || d.PurgedAt != nil {
+			return time.Time{}, nil
 		}
 		if attempt > 0 && d.UpdatedAt.Equal(written) {
-			return nil
+			return written, nil
 		}
 		if err := putManifest(ctx, st, ManifestOf(*d)); err != nil {
-			return err
+			return time.Time{}, err
 		}
 		written = d.UpdatedAt
 	}
-	return nil
+	return written, nil
 }
 
 // manifestRow reads the row of id, or returns nil when it does not exist.
@@ -123,10 +123,11 @@ func putManifest(ctx context.Context, st Store, m Manifest) error {
 // writeManifestAndClear writes the manifest of id and, on success, clears
 // its pending flag.
 func writeManifestAndClear(ctx context.Context, st Store, ms *meta.Store, id string) error {
-	if err := writeManifestOf(ctx, st, ms, id); err != nil {
+	written, err := writeManifestOf(ctx, st, ms, id)
+	if err != nil {
 		return err
 	}
-	if err := ms.ClearManifestPending(ctx, id); err != nil {
+	if err := ms.ClearManifestPending(ctx, id, written); err != nil {
 		return fmt.Errorf("clear manifest pending: %w", err)
 	}
 	return nil

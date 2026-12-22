@@ -45,9 +45,15 @@ ALTER TABLE backups ADD COLUMN manifest_pending INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX backups_manifest_pending ON backups(database_id) WHERE manifest_pending = 1;
 `
 
+const schemaV6 = `
+INSERT INTO backups (database_id, updated_at, manifest_pending)
+SELECT id, 0, 1 FROM databases WHERE purged_at IS NULL
+ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

@@ -103,13 +103,24 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	if !ValidID(d.ID) {
 		return ErrInvalidID
 	}
-	_, err := s.w.ExecContext(ctx,
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, ms(d.CreatedAt))
 	if isConstraint(err) {
 		return ErrExists
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err := markManifestPending(ctx, tx, d.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at`
@@ -171,9 +182,20 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 }
 
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
-	res, err := s.w.ExecContext(ctx,
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`UPDATE databases SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), ms(now), id)
-	return requireAffected(res, err)
+	if err := requireAffected(res, err); err != nil {
+		return err
+	}
+	if err := markManifestPending(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetDatabaseIncludingDeleted is GetDatabase without the deleted filter. It
@@ -211,6 +233,9 @@ func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now 
 		return Database{}, ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL, updated_at = ? WHERE id = ?`, ms(now), id); err != nil {
+		return Database{}, err
+	}
+	if err := markManifestPending(ctx, tx, id); err != nil {
 		return Database{}, err
 	}
 	if err := tx.Commit(); err != nil {

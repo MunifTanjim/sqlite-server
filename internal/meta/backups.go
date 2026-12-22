@@ -99,16 +99,41 @@ func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
 // MarkManifestPending flags id as having a manifest that failed to upload. It
 // creates the backup row, with the zero state, when none exists.
 func (s *Store) MarkManifestPending(ctx context.Context, id string) error {
-	_, err := s.w.ExecContext(ctx,
+	return markManifestPending(ctx, s.w, id)
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func markManifestPending(ctx context.Context, x execer, id string) error {
+	_, err := x.ExecContext(ctx,
 		`INSERT INTO backups (database_id, updated_at, manifest_pending) VALUES (?, 0, 1)
 		ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1`, id)
 	return err
 }
 
-// ClearManifestPending clears the flag of id; a missing row is not an error.
-func (s *Store) ClearManifestPending(ctx context.Context, id string) error {
-	_, err := s.w.ExecContext(ctx, `UPDATE backups SET manifest_pending = 0 WHERE database_id = ?`, id)
+// ClearManifestPending clears the flag of id only if the manifest written
+// matches the current row: the databases row of id has updated_at = ms(written),
+// or no unpurged row exists for id. Callers pass the zero time when they found
+// no row. A missing backups row is not an error.
+func (s *Store) ClearManifestPending(ctx context.Context, id string, written time.Time) error {
+	_, err := s.w.ExecContext(ctx,
+		`UPDATE backups SET manifest_pending = 0 WHERE database_id = ?1 AND (
+			EXISTS (SELECT 1 FROM databases WHERE id = ?1 AND updated_at = ?2)
+			OR NOT EXISTS (SELECT 1 FROM databases WHERE id = ?1 AND purged_at IS NULL))`,
+		id, ms(written))
 	return err
+}
+
+// ManifestPending reports whether id is flagged; false when it has no backups row.
+func (s *Store) ManifestPending(ctx context.Context, id string) (bool, error) {
+	var p int64
+	err := s.r.QueryRowContext(ctx, `SELECT manifest_pending FROM backups WHERE database_id = ?`, id).Scan(&p)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return p != 0, err
 }
 
 // ListManifestPending returns the ids flagged by MarkManifestPending, in id order.

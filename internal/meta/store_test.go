@@ -435,3 +435,121 @@ func TestApplyManifest(t *testing.T) {
 		t.Fatalf("purged row changed: %+v", d)
 	}
 }
+
+func pendingIDs(t *testing.T, s *Store) []string {
+	t.Helper()
+	ids, err := s.ListManifestPending(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func wantPending(t *testing.T, s *Store, want ...string) {
+	t.Helper()
+	got := pendingIDs(t, s)
+	if len(got) != len(want) {
+		t.Fatalf("pending = %v, want %v", got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("pending = %v, want %v", got, want)
+		}
+	}
+}
+
+func clearCurrent(t *testing.T, s *Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	d, err := s.GetDatabaseIncludingDeleted(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, id, d.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRowChangesSetManifestPending(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	t0 := time.UnixMilli(1000)
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: t0, MaxSizeBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+	wantPending(t, s)
+
+	t1 := time.UnixMilli(2000)
+	if err := s.DeleteDatabase(ctx, "a", t1); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	if _, err := s.UndeleteDatabase(ctx, "a", t0, time.UnixMilli(3000)); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	n := int64(5)
+	if _, err := s.UpdateLimits(ctx, "a", Limits{MaxSizeBytes: &n}, time.UnixMilli(4000)); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	if err := s.DeleteDatabase(ctx, "zz", t1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete unknown: %v", err)
+	}
+	wantPending(t, s)
+}
+
+func TestClearManifestPendingOnlyForWrittenVersion(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	t1, t2 := time.UnixMilli(1000), time.UnixMilli(2000)
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: t1, MaxSizeBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	n := int64(5)
+	if _, err := s.UpdateLimits(ctx, "a", Limits{MaxSizeBytes: &n}, t2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "a", t1); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	if err := s.ClearManifestPending(ctx, "a", t2); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s)
+
+	if err := s.MarkManifestPending(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "gone", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s)
+}
+
+func TestManifestPending(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if p, err := s.ManifestPending(ctx, "a"); err != nil || p {
+		t.Fatalf("unknown: %v, %v", p, err)
+	}
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: time.UnixMilli(1000), MaxSizeBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+		t.Fatalf("after create: %v, %v", p, err)
+	}
+	clearCurrent(t, s, "a")
+	if p, err := s.ManifestPending(ctx, "a"); err != nil || p {
+		t.Fatalf("after clear: %v, %v", p, err)
+	}
+}

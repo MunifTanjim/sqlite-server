@@ -11,7 +11,12 @@ type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // ni
 
 // UpdateLimits applies l to the live database id and sets updated_at to now.
 func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.Time) (Database, error) {
-	res, err := s.w.ExecContext(ctx,
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return Database{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`UPDATE databases SET
 			max_size_bytes = COALESCE(?, max_size_bytes),
 			rows_read_quota = COALESCE(?, rows_read_quota),
@@ -22,7 +27,17 @@ func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.
 	if err := requireAffected(res, err); err != nil {
 		return Database{}, err
 	}
-	return getDatabase(ctx, s.w, id)
+	if err := markManifestPending(ctx, tx, id); err != nil {
+		return Database{}, err
+	}
+	d, err := scanDatabase(tx.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ?`, id))
+	if err != nil {
+		return Database{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Database{}, err
+	}
+	return d, nil
 }
 
 func (s *Store) SetStorage(ctx context.Context, id string, bytes int64, at time.Time) error {
