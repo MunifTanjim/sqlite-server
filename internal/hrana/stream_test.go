@@ -791,3 +791,25 @@ func TestDiscardConn(t *testing.T) {
 		t.Fatalf("discarded = %d, closed = %d; want 1, 0", rc.discarded, rc.closed)
 	}
 }
+
+func TestReadOnlySequenceCannotClearQueryOnly(t *testing.T) {
+	s := newTestStream(t, StreamOptions{ReadOnly: true})
+	r := s.Handle(context.Background(), StreamRequest{Type: "sequence", SQL: sp("PRAGMA query_only = 0; CREATE TABLE x(a)")})
+	if r.Type != "error" {
+		t.Fatalf("want error, got %+v", r)
+	}
+	if n := innerInt(t, s.conn, "SELECT count(*) FROM sqlite_schema WHERE name='x'"); n != "0" {
+		t.Fatalf("table x count = %s, want 0", n)
+	}
+	if v := innerInt(t, s.conn, "PRAGMA query_only"); v != "1" {
+		t.Fatalf("query_only = %s, want 1", v)
+	}
+}
+
+func TestSequenceCannotSetWritableSchema(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	wantErrCode(t, s.Handle(context.Background(), StreamRequest{Type: "sequence", SQL: sp("PRAGMA writable_schema = 1")}), "BLOCKED")
+	if v := innerInt(t, s.conn, "PRAGMA writable_schema"); v != "0" {
+		t.Fatalf("writable_schema = %s, want 0", v)
+	}
+}

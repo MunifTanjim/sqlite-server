@@ -217,9 +217,9 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		// ROLLBACK always run, and under a write block only writes fail.
 		var gateErr *Error
 		res, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) (bool, error) {
-			// The engine has prepared stmt already, which applies a flag
-			// pragma even if the checks below reject it. A rejected statement
-			// may be a blocked flag pragma, so the connection is discarded.
+			// The engine has not prepared stmt yet, so a rejected flag pragma
+			// is not applied. The connection is still discarded on rejection,
+			// as a precaution.
 			s.noteChanges(stmt)
 			if err := policy.Check(stmt, s.opts.ReadOnly); err != nil {
 				s.changed = true

@@ -46,7 +46,7 @@ type Stmt struct {
 // Stmt.RejectWrites is set.
 var ErrWriteRejected = errors.New("engine: statement would write")
 
-// SequenceCheck is called by ExecuteSequence before each statement.
+// SequenceCheck is called by ExecuteSequence before each statement is prepared.
 type SequenceCheck func(stmtSQL string) (rejectWrites bool, err error)
 
 type ExecResult struct {
@@ -109,7 +109,8 @@ type Conn interface {
 	// err != nil: they cover the work done before the failure.
 	Execute(ctx context.Context, s Stmt, sink RowSink) (ExecResult, error)
 	// ExecuteSequence runs every statement in sql in order. check is called
-	// with each statement's text before it runs; an error from check stops
+	// with each statement's text before the statement is prepared, since
+	// preparing applies flag pragmas such as query_only; an error from check stops
 	// execution and is returned unchanged. When check returns rejectWrites,
 	// the statement is treated as with Stmt.RejectWrites and a write stops
 	// execution with ErrWriteRejected. Statements that already ran keep their

@@ -20,7 +20,6 @@ const (
 	openCreate    = 0x4
 
 	rcOK         = 0
-	rcError      = 1
 	rcBusy       = 5
 	rcLocked     = 6
 	rcReadOnly   = 8
@@ -372,24 +371,18 @@ func cstring(s string) []byte {
 // prepare compiles the first statement of sql. It returns a zero statement
 // when sql holds none, and the byte offset just past the statement.
 func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
-	st, off, _, err = c.prepareRC(sql)
-	return st, off, err
-}
-
-// prepareRC is prepare that also returns the result code of a failure.
-func (c *conn) prepareRC(sql string) (st uintptr, off int, rc int32, err error) {
 	buf := cstring(sql)
 	var tail uintptr
-	rc = c.lib.prepare(c.h, &buf[0], -1, &st, &tail)
+	rc := c.lib.prepare(c.h, &buf[0], -1, &st, &tail)
 	runtime.KeepAlive(buf)
 	if rc != rcOK {
-		return 0, 0, rc, c.errorFor(rc)
+		return 0, 0, c.errorFor(rc)
 	}
 	off = int(tail - uintptr(unsafe.Pointer(&buf[0])))
 	if off < 0 || off > len(sql) {
 		off = len(sql)
 	}
-	return st, off, rcOK, nil
+	return st, off, nil
 }
 
 // takeString copies the NUL-terminated string at p, a sqlite3_column_name or
@@ -502,19 +495,9 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 	defer c.afterStatement()
 	defer c.release(st)
 
-	// The tail is prepared before the first statement runs, so a statement
-	// that depends on it (a table it creates) can fail to prepare. A plain
-	// SQLITE_ERROR means a second statement exists. Any other code (busy,
-	// interrupt, out of memory) says nothing about the tail and is returned.
-	next, _, trc, terr := c.prepareRC(s.SQL[off:])
-	if terr != nil {
-		if trc&0xff == rcError {
-			return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement (second statement: " + terr.Error() + ")"}
-		}
-		return engine.ExecResult{}, terr
-	}
-	if next != 0 {
-		c.release(next)
+	// The tail is not prepared: preparing applies flag pragmas such as
+	// query_only.
+	if !blankSQL(s.SQL[off:], true) {
 		return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement"}
 	}
 
@@ -756,26 +739,35 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 		return engine.ExecResult{}, closedErr()
 	}
 	var total engine.ExecResult
-	rest := sql
-	for {
-		st, off, err := c.prepare(rest)
+	for rest := sql; rest != ""; {
+		text := rest[:statementEnd(rest)]
+		rest = rest[len(text):]
+		if blankSQL(text, true) {
+			continue
+		}
+		// Preparing applies flag pragmas (query_only, writable_schema, ...),
+		// so check runs on the text first.
+		reject := false
+		if check != nil {
+			var err error
+			if reject, err = check(text); err != nil {
+				return total, err
+			}
+		}
+		st, off, err := c.prepare(text)
 		if err != nil {
 			return total, err
 		}
 		if st == 0 {
-			return total, nil
+			continue
 		}
-		text := rest[:off]
-		rest = rest[off:]
-		if check != nil {
-			reject, err := check(text)
-			if err == nil && reject && c.lib.stmtReadonly(st) == 0 {
-				err = engine.ErrWriteRejected
-			}
-			if err != nil {
-				c.release(st)
-				return total, err
-			}
+		if !blankSQL(text[off:], true) {
+			c.release(st)
+			return total, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains a statement boundary the parser does not agree with"}
+		}
+		if reject && c.lib.stmtReadonly(st) == 0 {
+			c.release(st)
+			return total, engine.ErrWriteRejected
 		}
 		var res engine.ExecResult
 		err = c.acquireGate(ctx, st, text)
@@ -790,6 +782,7 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 			return total, err
 		}
 	}
+	return total, nil
 }
 
 func (c *conn) Describe(ctx context.Context, sql string) (engine.DescribeResult, error) {

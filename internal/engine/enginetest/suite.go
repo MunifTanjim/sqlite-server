@@ -518,6 +518,60 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("ExecuteDoesNotPrepareTail", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT 1; PRAGMA query_only = 1"}, &collector{})
+		wantCode(t, err, "SQL_MANY_STATEMENTS", "")
+		if v := query(t, c, "PRAGMA query_only").rows[0][0].Int; v != 0 {
+			t.Errorf("query_only = %d, want 0", v)
+		}
+	})
+
+	t.Run("SequenceCheckBeforePrepare", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		stop := errors.New("blocked")
+		_, err := c.ExecuteSequence(context.Background(), "PRAGMA query_only = 1;",
+			func(sql string) (bool, error) {
+				if strings.Contains(sql, "query_only") {
+					return false, stop
+				}
+				return false, nil
+			})
+		if !errors.Is(err, stop) {
+			t.Fatalf("err = %v, want check error", err)
+		}
+		if v := query(t, c, "PRAGMA query_only").rows[0][0].Int; v != 0 {
+			t.Errorf("query_only = %d, want 0", v)
+		}
+	})
+
+	t.Run("SequenceTriggerBoundary", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		var seen []string
+		_, err := c.ExecuteSequence(context.Background(),
+			"CREATE TABLE t(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES (1); SELECT 1; END; INSERT INTO t VALUES (0);",
+			func(sql string) (bool, error) { seen = append(seen, strings.TrimSpace(sql)); return false, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"CREATE TABLE t(x);",
+			"CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES (1); SELECT 1; END;",
+			"INSERT INTO t VALUES (0);",
+		}
+		if len(seen) != len(want) {
+			t.Fatalf("seen = %q, want %q", seen, want)
+		}
+		for i := range want {
+			if seen[i] != want[i] {
+				t.Errorf("seen[%d] = %q, want %q", i, seen[i], want[i])
+			}
+		}
+	})
+
 	t.Run("SequenceRunsAllAndChecks", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)

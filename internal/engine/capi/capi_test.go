@@ -132,10 +132,6 @@ func testExecuteTailErrors(t *testing.T, lib *capi.Lib) {
 			t.Errorf("%q: err = %v, want SQL_MANY_STATEMENTS", sql, err)
 		}
 	}
-	err = exec("SELECT 1; SELEC 2")
-	if !errors.As(err, &ee) || !strings.Contains(ee.Message, "SELEC") {
-		t.Errorf("SELECT 1; SELEC 2: err = %v, want message naming SELEC", err)
-	}
 	var n int
 	_, err = c.Execute(context.Background(), engine.Stmt{SQL: "SELECT count(*) FROM sqlite_master WHERE name = 't'", WantRows: true}, firstIntSink{&n})
 	if err != nil || n != 0 {
