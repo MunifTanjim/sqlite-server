@@ -42,11 +42,6 @@ type Service struct {
 	mu       sync.Mutex
 	reps     map[string]*runner
 	deadline time.Time
-
-	// bg is canceled by Close; manifest retries use it and retries tracks them.
-	bg       context.Context
-	bgCancel context.CancelFunc
-	retries  sync.WaitGroup
 }
 
 // runner is a replicator and its sync loop.
@@ -72,8 +67,7 @@ func NewService(o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	bg, cancel := context.WithCancel(context.Background())
-	return &Service{o: o, reps: map[string]*runner{}, bg: bg, bgCancel: cancel}
+	return &Service{o: o, reps: map[string]*runner{}}
 }
 
 func (s *Service) dbPath(id string) string {
@@ -92,7 +86,6 @@ func (s *Service) Start(id string, db engine.DB) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rep := newWALReplicator(id, db, s.dbPath(id), s.o)
-	rep.bg, rep.retries = s.bg, &s.retries
 	ru := &runner{
 		rep:    rep,
 		cancel: cancel,
@@ -229,8 +222,7 @@ func (s *Service) SetDeadline(t time.Time) {
 	s.mu.Unlock()
 }
 
-// Close stops every replicator still running, as Stop does, then cancels
-// and waits for background manifest retries.
+// Close stops every replicator still running, as Stop does.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.reps))
@@ -247,10 +239,6 @@ func (s *Service) Close() error {
 		}()
 	}
 	wg.Wait()
-	// Cancel in-flight manifest retries, which leave their pending flags set,
-	// and wait for them so none outlives the meta store and the bucket.
-	s.bgCancel()
-	s.retries.Wait()
 	return nil
 }
 

@@ -119,6 +119,7 @@ func TestRecoverWholeNode(t *testing.T) {
 	// Created after the last meta upload: only its manifest is in the bucket.
 	create("late", now.Add(-time.Hour), 2<<20)
 	backUp("late")
+	h.svc.sweepManifests(ctx)
 
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := Recover(ctx, RecoverOptions{

@@ -10,39 +10,6 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
-func TestManifestWrittenAtChainStart(t *testing.T) {
-	h := newHarness(t, nil)
-	created := time.UnixMilli(1700000000000)
-	if err := h.meta.CreateDatabase(context.Background(), meta.Database{ID: "a", TenantID: "t1", CreatedAt: created, MaxSizeBytes: 123456}); err != nil {
-		t.Fatal(err)
-	}
-	db := h.open("a")
-	defer h.close("a", db)
-	waitFor(t, "manifest", func() bool {
-		ms, err := ReadManifests(context.Background(), h.store)
-		return err == nil && len(ms) == 1
-	})
-	ms, _ := ReadManifests(context.Background(), h.store)
-	m := ms[0]
-	if m.ID != "a" || m.TenantID != "t1" || m.MaxSizeBytes != 123456 || !m.CreatedAt.Equal(created) || m.DeletedAt != nil {
-		t.Fatalf("manifest %+v", m)
-	}
-}
-
-func TestManifestFailureDoesNotStallSync(t *testing.T) {
-	h := newHarness(t, nil)
-	if err := h.meta.CreateDatabase(context.Background(), meta.Database{ID: "a", TenantID: "t1", CreatedAt: time.Now(), MaxSizeBytes: 1 << 20}); err != nil {
-		t.Fatal(err)
-	}
-	h.store.failPut(func(key string) bool { return key == ManifestKey("a") })
-	db := h.open("a")
-	defer h.close("a", db)
-	waitFor(t, "first snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) == 1 && h.state("a").Chain != 0 })
-	if st := h.state("a"); st.Chain != 1 {
-		t.Fatalf("state %+v", st)
-	}
-}
-
 func TestReadManifestsAndPurge(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
