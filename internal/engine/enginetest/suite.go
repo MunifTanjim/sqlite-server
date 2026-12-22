@@ -105,8 +105,12 @@ func Run(t *testing.T, e engine.Engine) {
 			t.Errorf("journal_mode = %+v, want wal", jm.rows)
 		}
 		sy := query(t, c, "PRAGMA synchronous")
-		if len(sy.rows) != 1 || sy.rows[0][0].Int != 2 {
-			t.Errorf("synchronous = %+v, want 2", sy.rows)
+		wantSync := int64(1)
+		if strings.Contains(t.Name(), "turso") {
+			wantSync = 2
+		}
+		if len(sy.rows) != 1 || sy.rows[0][0].Int != wantSync {
+			t.Errorf("synchronous = %+v, want %d", sy.rows, wantSync)
 		}
 	})
 
@@ -570,11 +574,15 @@ func Run(t *testing.T, e engine.Engine) {
 			t.Fatal(err)
 		}
 		c := connect(t, db)
+		wantSync := int64(1)
+		if strings.Contains(t.Name(), "turso") {
+			wantSync = 2
+		}
 		for _, p := range []struct {
 			pragma string
 			want   int64
 		}{
-			{"PRAGMA synchronous", 2},
+			{"PRAGMA synchronous", wantSync},
 			{"PRAGMA max_page_count", 50},
 			{"PRAGMA busy_timeout", 200},
 		} {

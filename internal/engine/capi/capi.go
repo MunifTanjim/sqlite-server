@@ -70,7 +70,7 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 			return nil, err
 		}
 	}
-	if err := verifyDurability(c); err != nil {
+	if err := verifyDurability(c, e.lib.profile); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -111,14 +111,18 @@ func setWAL(c engine.Conn) error {
 	return err
 }
 
-func verifyDurability(c engine.Conn) error {
+func verifyDurability(c engine.Conn, profile Profile) error {
+	wantSync, wantSyncName := int64(1), "1 (NORMAL)"
+	if profile == ProfileTurso {
+		wantSync, wantSyncName = 2, "2 (FULL)"
+	}
 	for _, p := range []struct {
 		pragma string
 		ok     func(engine.Value) bool
 		want   string
 	}{
 		{"PRAGMA journal_mode", func(v engine.Value) bool { return v.Kind == engine.KindText && strings.EqualFold(v.Text, "wal") }, "wal"},
-		{"PRAGMA synchronous", func(v engine.Value) bool { return v.Kind == engine.KindInt && v.Int == 2 }, "2 (FULL)"},
+		{"PRAGMA synchronous", func(v engine.Value) bool { return v.Kind == engine.KindInt && v.Int == wantSync }, wantSyncName},
 	} {
 		var got []engine.Value
 		sink := &firstRowSink{dst: &got}
@@ -148,7 +152,7 @@ func (s *firstRowSink) Row(r []engine.Value) error {
 
 // Connect opens a new handle on the database file and applies the busy
 // timeout and max_page_count to it; the sqlite profile also sets
-// synchronous=FULL. Each setting is per connection in SQLite. In the turso
+// synchronous=NORMAL. Each setting is per connection in SQLite. In the turso
 // profile, handles on the same path share one database instance inside the
 // engine library.
 func (d *db) Connect() (engine.Conn, error) {
@@ -165,7 +169,7 @@ func (d *db) Connect() (engine.Conn, error) {
 	c := &conn{lib: d.lib, h: h}
 	var pragmas []string
 	if d.lib.profile == ProfileSQLite {
-		pragmas = append(pragmas, "PRAGMA synchronous = FULL")
+		pragmas = append(pragmas, "PRAGMA synchronous = NORMAL")
 	}
 	if d.maxPages > 0 {
 		pragmas = append(pragmas, fmt.Sprintf("PRAGMA max_page_count = %d", d.maxPages))
