@@ -538,27 +538,29 @@ func TestShutdownHonoursOneDeadline(t *testing.T) {
 	}
 }
 
-// hangingPutStore blocks Put until its context ends once hang is set.
+// hangingPutStore blocks Put of keys starting with prefix until its context
+// ends once hang is set.
 type hangingPutStore struct {
 	backup.Store
-	hang *atomic.Bool
+	hang   *atomic.Bool
+	prefix string
 }
 
 func (s hangingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
-	if s.hang.Load() {
+	if s.hang.Load() && strings.HasPrefix(key, s.prefix) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	return s.Store.Put(ctx, key, r)
 }
 
-// A hung object store uses up the shutdown deadline in the final syncs. The
+// A hung database upload uses up the shutdown deadline in the final syncs. The
 // usage counts still reach the local meta store.
 func TestShutdownCommitsUsageWithHungStore(t *testing.T) {
 	const timeout = 2 * time.Second
 	var hang atomic.Bool
 	old := wrapBackupStore
-	wrapBackupStore = func(s backup.Store) backup.Store { return hangingPutStore{s, &hang} }
+	wrapBackupStore = func(s backup.Store) backup.Store { return hangingPutStore{s, &hang, "dbs/"} }
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
@@ -615,5 +617,54 @@ func TestShutdownCommitsUsageWithHungStore(t *testing.T) {
 	}
 	if u.RowsWritten == 0 {
 		t.Fatalf("usage lost at shutdown: %+v", u)
+	}
+}
+
+// The final syncs use up the whole shutdown deadline; the final meta backup
+// still uploads, under its own time limit.
+func TestFinalMetaBackupAfterDeadline(t *testing.T) {
+	var hang atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return hangingPutStore{s, &hang, "dbs/"} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	backupDir := t.TempDir()
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + backupDir
+		c.BackupSyncInterval = time.Hour
+		c.ShutdownTimeout = 2 * time.Second
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+
+	hang.Store(true)
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Serve still running after cancel")
+	}
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	if err != nil {
+		t.Fatalf("meta backup missing: %v", err)
+	}
+	if fi.ModTime().Before(start) {
+		t.Fatalf("meta backup written %v, before shutdown began %v", fi.ModTime(), start)
 	}
 }

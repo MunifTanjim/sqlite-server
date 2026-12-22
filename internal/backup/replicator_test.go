@@ -1206,3 +1206,44 @@ func TestSameSizeWALRestartIsShipped(t *testing.T) {
 	}
 	h.assertRestoreMatches("a", c)
 }
+
+func TestCleanSaveContextOutlivesParent(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx, done := cleanSaveContext(parent)
+	defer done()
+	if ctx.Err() != nil {
+		t.Fatal("clean save context already done")
+	}
+	dl, ok := ctx.Deadline()
+	if !ok || time.Until(dl) > cleanSaveTimeout || time.Until(dl) < cleanSaveTimeout-time.Second {
+		t.Fatalf("deadline %v", dl)
+	}
+}
+
+// The clean-stop save must not use the final sync's context: if that context
+// ends after the checkpoint, the clean stop is still recorded.
+func TestCleanStopSavedAfterContextEnds(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t VALUES (1, 'a')")
+	h.sync("a")
+	rep := h.rep("a")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setVar(t, &beforeCleanSave, func() { cancel() })
+	if err := rep.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("hook did not run")
+	}
+	st := h.state("a")
+	if !st.Sealed || st.CleanChecksum == nil {
+		t.Fatalf("state %+v, want sealed with a clean checksum", st)
+	}
+	h.close("a", db)
+}

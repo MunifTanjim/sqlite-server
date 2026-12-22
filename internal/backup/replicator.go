@@ -37,6 +37,10 @@ var (
 	retryMax = time.Minute
 	// finalSyncTimeout bounds the final sync in Stop.
 	finalSyncTimeout = 10 * time.Second
+	// cleanSaveTimeout bounds the save that records the clean stop. It is
+	// separate from the final sync's limit so the upload and checkpoint
+	// cannot use it up.
+	cleanSaveTimeout = 5 * time.Second
 	// maintRetry is how long after a failed maintenance pass the next one
 	// runs; after a successful pass it is an hour.
 	maintRetry = 5 * time.Minute
@@ -805,7 +809,22 @@ func (r *walReplicator) finalSync(ctx context.Context) error {
 	setPos(&next, r.pos)
 	next.Sealed = true
 	next.CleanChecksum = &sum
-	return r.save(ctx, next)
+	if beforeCleanSave != nil {
+		beforeCleanSave()
+	}
+	sctx, cancel := cleanSaveContext(ctx)
+	defer cancel()
+	return r.save(sctx, next)
+}
+
+// beforeCleanSave, when set, is called just before finalSync's clean-stop
+// save. It is nil in production; tests use it to end the caller's context.
+var beforeCleanSave func()
+
+// cleanSaveContext returns a context for the clean-stop save that outlives
+// ctx and has its own time limit.
+func cleanSaveContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanSaveTimeout)
 }
 
 // truncateWAL runs a TRUNCATE checkpoint and returns the checksum of the

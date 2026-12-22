@@ -61,10 +61,14 @@ type Server struct {
 	bg         sync.WaitGroup
 	closeOnce  sync.Once
 	closeErr   error
-	// shutdownDeadline, set when Serve begins shutting down, is the one
-	// deadline for the whole shutdown. The HTTP drain gets at most half of
-	// it; the final syncs, the usage flush and the final meta upload share it.
-	// Unix nanoseconds; 0 until set.
+	// shutdownDeadline, set when Serve begins shutting down, is the deadline
+	// for the shutdown. The HTTP drain gets at most half of it; the final
+	// syncs and the usage flush share it. The final meta upload and the
+	// clean-stop saves have their own time limits, so shutdown can overrun
+	// it by up to finalMetaBackupTimeout for the meta upload plus about
+	// backup's cleanSaveTimeout for each batch of databases closed together
+	// (dbmanager closes closeConcurrency at a time). Unix nanoseconds; 0
+	// until set.
 	shutdownDeadline atomic.Int64
 }
 
@@ -72,6 +76,10 @@ type Server struct {
 var wrapBackupStore = func(s backup.Store) backup.Store { return s }
 
 const onCloseSampleTimeout = 5 * time.Second
+
+// finalMetaBackupTimeout bounds the final meta backup upload. It does not
+// share the shutdown deadline, which the final syncs can use up.
+const finalMetaBackupTimeout = 10 * time.Second
 
 // storageFlushInterval is how often size samples taken on close are written.
 const storageFlushInterval = 5 * time.Second
@@ -596,9 +604,10 @@ func (s *Server) doCloseResources() error {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
 		}
 	}
-	// The size-sample flush, the usage flush and the final meta upload share
-	// the one shutdown deadline with the final syncs above. Past it they fail
-	// fast; the meta backup is then at most one interval old.
+	// The size-sample flush and the usage flush share the shutdown deadline
+	// with the final syncs above; past it they fail fast. The final meta
+	// upload has its own time limit, finalMetaBackupTimeout, and can run
+	// past the deadline by that much.
 	fctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	// Local store write: it must outlive the deadline, like the meter's commit.
@@ -618,7 +627,9 @@ func (s *Server) doCloseResources() error {
 	if s.metaBackup != nil {
 		// Everything that writes to the meta store has stopped, so this
 		// upload holds the final state.
-		if err := s.metaBackup.Final(fctx); err != nil {
+		mctx, mcancel := context.WithTimeout(context.Background(), finalMetaBackupTimeout)
+		defer mcancel()
+		if err := s.metaBackup.Final(mctx); err != nil {
 			errs = append(errs, fmt.Errorf("server: final meta backup: %w", err))
 		}
 	}
