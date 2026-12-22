@@ -408,7 +408,7 @@ func TestConcurrentWritesSurviveCheckpoints(t *testing.T) {
 	errs := make(chan error, writers)
 	for w := 0; w < writers; w++ {
 		wc := h.conn(db)
-		exec(t, wc, "PRAGMA busy_timeout = 50")
+		wc.SetBusyTimeout(50 * time.Millisecond)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

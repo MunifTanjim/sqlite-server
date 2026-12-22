@@ -564,6 +564,225 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("WriteGateSerializesInOrder", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		a := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v TEXT)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		var dones []chan error
+		for _, name := range []string{"B", "C", "D"} {
+			c := connect(t, db)
+			c.SetBusyTimeout(5 * time.Second)
+			started, done := make(chan struct{}), make(chan error, 1)
+			go func() {
+				close(started)
+				_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (?)", Args: []engine.Value{textv(name)}}, nil)
+				done <- err
+			}()
+			<-started
+			time.Sleep(50 * time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("writer %s finished while A held the write lock: %v", name, err)
+			default:
+			}
+			dones = append(dones, done)
+		}
+		exec(t, a, "COMMIT")
+		for i, done := range dones {
+			if err := <-done; err != nil {
+				t.Fatalf("writer %d: %v", i, err)
+			}
+		}
+		var got []string
+		for _, r := range query(t, a, "SELECT v FROM t ORDER BY rowid").rows {
+			got = append(got, r[0].Text)
+		}
+		if strings.Join(got, ",") != "B,C,D" {
+			t.Errorf("order = %v, want [B C D]", got)
+		}
+	})
+
+	t.Run("WriteGateReleasesOnCommitRollbackClose", func(t *testing.T) {
+		for _, end := range []string{"COMMIT", "ROLLBACK", "Close"} {
+			t.Run(end, func(t *testing.T) {
+				db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+				a := connect(t, db)
+				b := connect(t, db)
+				exec(t, a, "CREATE TABLE t (v)")
+				exec(t, a, "BEGIN IMMEDIATE")
+				if end == "Close" {
+					if err := a.Close(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					exec(t, a, end)
+				}
+				start := time.Now()
+				exec(t, b, "INSERT INTO t VALUES (1)")
+				if d := time.Since(start); d > 100*time.Millisecond {
+					t.Errorf("insert after %s took %v", end, d)
+				}
+			})
+		}
+	})
+
+	t.Run("WriteGateTimeout", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		start := time.Now()
+		_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		d := time.Since(start)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if d < 250*time.Millisecond || d > 600*time.Millisecond {
+			t.Errorf("busy after %v, want between 250ms and 600ms", d)
+		}
+	})
+
+	t.Run("WriteGateDoesNotBlockReaders", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "INSERT INTO t VALUES (1)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		exec(t, a, "INSERT INTO t VALUES (2)")
+		start := time.Now()
+		n := query(t, b, "SELECT count(*) FROM t").rows[0][0].Int
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("read took %v", d)
+		}
+		if n != 1 {
+			t.Errorf("count = %d, want 1", n)
+		}
+	})
+
+	t.Run("WriteGateContext", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := b.Execute(ctx, engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		wantCode(t, err, "SQLITE_INTERRUPT", "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error %v does not unwrap to context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("WriteGatePragmaBypass", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond, MaxPageCount: 1000})
+		a := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		start := time.Now()
+		c := connect(t, db)
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("Connect took %v", d)
+		}
+		start = time.Now()
+		exec(t, c, "PRAGMA foreign_keys = 1")
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("PRAGMA foreign_keys = 1 took %v", d)
+		}
+	})
+
+	t.Run("WriteGatePragmaInTransaction", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		x := connect(t, db)
+		a := connect(t, db)
+		exec(t, x, "CREATE TABLE t (v)")
+		exec(t, x, "BEGIN")
+		exec(t, x, "PRAGMA user_version = 7")
+		started, done := make(chan struct{}), make(chan error, 1)
+		go func() {
+			close(started)
+			_, err := a.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES ('a')"}, nil)
+			done <- err
+		}()
+		<-started
+		time.Sleep(50 * time.Millisecond)
+		start := time.Now()
+		_, err := x.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES ('x')"}, nil)
+		if err != nil {
+			t.Fatalf("insert in the transaction: %v", err)
+		}
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("insert in the transaction took %v", d)
+		}
+		exec(t, x, "COMMIT")
+		if err := <-done; err != nil {
+			t.Errorf("insert after the transaction: %v", err)
+		}
+		if n := query(t, x, "SELECT count(*) FROM t").rows[0][0].Int; n != 2 {
+			t.Errorf("count = %d, want 2", n)
+		}
+	})
+
+	t.Run("WriteGateWaitShortensBusyTimeout", func(t *testing.T) {
+		// db2 is a second Open of the same file, so it has its own gate: its
+		// connection holds SQLite's write lock without db's gate.
+		db, path := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		db2, err := e.Open(path, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		g := connect(t, db)
+		a := connect(t, db)
+		x := connect(t, db2)
+		exec(t, g, "CREATE TABLE t (v)")
+		exec(t, x, "BEGIN IMMEDIATE")
+		// A write that fails busy inside a transaction leaves g holding the
+		// gate without SQLite's write lock.
+		g.SetBusyTimeout(time.Millisecond)
+		exec(t, g, "BEGIN")
+		_, err = g.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if g.IsAutocommit() {
+			t.Fatal("busy insert ended the transaction")
+		}
+		const held = 250 * time.Millisecond
+		start := time.Now()
+		go func() {
+			time.Sleep(held)
+			_, _ = g.Execute(context.Background(), engine.Stmt{SQL: "ROLLBACK"}, nil)
+		}()
+		_, err = a.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (2)"}, nil)
+		d := time.Since(start)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if d < held {
+			t.Errorf("busy after %v, before the gate was released at %v", d, held)
+		}
+		if d >= 500*time.Millisecond {
+			t.Errorf("busy after %v, want under the 300ms busy timeout + 200ms", d)
+		}
+	})
+
+	t.Run("SetBusyTimeout", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
+		a := connect(t, db)
+		c := connect(t, db)
+		c.SetBusyTimeout(150 * time.Millisecond)
+		if got := query(t, c, "PRAGMA busy_timeout").rows[0][0].Int; got != 150 {
+			t.Errorf("busy_timeout = %d, want 150", got)
+		}
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "BEGIN IMMEDIATE")
+		start := time.Now()
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		d := time.Since(start)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if d >= 400*time.Millisecond {
+			t.Errorf("busy after %v, want under 400ms", d)
+		}
+	})
+
 	t.Run("SettingsOnEveryConnection", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{MaxPageCount: 50, BusyTimeout: 200 * time.Millisecond})
 		first, err := db.Connect()

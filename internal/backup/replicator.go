@@ -298,10 +298,7 @@ func (r *walReplicator) ensureConns(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := r.exec(ctx, c, fmt.Sprintf("PRAGMA busy_timeout = %d", writerBusyTimeout.Milliseconds())); err != nil {
-			c.Close()
-			return err
-		}
+		c.SetBusyTimeout(writerBusyTimeout)
 		r.w = c
 	}
 	return r.beginRead(ctx)
@@ -723,9 +720,7 @@ func (r *walReplicator) checkpoint(ctx context.Context, shipTimeout time.Duratio
 	if r.frames(r.pos) > 4*checkpointThreshold {
 		wait = writerBusyTimeoutBehind
 	}
-	if err := r.exec(ctx, r.w, fmt.Sprintf("PRAGMA busy_timeout = %d", wait.Milliseconds())); err != nil {
-		return false, err
-	}
+	r.w.SetBusyTimeout(wait)
 	if err := r.exec(ctx, r.w, "BEGIN IMMEDIATE"); err != nil {
 		if isBusy(err) {
 			return false, nil

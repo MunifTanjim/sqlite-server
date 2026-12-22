@@ -117,6 +117,9 @@ type Conn interface {
 	ExecuteSequence(ctx context.Context, sql string, check SequenceCheck) (ExecResult, error)
 	Describe(ctx context.Context, sql string) (DescribeResult, error)
 	IsAutocommit() bool
+	// SetBusyTimeout sets how long a statement waits for a lock, including
+	// the database's write queue; d <= 0 means 5000 ms.
+	SetBusyTimeout(d time.Duration)
 	// Close rolls back any open transaction.
 	Close() error
 }

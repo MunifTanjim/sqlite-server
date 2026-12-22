@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -57,7 +58,7 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 	if timeout <= 0 {
 		timeout = defaultBusyTimeoutMs
 	}
-	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint}
+	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint, gate: make(chan struct{}, 1)}
 	c, err := d.Connect()
 	if err != nil {
 		return nil, err
@@ -101,6 +102,11 @@ type db struct {
 	busyMs   int64
 
 	manualCkpt bool
+
+	// gate is the write queue shared by the database's connections: a
+	// connection sends to it before its first write and receives from it when
+	// it is back in autocommit. Blocked senders are served in FIFO order.
+	gate chan struct{}
 
 	mu     sync.Mutex
 	keeper engine.Conn
@@ -166,7 +172,7 @@ func (d *db) Connect() (engine.Conn, error) {
 		return nil, err
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
-	c := &conn{lib: d.lib, h: h}
+	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs}
 	var pragmas []string
 	if d.lib.profile == ProfileSQLite {
 		pragmas = append(pragmas, "PRAGMA synchronous = NORMAL")
@@ -214,10 +220,99 @@ type conn struct {
 	lib    *Lib
 	h      uintptr
 	closed bool
+
+	gate    chan struct{}
+	holding bool
+	busyMs  int64
+	// shortBusy is set while the handle's busy timeout is lowered by the time
+	// the current statement waited for the gate.
+	shortBusy bool
 }
 
 func (c *conn) IsAutocommit() bool {
 	return c.closed || c.lib.getAutocommit(c.h) != 0
+}
+
+func (c *conn) SetBusyTimeout(d time.Duration) {
+	if c.closed {
+		return
+	}
+	ms := max(d.Milliseconds(), 1)
+	if d <= 0 {
+		ms = defaultBusyTimeoutMs
+	}
+	c.busyMs = ms
+	c.lib.busyTimeout(c.h, int32(ms))
+}
+
+// isGatedWrite reports whether st must hold the write gate to run. A PRAGMA
+// in autocommit does not: connection setup and the backup's checkpoint on its
+// read connection run them while another connection holds the gate. Inside a
+// transaction a writing PRAGMA keeps SQLite's write lock until the
+// transaction ends, so it takes the gate like any other write.
+// sqlite3_stmt_readonly is true for BEGIN, so BEGIN IMMEDIATE and EXCLUSIVE,
+// which take the write lock, are matched by their words.
+func (c *conn) isGatedWrite(st uintptr, sql string) bool {
+	words := sqlWords(sql)
+	if len(words) >= 2 && words[0] == "BEGIN" && (words[1] == "IMMEDIATE" || words[1] == "EXCLUSIVE") {
+		return true
+	}
+	if c.lib.stmtReadonly(st) != 0 {
+		return false
+	}
+	return len(words) == 0 || words[0] != "PRAGMA" || c.lib.getAutocommit(c.h) == 0
+}
+
+// acquireGate takes the write gate for st if it is a write and the connection
+// does not hold the gate. The wait is bounded by the busy timeout and ctx. The
+// time spent waiting is taken off the handle's busy timeout until
+// afterStatement, so the statement's total wait stays within the timeout.
+func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
+	if c.holding || !c.isGatedWrite(st, sql) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return interruptErr(err)
+	}
+	select {
+	case c.gate <- struct{}{}:
+		c.holding = true
+		return nil
+	default:
+	}
+	start := time.Now()
+	timer := time.NewTimer(time.Duration(c.busyMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case c.gate <- struct{}{}:
+	case <-ctx.Done():
+		return interruptErr(ctx.Err())
+	case <-timer.C:
+		return &engine.Error{Code: "SQLITE_BUSY", Message: "database is locked"}
+	}
+	c.holding = true
+	if w := time.Since(start).Milliseconds(); w > 0 {
+		c.lib.busyTimeout(c.h, int32(max(c.busyMs-w, 1)))
+		c.shortBusy = true
+	}
+	return nil
+}
+
+// afterStatement restores the busy timeout and releases the gate if the
+// connection is back in autocommit.
+func (c *conn) afterStatement() {
+	if c.shortBusy {
+		c.lib.busyTimeout(c.h, int32(c.busyMs))
+		c.shortBusy = false
+	}
+	if c.holding && c.lib.getAutocommit(c.h) != 0 {
+		c.releaseGate()
+	}
+}
+
+func (c *conn) releaseGate() {
+	c.holding = false
+	<-c.gate
 }
 
 func (c *conn) Close() error {
@@ -230,6 +325,9 @@ func (c *conn) Close() error {
 			c.lib.step(st)
 			c.lib.finalize(st)
 		}
+	}
+	if c.holding {
+		c.releaseGate()
 	}
 	if rc := c.lib.closeDB(c.h); rc != rcOK {
 		return mapError(rc, "cannot close connection")
@@ -377,6 +475,9 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 	if st == 0 {
 		return engine.ExecResult{}, &engine.Error{Code: "SQL_PARSE_ERROR", Message: "SQL string does not contain any statement"}
 	}
+	// The statement is finalized first: one that stopped before completion
+	// keeps its write lock until then.
+	defer c.afterStatement()
 	defer c.release(st)
 
 	// The tail is prepared before the first statement runs, so a statement
@@ -399,6 +500,9 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 		return engine.ExecResult{}, engine.ErrWriteRejected
 	}
 	if err := c.bindArgs(st, s); err != nil {
+		return engine.ExecResult{}, err
+	}
+	if err := c.acquireGate(ctx, st, s.SQL); err != nil {
 		return engine.ExecResult{}, err
 	}
 	return c.run(ctx, st, isDML(s.SQL), s.WantRows, sink)
@@ -651,8 +755,13 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 				return total, err
 			}
 		}
-		res, err := c.run(ctx, st, false, false, nil)
+		var res engine.ExecResult
+		err = c.acquireGate(ctx, st, text)
+		if err == nil {
+			res, err = c.run(ctx, st, false, false, nil)
+		}
 		c.release(st)
+		c.afterStatement()
 		total.RowsRead += res.RowsRead
 		total.RowsWritten += res.RowsWritten
 		if err != nil {
