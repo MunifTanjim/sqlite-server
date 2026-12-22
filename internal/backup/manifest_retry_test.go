@@ -534,6 +534,36 @@ func TestSameMillisecondChangeNotLost(t *testing.T) {
 	}
 }
 
+// Restore writes the manifest even when it could not set the flag, so it
+// forces the write; WriteManifestOf does not.
+func TestForcedManifestWriteIgnoresFlag(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	d, err := h.meta.GetDatabase(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.meta.ClearManifestPending(ctx, "a", d.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.writeManifestLocked(ctx, "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("unforced: manifest puts %d, want 0", n)
+	}
+	if err := h.svc.writeManifestLocked(ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if n := ms.puts.Load(); n != 1 || !h.hasManifest("a") {
+		t.Fatalf("forced: manifest puts %d, manifest %v", n, h.hasManifest("a"))
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
 // With no deadline on the caller's ctx, manifestTimeout alone bounds the
 // wait for the id lock.
 func TestWriteManifestOfLockWaitBoundedByOwnTimeout(t *testing.T) {

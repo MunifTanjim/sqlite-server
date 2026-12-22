@@ -377,7 +377,9 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 		slog.Error("backup: restored; backup state not saved, next open starts a new chain", "id", id, "error", err)
 		return sr.result, nil
 	}
-	if err := s.WriteManifestOf(ctx, id); err != nil {
+	// Forced: if setting the flag failed above, an unforced write would
+	// find no flag and upload nothing.
+	if err := s.writeManifestLocked(ctx, id, true); err != nil {
 		slog.Error("backup: write manifest after restore; the sweeper retries", "id", id, "error", err)
 	}
 	slog.Info("backup: chain started by restore", "id", id, "chain", next.Chain, "txid", next.TXID)

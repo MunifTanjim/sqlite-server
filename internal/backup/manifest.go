@@ -115,10 +115,17 @@ func putManifest(ctx context.Context, st Store, m Manifest) error {
 
 // WriteManifestOf writes the manifest of the current meta row of id and
 // clears its pending flag for the version written. It holds the id lock
-// throughout, so writes for one id cannot land out of order and cannot
-// follow Purge. The wait for the lock is bounded by manifestTimeout. It uploads nothing when the flag is not set, or when the
-// row does not exist or is purged.
+// throughout, so writes for one id cannot land out of order and cannot follow
+// Purge. The wait for the lock is bounded by manifestTimeout. It uploads
+// nothing when the flag is not set, or when the row does not exist or is
+// purged.
 func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
+	return s.writeManifestLocked(ctx, id, false)
+}
+
+// writeManifestLocked is WriteManifestOf; with force set it writes the
+// manifest even when the pending flag is not set.
+func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool) error {
 	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	unlock, err := s.locks.lock(lctx, id)
 	cancel()
@@ -126,12 +133,14 @@ func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
 		return fmt.Errorf("wait for manifest lock: %w", err)
 	}
 	defer unlock()
-	pending, err := s.o.Meta.ManifestPending(ctx, id)
-	if err != nil {
-		return fmt.Errorf("read manifest pending: %w", err)
-	}
-	if !pending {
-		return nil
+	if !force {
+		pending, err := s.o.Meta.ManifestPending(ctx, id)
+		if err != nil {
+			return fmt.Errorf("read manifest pending: %w", err)
+		}
+		if !pending {
+			return nil
+		}
 	}
 	written, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
 	if err != nil {
