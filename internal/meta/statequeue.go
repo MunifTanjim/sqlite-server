@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
@@ -15,7 +18,8 @@ var ErrClosed = errors.New("meta: store closed")
 const maxStateBatch = 256
 
 // putStateHook, when set by tests, runs for each state inside the batch
-// transaction before its upsert; an error fails that state.
+// transaction before its upsert (not before a delete); an error fails that
+// state.
 var putStateHook func(BackupState) error
 
 type stateItem struct {
@@ -25,9 +29,13 @@ type stateItem struct {
 	// promote, once closed, moves the item from the routine lane to the
 	// urgent one if it is still queued.
 	promote <-chan struct{}
+	// del deletes the state of b.DatabaseID instead of writing b.
+	del bool
 
 	// Guarded by stateQueue.mu.
 	taken, cancelled bool
+
+	delivered bool // touched only by the worker
 }
 
 // stateQueue writes backup states on the writer connection in shared
@@ -56,6 +64,13 @@ func newStateQueue(w *sql.DB) *stateQueue {
 // ctx ends before the worker takes b, b is not written.
 func (q *stateQueue) put(ctx context.Context, b BackupState, urgent bool) error {
 	return q.enqueue(ctx, &stateItem{b: b}, urgent)
+}
+
+// del queues a delete of id's state on the urgent lane and waits like put.
+// Going through the queue orders it after any save for id the worker has
+// already taken.
+func (q *stateQueue) del(ctx context.Context, id string) error {
+	return q.enqueue(ctx, &stateItem{b: BackupState{DatabaseID: id}, del: true}, true)
 }
 
 // putPromotable is a routine put that becomes urgent once promote is closed.
@@ -243,14 +258,31 @@ func takeSameIDs(lane []*stateItem, batch *[]*stateItem) []*stateItem {
 // waiting on it.
 type stateGroup struct {
 	b       BackupState
+	del     bool
 	seq     uint64
 	callers []*stateItem
 }
 
-// write coalesces batch by database id, the last queued state winning, and
+// write coalesces batch by database id, the last queued put or delete
+// winning, and
 // commits it in one transaction. If that fails it writes each id in its own
-// transaction so one bad state does not fail the others.
+// transaction so one bad state does not fail the others. A panic fails
+// every caller in batch not yet answered; the worker keeps running.
 func (q *stateQueue) write(batch []*stateItem) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		slog.Error("meta: backup-state write panicked", "panic", p, "stack", string(debug.Stack()))
+		err := fmt.Errorf("meta: backup-state write panicked: %v", p)
+		for _, it := range batch {
+			if !it.delivered {
+				it.delivered = true
+				it.done <- err
+			}
+		}
+	}()
 	var groups []*stateGroup
 	byID := make(map[string]*stateGroup, len(batch))
 	for _, it := range batch {
@@ -261,7 +293,7 @@ func (q *stateQueue) write(batch []*stateItem) {
 			groups = append(groups, g)
 		}
 		if it.seq > g.seq {
-			g.b, g.seq = it.b, it.seq
+			g.b, g.del, g.seq = it.b, it.del, it.seq
 		}
 		g.callers = append(g.callers, it)
 	}
@@ -279,6 +311,7 @@ func (q *stateQueue) write(batch []*stateItem) {
 
 func (g *stateGroup) deliver(err error) {
 	for _, it := range g.callers {
+		it.delivered = true
 		it.done <- err
 	}
 }
@@ -293,6 +326,12 @@ func (q *stateQueue) commit(groups []*stateGroup) error {
 	}
 	defer tx.Rollback()
 	for _, g := range groups {
+		if g.del {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, g.b.DatabaseID); err != nil {
+				return err
+			}
+			continue
+		}
 		if putStateHook != nil {
 			if err := putStateHook(g.b); err != nil {
 				return err

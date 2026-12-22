@@ -269,8 +269,11 @@ func TestStateQueueCancelBeforeTaken(t *testing.T) {
 
 	blockRes := bl.start(t, s)
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(20*time.Millisecond, cancel)
-	if err := s.PutBackupState(ctx, BackupState{DatabaseID: "a"}); !errors.Is(err, context.Canceled) {
+	res := make(chan error, 1)
+	go func() { res <- s.PutBackupState(ctx, BackupState{DatabaseID: "a"}) }()
+	waitQueued(t, s, 1)
+	cancel()
+	if err := <-res; !errors.Is(err, context.Canceled) {
 		t.Fatalf("a: got %v", err)
 	}
 	bl.unblock()
@@ -286,9 +289,10 @@ func TestStateQueueCancelBeforeTaken(t *testing.T) {
 
 func TestStateQueueCancelAfterTaken(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	setStateHook(t, func(b BackupState) error {
-		if b.DatabaseID == "a" {
-			close(entered)
+		if b.DatabaseID == "a" && b.TXID == 1 {
+			once.Do(func() { close(entered) })
 			<-release
 		}
 		return nil
@@ -304,10 +308,40 @@ func TestStateQueueCancelAfterTaken(t *testing.T) {
 		t.Fatalf("a: got %v", err)
 	}
 	close(release)
-	if err := s.PutBackupState(context.Background(), BackupState{DatabaseID: "b", TXID: 2}); err != nil {
+	// The taken save may still commit, but a later save for a wins.
+	if err := s.PutBackupState(context.Background(), BackupState{DatabaseID: "a", TXID: 2}); err != nil {
 		t.Fatal(err)
 	}
-	wantTXID(t, s, "b", 2)
+	wantTXID(t, s, "a", 2)
+}
+
+// Cancelling the newest of two queued saves for an id writes the older one,
+// and its caller gets nil.
+func TestStateQueueCancelNewestDuplicate(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, bl.hook)
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+
+	older := make(chan error, 1)
+	go func() { older <- s.PutBackupState(context.Background(), BackupState{DatabaseID: "a", TXID: 1}) }()
+	waitQueued(t, s, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	newer := make(chan error, 1)
+	go func() { newer <- s.PutBackupState(ctx, BackupState{DatabaseID: "a", TXID: 2}) }()
+	waitQueued(t, s, 2)
+	cancel()
+	if err := <-newer; !errors.Is(err, context.Canceled) {
+		t.Fatalf("newer: got %v", err)
+	}
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-older; err != nil {
+		t.Fatalf("older: %v", err)
+	}
+	wantTXID(t, s, "a", 1)
 }
 
 func TestStateQueueCloseDrains(t *testing.T) {
@@ -607,4 +641,105 @@ func TestStateQueuePromotableNil(t *testing.T) {
 		t.Fatalf("p at index %d, want %d (after the routine backlog)", idx, n+1)
 	}
 	wantTXID(t, s, "p", 7)
+}
+
+// A delete queued while the worker holds a put for the same id is written
+// after it.
+func TestStateQueueDeleteAfterTakenPut(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	setStateHook(t, func(b BackupState) error {
+		if b.DatabaseID == "a" {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return nil
+	})
+	s := openTest(t)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+
+	putRes := make(chan error, 1)
+	go func() { putRes <- s.PutBackupState(context.Background(), BackupState{DatabaseID: "a", TXID: 1}) }()
+	<-entered
+	delRes := make(chan error, 1)
+	go func() { delRes <- s.DeleteBackupState(context.Background(), "a") }()
+	waitQueued(t, s, 1)
+	unblock()
+	if err := <-putRes; err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := <-delRes; err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	wantAbsent(t, s, "a")
+}
+
+// Within a batch the last queued put or delete for an id decides.
+func TestStateQueueDeleteCoalesces(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, bl.hook)
+	s := openTest(t)
+	if err := s.PutBackupState(context.Background(), BackupState{DatabaseID: "a", TXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	blockRes := bl.start(t, s)
+
+	errs := make(chan error, 4)
+	steps := []func() error{
+		func() error { return s.PutBackupState(context.Background(), BackupState{DatabaseID: "a", TXID: 2}) },
+		func() error { return s.DeleteBackupState(context.Background(), "a") },
+		func() error { return s.DeleteBackupState(context.Background(), "b") },
+		func() error { return s.PutBackupState(context.Background(), BackupState{DatabaseID: "b", TXID: 3}) },
+	}
+	for i, step := range steps {
+		go func() { errs <- step() }()
+		waitQueued(t, s, i+1)
+	}
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	drain(t, errs, len(steps))
+	wantAbsent(t, s, "a")
+	wantTXID(t, s, "b", 3)
+}
+
+// A panic while writing a batch fails every caller in it and leaves the
+// worker running.
+func TestStateQueueWritePanic(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, func(b BackupState) error {
+		if err := bl.hook(b); err != nil {
+			return err
+		}
+		if b.DatabaseID == "boom" {
+			panic("injected")
+		}
+		return nil
+	})
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+
+	ids := []string{"a", "boom"}
+	errs := make([]chan error, len(ids))
+	for i, id := range ids {
+		errs[i] = make(chan error, 1)
+		go func() { errs[i] <- s.PutBackupState(context.Background(), BackupState{DatabaseID: id, TXID: 1}) }()
+		waitQueued(t, s, i+1)
+	}
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		if err := <-errs[i]; err == nil {
+			t.Fatalf("%s: got nil error", id)
+		}
+	}
+	if err := s.PutBackupState(context.Background(), BackupState{DatabaseID: "c", TXID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	wantTXID(t, s, "c", 2)
+	wantAbsent(t, s, "boom")
 }

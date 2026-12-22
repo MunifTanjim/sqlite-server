@@ -111,9 +111,11 @@ func putBackupStateTx(ctx context.Context, x execer, b BackupState) error {
 }
 
 // DeleteBackupState removes the state of id; a missing row is not an error.
+// It goes through the backup-state queue on the urgent lane, so it is
+// ordered after every save for id queued before it, and waits like
+// PutBackupState.
 func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
-	_, err := s.w.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, id)
-	return err
+	return s.states.del(ctx, id)
 }
 
 // MarkManifestPending flags id as having a manifest write pending. It creates
