@@ -131,7 +131,7 @@ func TestManifestRetriedAfterSync(t *testing.T) {
 func TestManifestRetryDoesNotBlockSync(t *testing.T) {
 	h, ms := newManifestHarness(t)
 	createDB(t, h, "a")
-	ms.failures.Store(1) // the chain-start write fails; later writes block
+	ms.failures.Store(1) // the first write, by the retry after the chain start, fails; later writes block
 	ch := make(chan struct{})
 	ms.block.Store(&ch)
 	released := false
@@ -143,7 +143,10 @@ func TestManifestRetryDoesNotBlockSync(t *testing.T) {
 	}
 	defer release()
 	db := h.open("a")
-	waitFor(t, "manifest put in flight", func() bool { return ms.puts.Load() >= 2 })
+	waitFor(t, "manifest put in flight", func() bool {
+		h.sync("a") // each sync after the failed write starts a retry
+		return ms.puts.Load() >= 2
+	})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -330,5 +333,75 @@ func TestRestoreWritesManifestWithFlag(t *testing.T) {
 	}
 	if !h.hasManifest("a") || len(h.pending()) != 0 {
 		t.Fatalf("manifest %v pending %v", h.hasManifest("a"), h.pending())
+	}
+}
+
+func TestManifestRewrittenWhenRowChangesDuringPut(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	if err := h.meta.MarkManifestPending(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	var changed atomic.Bool
+	hook := func(key string) {
+		if strings.HasSuffix(key, "/manifest.json") && changed.CompareAndSwap(false, true) {
+			size := int64(4096)
+			if _, err := h.meta.UpdateLimits(ctx, "a", meta.Limits{MaxSizeBytes: &size}, time.Now().Add(time.Second)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	ms.onPut.Store(&hook)
+	h.svc.sweepManifests(ctx)
+	if n := ms.puts.Load(); n != 2 {
+		t.Fatalf("manifest puts %d, want 2", n)
+	}
+	ms.onPut.Store(nil)
+	mans, err := ReadManifests(ctx, h.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mans) != 1 || mans[0].MaxSizeBytes != 4096 {
+		t.Fatalf("manifests %+v, want max size 4096", mans)
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
+func TestServiceCloseCancelsManifestRetry(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	createDB(t, h, "a")
+	ch := make(chan struct{})
+	ms.block.Store(&ch) // never released: only cancellation ends the write
+	var mu sync.Mutex
+	var recs []slog.Record
+	old := slog.Default()
+	slog.SetDefault(slog.New(captureHandler{&mu, &recs}))
+	defer slog.SetDefault(old)
+	db := h.open("a")
+	defer db.Close()
+	waitFor(t, "retry in flight", func() bool { return ms.puts.Load() >= 1 })
+	rep := h.rep("a")
+	done := make(chan struct{})
+	go func() { defer close(done); h.svc.Close() }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not cancel the manifest retry")
+	}
+	if rep.manifestBusy.Load() {
+		t.Fatal("retry still running after Close")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, r := range recs {
+		if r.Message == "backup: write manifest" {
+			t.Fatalf("logged a failure caused by shutdown: %v", r.Level)
+		}
+	}
+	if len(h.pending()) != 1 {
+		t.Fatalf("pending flag cleared: %v", h.pending())
 	}
 }

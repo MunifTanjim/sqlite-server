@@ -576,7 +576,9 @@ func (s *Server) doCloseResources() error {
 	// a long time. One attempt: the store commit has its own timeout, and the
 	// sink publish gets at most half of the remaining shutdown time so a slow
 	// sink cannot use up the budget of the final syncs. Losing a few seconds
-	// of usage is acceptable, so a failure is a warning.
+	// of usage is acceptable, so a failure is a warning. A publish timeout
+	// drops that batch's sink delta for good: the batch is already committed
+	// and is not re-queued.
 	pctx, pcancel := context.WithTimeout(context.Background(), min(time.Until(deadline)/2, earlyUsageFlushMax))
 	err := s.meter.Flush(pctx)
 	pcancel()

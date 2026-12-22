@@ -155,10 +155,16 @@ func TestIdleCloseWaitsForRecentWrite(t *testing.T) {
 
 	var closes int32
 	var cmu sync.Mutex
+	var wantTXID atomic.Uint64
 	mgr := dbmanager.New(h.eng, h.dataDir, dbmanager.Options{
 		IdleTimeout: 200 * time.Millisecond,
 		OnOpen:      h.svc.Start,
 		BeforeClose: func(id string, _ engine.DB) {
+			// The write must be shipped by the sync loop before the close
+			// begins, not by the final sync inside Stop.
+			if got, want := h.state(id).TXID, wantTXID.Load(); got < want {
+				t.Errorf("close began with stored txid %d, want at least %d: the write was not shipped first", got, want)
+			}
 			cmu.Lock()
 			closes++
 			cmu.Unlock()
@@ -180,6 +186,7 @@ func TestIdleCloseWaitsForRecentWrite(t *testing.T) {
 	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
 	waitFor(t, "initial ship", func() bool { return h.state("a").TXID > 0 })
 	delay.Store(true)
+	wantTXID.Store(h.state("a").TXID + 1)
 	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
 	c.Close()
 	hd.Release()

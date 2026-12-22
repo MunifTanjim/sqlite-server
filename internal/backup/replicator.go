@@ -130,6 +130,10 @@ type walReplicator struct {
 	// until one succeeds; manifestBusy means a retry goroutine is running.
 	manifestDirty atomic.Bool
 	manifestBusy  atomic.Bool
+	// bg bounds the retry goroutine and retries tracks it; the Service sets
+	// them. A nil bg means context.Background.
+	bg      context.Context
+	retries *sync.WaitGroup
 	// manifestLogged means a failure was logged at ERROR for this chain.
 	manifestLogged atomic.Bool
 }
@@ -163,9 +167,19 @@ func (r *walReplicator) retryManifest() {
 	if !r.manifestBusy.CompareAndSwap(false, true) {
 		return
 	}
+	ctx := r.bg
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.retries != nil {
+		r.retries.Add(1)
+	}
 	go func() {
+		if r.retries != nil {
+			defer r.retries.Done()
+		}
 		defer r.manifestBusy.Store(false)
-		r.writeManifest(context.Background())
+		r.writeManifest(ctx)
 	}()
 }
 
@@ -179,6 +193,11 @@ func (r *walReplicator) writeManifest(ctx context.Context) {
 		return
 	}
 	r.manifestDirty.Store(true)
+	if ctx.Err() != nil {
+		// Canceled by shutdown; the pending flag in the meta database stays
+		// set for the sweeper.
+		return
+	}
 	level := slog.LevelDebug
 	if r.manifestLogged.CompareAndSwap(false, true) {
 		level = slog.LevelError
@@ -595,7 +614,10 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	r.needChain, r.broken = false, false
 	r.lastSnapTXID = txid
 	r.manifestLogged.Store(false)
-	r.writeManifest(ctx)
+	// The pending flag was saved before the snapshot. Writing the manifest
+	// here would hold r.mu for up to manifestTimeout, so Sync's retry
+	// goroutine writes it after the unlock; the sweeper is the fallback.
+	r.manifestDirty.Store(true)
 	slog.Info("backup: chain started", "id", r.id, "chain", next.Chain, "txid", txid)
 	return nil
 }
