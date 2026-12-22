@@ -1247,3 +1247,84 @@ func TestCleanStopSavedAfterContextEnds(t *testing.T) {
 	}
 	h.close("a", db)
 }
+
+// recordPuts replaces id's putState with a recorder of each save's urgency.
+func (h *harness) recordPuts(id string) (urgent func() []bool) {
+	r := h.rep(id)
+	var mu sync.Mutex
+	var got []bool
+	r.mu.Lock()
+	orig := r.putState
+	r.putState = func(ctx context.Context, b meta.BackupState, u bool) error {
+		mu.Lock()
+		got = append(got, u)
+		mu.Unlock()
+		return orig(ctx, b, u)
+	}
+	r.mu.Unlock()
+	return func() []bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]bool(nil), got...)
+	}
+}
+
+func TestCloseSavesAreUrgent(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (v TEXT)")
+	h.sync("a")
+	puts := h.recordPuts("a")
+	exec(t, c, "INSERT INTO t (v) VALUES ('after sync')")
+	h.sync("a")
+	exec(t, c, "INSERT INTO t (v) VALUES ('after last sync')")
+	before := puts()
+	if len(before) == 0 {
+		t.Fatal("Sync made no saves")
+	}
+	for i, u := range before {
+		if u {
+			t.Fatalf("save %d before Close was urgent", i)
+		}
+	}
+	c.Close()
+	h.close("a", db)
+	during := puts()[len(before):]
+	if len(during) < 2 {
+		t.Fatalf("saves during Close = %d, want at least 2", len(during))
+	}
+	for i, u := range during {
+		if !u {
+			t.Fatalf("save %d during Close was not urgent", i)
+		}
+	}
+}
+
+func TestOutageUnsealIsUrgent(t *testing.T) {
+	setVar(t, &outageWALLimit, 64<<10)
+	setVar(t, &outageMinDuration, 0)
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+	h.sync("a")
+	exec(t, c, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) INSERT INTO t (v) SELECT randomblob(3000) FROM n")
+
+	puts := h.recordPuts("a")
+	r := h.rep("a")
+	r.mu.Lock()
+	r.st.Sealed = true
+	r.failingSince = time.Now().Add(-time.Minute)
+	r.mu.Unlock()
+	r.checkOutage(context.Background())
+
+	got := puts()
+	if len(got) != 1 || !got[0] {
+		t.Fatalf("saves = %v, want one urgent save", got)
+	}
+	if !h.broken("a") {
+		t.Fatal("chain was not broken")
+	}
+}

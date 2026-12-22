@@ -95,6 +95,10 @@ type walReplicator struct {
 	inited bool
 	closed bool
 
+	// putState writes the state through the meta store's routine or urgent
+	// lane; tests replace it to record which.
+	putState func(ctx context.Context, b meta.BackupState, urgent bool) error
+
 	// st is the last persisted state; only its error fields and Sealed are
 	// written without an upload.
 	st meta.BackupState
@@ -132,7 +136,7 @@ type walReplicator struct {
 }
 
 func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walReplicator {
-	return &walReplicator{
+	r := &walReplicator{
 		id:               id,
 		db:               db,
 		dbPath:           dbPath,
@@ -144,6 +148,13 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		retention:        o.Retention,
 		st:               meta.BackupState{DatabaseID: id},
 	}
+	r.putState = func(ctx context.Context, b meta.BackupState, urgent bool) error {
+		if urgent {
+			return r.meta.PutBackupStateUrgent(ctx, b)
+		}
+		return r.meta.PutBackupState(ctx, b)
+	}
+	return r
 }
 
 func (r *walReplicator) Sync(ctx context.Context) error {
@@ -895,7 +906,7 @@ func (r *walReplicator) checkOutage(ctx context.Context) {
 	if r.st.Sealed {
 		next := r.st
 		next.Sealed = false
-		if err := r.save(ctx, next); err != nil {
+		if err := r.saveUrgent(ctx, next); err != nil {
 			slog.Error("backup: save state before breaking the chain", "id", r.id, "error", err)
 			return
 		}
@@ -931,10 +942,21 @@ func (r *walReplicator) unshippedBytes() (int64, error) {
 	return end.Offset, nil
 }
 
+// save persists next on the routine lane, or the urgent one once Close has
+// started: a closing replicator's saves should not wait behind routine ones.
 func (r *walReplicator) save(ctx context.Context, next meta.BackupState) error {
+	return r.saveLane(ctx, next, r.closed)
+}
+
+// saveUrgent persists next on the urgent lane.
+func (r *walReplicator) saveUrgent(ctx context.Context, next meta.BackupState) error {
+	return r.saveLane(ctx, next, true)
+}
+
+func (r *walReplicator) saveLane(ctx context.Context, next meta.BackupState, urgent bool) error {
 	next.DatabaseID = r.id
 	next.UpdatedAt = r.now()
-	if err := r.meta.PutBackupState(ctx, next); err != nil {
+	if err := r.putState(ctx, next, urgent); err != nil {
 		return fmt.Errorf("save backup state: %w", err)
 	}
 	r.st = next

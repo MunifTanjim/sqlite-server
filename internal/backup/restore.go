@@ -389,7 +389,7 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 // putRestoredState saves the state a restore produced. A variable so tests
 // can make it fail.
 var putRestoredState = func(ctx context.Context, ms *meta.Store, st meta.BackupState) error {
-	return ms.PutBackupState(ctx, st)
+	return ms.PutBackupStateUrgent(ctx, st)
 }
 
 // restoreStateAttempts is the number of tries to save the state, restoreStateRetryDelay apart.
@@ -481,7 +481,7 @@ func ResetBackupState(ctx context.Context, ms *meta.Store, id string, now time.T
 	st.Sealed = false
 	st.CleanChecksum = nil
 	st.UpdatedAt = now
-	if err := ms.PutBackupState(ctx, st); err != nil {
+	if err := ms.PutBackupStateUrgent(ctx, st); err != nil {
 		return fmt.Errorf("restored, but resetting backup state failed: %w", err)
 	}
 	return nil
