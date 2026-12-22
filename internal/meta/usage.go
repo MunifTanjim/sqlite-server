@@ -9,7 +9,9 @@ import (
 
 type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // nil = unchanged
 
-// UpdateLimits applies l to the live database id and sets updated_at to now.
+// UpdateLimits applies l to the live database id and returns the stored row.
+// It sets updated_at to now, or to one millisecond past the stored value if
+// that is not earlier, so each change gets a new version.
 func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.Time) (Database, error) {
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
@@ -21,7 +23,7 @@ func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.
 			max_size_bytes = COALESCE(?, max_size_bytes),
 			rows_read_quota = COALESCE(?, rows_read_quota),
 			rows_written_quota = COALESCE(?, rows_written_quota),
-			updated_at = ?
+			updated_at = MAX(?, updated_at + 1)
 		WHERE id = ? AND deleted_at IS NULL`,
 		l.MaxSizeBytes, l.RowsReadQuota, l.RowsWrittenQuota, ms(now), id)
 	if err := requireAffected(res, err); err != nil {
@@ -30,7 +32,7 @@ func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.
 	if err := markManifestPending(ctx, tx, id); err != nil {
 		return Database{}, err
 	}
-	d, err := scanDatabase(tx.QueryRowContext(ctx, `SELECT `+dbCols+` FROM databases WHERE id = ?`, id))
+	d, err := getDatabase(ctx, tx, id)
 	if err != nil {
 		return Database{}, err
 	}

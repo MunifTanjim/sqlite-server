@@ -380,6 +380,56 @@ func TestUpdatedAtWrites(t *testing.T) {
 	}
 }
 
+// Two row changes with the same now, or a clock step back, must still give
+// strictly increasing updated_at, which manifest writers use as the version.
+func TestUpdatedAtStrictlyIncreases(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	now := time.UnixMilli(2000)
+	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() time.Time {
+		t.Helper()
+		d, err := s.GetDatabaseIncludingDeleted(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.UpdatedAt
+	}
+	prev := stored()
+	step := func(name string, got time.Time) {
+		t.Helper()
+		if !got.After(prev) {
+			t.Fatalf("%s: updated_at %v, want after %v", name, got, prev)
+		}
+		if s := stored(); !s.Equal(got) {
+			t.Fatalf("%s: returned %v, stored %v", name, got, s)
+		}
+		prev = got
+	}
+	q := int64(5)
+	d, err := s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &q}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step("UpdateLimits", d.UpdatedAt)
+	if err := s.DeleteDatabase(ctx, "a", now); err != nil {
+		t.Fatal(err)
+	}
+	step("DeleteDatabase", stored())
+	d, err = s.UndeleteDatabase(ctx, "a", time.UnixMilli(0), now.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	step("UndeleteDatabase", d.UpdatedAt)
+	d, err = s.UpdateLimits(ctx, "a", Limits{RowsReadQuota: &q}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step("UpdateLimits again", d.UpdatedAt)
+}
+
 func TestApplyManifest(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()

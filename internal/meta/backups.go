@@ -96,12 +96,14 @@ func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
 	return err
 }
 
-// MarkManifestPending flags id as having a manifest that failed to upload. It
-// creates the backup row, with the zero state, when none exists.
+// MarkManifestPending flags id as having a manifest write pending. It creates
+// the backup row, with the zero state, when none exists.
 func (s *Store) MarkManifestPending(ctx context.Context, id string) error {
 	return markManifestPending(ctx, s.w, id)
 }
 
+// execer is the ExecContext method shared by *sql.DB and *sql.Tx, so the flag
+// can be set inside the transaction of a row change.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }

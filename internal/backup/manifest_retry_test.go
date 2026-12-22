@@ -481,6 +481,59 @@ func TestWriteManifestOfLockWaitBounded(t *testing.T) {
 	}
 }
 
+// A row change in the same millisecond as the version being uploaded must not
+// be lost: either the writer uploads it, or the flag stays set.
+func TestSameMillisecondChangeNotLost(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	v1, err := h.meta.GetDatabase(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := pauseManifestPuts(ms)
+	defer release()
+
+	first := make(chan error, 1)
+	go func() { first <- h.svc.WriteManifestOf(ctx, "a") }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first manifest put did not start")
+	}
+	size := int64(4096)
+	if _, err := h.meta.UpdateLimits(ctx, "a", meta.Limits{MaxSizeBytes: &size}, v1.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := waitDone(t, "first WriteManifestOf", first); err != nil {
+		t.Fatal(err)
+	}
+	maxSize := func() int64 {
+		t.Helper()
+		mans, err := ReadManifests(ctx, h.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mans) != 1 {
+			t.Fatalf("manifests %+v", mans)
+		}
+		return mans[0].MaxSizeBytes
+	}
+	if got := maxSize(); got != 4096 && len(h.pending()) == 0 {
+		t.Fatalf("manifest max size %d and no pending flag: the change is lost", got)
+	}
+	if err := h.svc.WriteManifestOf(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := maxSize(); got != 4096 {
+		t.Fatalf("manifest max size %d after second write, want 4096", got)
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
 // With no deadline on the caller's ctx, manifestTimeout alone bounds the
 // wait for the id lock.
 func TestWriteManifestOfLockWaitBoundedByOwnTimeout(t *testing.T) {

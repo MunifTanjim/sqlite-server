@@ -148,8 +148,13 @@ func (s *Store) GetDatabase(ctx context.Context, id string) (Database, error) {
 	return getDatabase(ctx, s.r, id)
 }
 
-func getDatabase(ctx context.Context, db *sql.DB, id string) (Database, error) {
-	d, err := scanDatabase(db.QueryRowContext(ctx,
+// rowQuerier is the QueryRowContext method shared by *sql.DB and *sql.Tx.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func getDatabase(ctx context.Context, q rowQuerier, id string) (Database, error) {
+	d, err := scanDatabase(q.QueryRowContext(ctx,
 		`SELECT `+dbCols+` FROM databases WHERE id = ? AND deleted_at IS NULL`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Database{}, ErrNotFound
@@ -181,6 +186,9 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 	return out, rows.Err()
 }
 
+// DeleteDatabase sets deleted_at of the live database id to now. It sets
+// updated_at to now, or to one millisecond past the stored value if that is
+// not earlier.
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
@@ -188,7 +196,8 @@ func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) er
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE databases SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, ms(now), ms(now), id)
+		`UPDATE databases SET deleted_at = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND deleted_at IS NULL`,
+		ms(now), ms(now), id)
 	if err := requireAffected(res, err); err != nil {
 		return err
 	}
@@ -214,7 +223,8 @@ func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Dat
 // UndeleteDatabase clears deleted_at of id if it was deleted at or after
 // notBefore and has not been purged. It returns ErrNotFound for an unknown or
 // purged id or one deleted before notBefore, and ErrExists if id is not deleted.
-// It sets updated_at to now.
+// It sets updated_at to now, or to one millisecond past the stored value if
+// that is not earlier, and returns the stored row.
 func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now time.Time) (Database, error) {
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
@@ -232,17 +242,18 @@ func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now 
 	case ms(*d.DeletedAt) < ms(notBefore):
 		return Database{}, ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL, updated_at = ? WHERE id = ?`, ms(now), id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE databases SET deleted_at = NULL, updated_at = MAX(?, updated_at + 1) WHERE id = ?`, ms(now), id); err != nil {
 		return Database{}, err
 	}
 	if err := markManifestPending(ctx, tx, id); err != nil {
 		return Database{}, err
 	}
+	if d, err = getDatabase(ctx, tx, id); err != nil {
+		return Database{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Database{}, err
 	}
-	d.DeletedAt = nil
-	d.UpdatedAt = toTime(ms(now))
 	return d, nil
 }
 
