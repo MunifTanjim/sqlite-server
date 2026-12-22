@@ -186,10 +186,12 @@ func New(cfg config.Config) (*Server, error) {
 		registry: reg,
 		verifier: &auth.Verifier{Key: key.Public().(ed25519.PublicKey), Store: store},
 		hrana: hrana.NewHandler(reg, hrana.HandlerOptions{
-			MaxRequestBytes:  cfg.MaxRequestBytes,
-			MaxResponseBytes: cfg.MaxResponseBytes,
-			WriteTimeout:     2 * cfg.StreamTimeout,
-			StatementTimeout: cfg.StatementTimeout,
+			MaxRequestBytes:   cfg.MaxRequestBytes,
+			MaxResponseBytes:  cfg.MaxResponseBytes,
+			MaxStoredSQL:      cfg.MaxStoredSQLPerStream,
+			MaxStoredSQLBytes: cfg.MaxStoredSQLBytesPerStream,
+			WriteTimeout:      2 * cfg.StreamTimeout,
+			StatementTimeout:  cfg.StatementTimeout,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		slotWait: defaultSlotWait,
@@ -259,6 +261,12 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.MaxStreams <= 0 {
 		cfg.MaxStreams = config.DefaultMaxStreams
+	}
+	if cfg.MaxStoredSQLPerStream <= 0 {
+		cfg.MaxStoredSQLPerStream = config.DefaultMaxStoredSQLPerStream
+	}
+	if cfg.MaxStoredSQLBytesPerStream <= 0 {
+		cfg.MaxStoredSQLBytesPerStream = config.DefaultMaxStoredSQLBytesPerStream
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = config.DefaultReadTimeout

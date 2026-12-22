@@ -1030,3 +1030,50 @@ func TestCursorColumnBudget(t *testing.T) {
 		t.Fatalf("begins %d, too large %d", begins, tooLarge)
 	}
 }
+
+func storeSQL(s *Stream, id int32, sql string) StreamResult {
+	return s.Handle(context.Background(), StreamRequest{Type: "store_sql", SQL: &sql, SQLID: &id})
+}
+
+func closeSQL(t *testing.T, s *Stream, id int32) {
+	t.Helper()
+	mustOK(t, s.Handle(context.Background(), StreamRequest{Type: "close_sql", SQLID: &id}))
+}
+
+func TestStoredSQLCountCap(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxStoredSQL: 1000})
+	for i := int32(0); i < 1000; i++ {
+		mustOK(t, storeSQL(s, i, "SELECT 1"))
+	}
+	wantErrCode(t, storeSQL(s, 1000, "SELECT 1"), "PROTOCOL_ERROR")
+	closeSQL(t, s, 0)
+	mustOK(t, storeSQL(s, 1000, "SELECT 1"))
+}
+
+func TestStoredSQLByteCap(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxStoredSQLBytes: 4 << 20})
+	mib := strings.Repeat("x", 1<<20)
+	for i := int32(0); i < 4; i++ {
+		mustOK(t, storeSQL(s, i, mib))
+	}
+	wantErrCode(t, storeSQL(s, 4, "x"), "PROTOCOL_ERROR")
+	closeSQL(t, s, 0)
+	mustOK(t, storeSQL(s, 4, mib))
+	wantErrCode(t, storeSQL(s, 5, "x"), "PROTOCOL_ERROR")
+}
+
+func TestStoredSQLDuplicateKeepsTotal(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxStoredSQLBytes: 10})
+	mustOK(t, storeSQL(s, 1, "12345"))
+	wantErrCode(t, storeSQL(s, 1, "1234567"), "SQL_INPUT_ERROR")
+	mustOK(t, storeSQL(s, 2, "12345"))
+}
+
+func TestCloseUnknownSQLID(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxStoredSQL: 10})
+	closeSQL(t, s, 99)
+	for i := int32(0); i < 10; i++ {
+		mustOK(t, storeSQL(s, i, "SELECT 1"))
+	}
+	wantErrCode(t, storeSQL(s, 10, "SELECT 1"), "PROTOCOL_ERROR")
+}

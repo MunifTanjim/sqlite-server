@@ -17,6 +17,10 @@ const (
 type HandlerOptions struct {
 	MaxRequestBytes  int64 // default 10 MiB
 	MaxResponseBytes int   // default 10 MiB
+	// MaxStoredSQL and MaxStoredSQLBytes are passed to each stream; zero
+	// means the stream defaults.
+	MaxStoredSQL      int
+	MaxStoredSQLBytes int
 	// WriteTimeout is the write deadline set before writing a pipeline
 	// response and before each cursor entry, so a peer that stops reading
 	// cannot hold a stream lease indefinitely. Default 30s.
@@ -137,7 +141,7 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, StatementTimeout: h.opts.StatementTimeout, DBID: t.DBID, Meter: t.Meter})
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, DBID: t.DBID, Meter: t.Meter})
 	if err != nil {
 		// query_only may be in an unknown state.
 		discardConn(conn)

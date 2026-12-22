@@ -14,7 +14,11 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/policy"
 )
 
-const defaultMaxResponseBytes = 10 << 20
+const (
+	defaultMaxResponseBytes  = 10 << 20
+	defaultMaxStoredSQL      = 1000
+	defaultMaxStoredSQLBytes = 4 << 20
+)
 
 type StreamOptions struct {
 	ReadOnly bool
@@ -25,6 +29,11 @@ type StreamOptions struct {
 	// Cursor rows are not charged, but each is limited to MaxResponseBytes.
 	// Zero means 10 MiB.
 	MaxResponseBytes int
+	// MaxStoredSQL caps the statements held by store_sql. Zero means 1000.
+	MaxStoredSQL int
+	// MaxStoredSQLBytes caps the total size of the stored statements. Zero
+	// means 4 MiB.
+	MaxStoredSQLBytes int
 	// StatementTimeout bounds one statement: an execute request, each batch
 	// or cursor step, and a whole sequence. Zero means no limit.
 	StatementTimeout time.Duration
@@ -40,7 +49,9 @@ type Stream struct {
 	conn      engine.Conn
 	opts      StreamOptions
 	storedSQL map[int32]string
-	budget    int
+	// storedBytes is the total length of storedSQL.
+	storedBytes int
+	budget      int
 	// changed is set once a statement that leaves per-connection state
 	// behind (policy.ChangesConnection) may have been prepared, so Close
 	// discards the connection instead of returning it to a pool.
@@ -94,6 +105,12 @@ func (discardSink) Row([]engine.Value) error { return nil }
 func NewStream(conn engine.Conn, o StreamOptions) (*Stream, error) {
 	if o.MaxResponseBytes <= 0 {
 		o.MaxResponseBytes = defaultMaxResponseBytes
+	}
+	if o.MaxStoredSQL <= 0 {
+		o.MaxStoredSQL = defaultMaxStoredSQL
+	}
+	if o.MaxStoredSQLBytes <= 0 {
+		o.MaxStoredSQLBytes = defaultMaxStoredSQLBytes
 	}
 	if o.ReadOnly {
 		// Executed directly: the policy blocks query_only assignments from clients.
@@ -322,9 +339,17 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		if _, exists := s.storedSQL[*req.SQLID]; exists {
 			return nil, inputError("sql_id %d is already stored", *req.SQLID)
 		}
+		if len(s.storedSQL) >= s.opts.MaxStoredSQL {
+			return nil, &Error{Code: "PROTOCOL_ERROR", Message: fmt.Sprintf("stored SQL limit reached: at most %d statements per stream", s.opts.MaxStoredSQL)}
+		}
+		if len(*req.SQL) > s.opts.MaxStoredSQLBytes-s.storedBytes {
+			return nil, &Error{Code: "PROTOCOL_ERROR", Message: fmt.Sprintf("stored SQL limit reached: at most %d bytes per stream", s.opts.MaxStoredSQLBytes)}
+		}
 		s.storedSQL[*req.SQLID] = *req.SQL
+		s.storedBytes += len(*req.SQL)
 		return &StreamResponse{Type: "store_sql"}, nil
 	case "close_sql":
+		s.storedBytes -= len(s.storedSQL[*req.SQLID])
 		delete(s.storedSQL, *req.SQLID)
 		return &StreamResponse{Type: "close_sql"}, nil
 	case "get_autocommit":

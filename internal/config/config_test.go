@@ -27,6 +27,9 @@ func TestDefaults(t *testing.T) {
 		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected limit defaults: %+v", c)
 	}
+	if c.MaxStoredSQLPerStream != 1000 || c.MaxStoredSQLBytesPerStream != 4<<20 {
+		t.Fatalf("unexpected stored SQL defaults: %+v", c)
+	}
 	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second {
 		t.Fatalf("unexpected engine defaults: %+v", c)
 	}
@@ -119,6 +122,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	}
 	for _, flag := range []string{
 		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
+		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream",
 	} {
 		for _, v := range []string{"0", "-1"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {

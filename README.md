@@ -81,6 +81,14 @@ and checks that the library links only system libraries. It needs `cc`,
   and fails with code `SQLITE_INTERRUPT` and message
   `statement timed out after 30s`. It applies to each execute, batch step,
   cursor step and to a whole sequence.
+- `--max-stored-sql-per-stream N` (default `1000`, env
+  `SQLITE_SERVER_MAX_STORED_SQL_PER_STREAM`): the most statements a stream can
+  hold with `store_sql`. Beyond it `store_sql` fails with `PROTOCOL_ERROR`
+  until a `close_sql` frees a slot.
+- `--max-stored-sql-bytes-per-stream BYTES` (default `4194304`, env
+  `SQLITE_SERVER_MAX_STORED_SQL_BYTES_PER_STREAM`): the most total SQL text a
+  stream can hold with `store_sql`. Beyond it `store_sql` fails with
+  `PROTOCOL_ERROR` until a `close_sql` frees space.
 - `--shutdown-timeout DURATION` (default `30s`, env
   `SQLITE_SERVER_SHUTDOWN_TIMEOUT`): the time allowed to drain requests, close
   databases and flush usage and metadata. The orchestrator's stop grace period

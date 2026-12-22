@@ -34,6 +34,10 @@ type Config struct {
 	// MaxStreamsPerDB and MaxStreams cap the open Hrana streams.
 	MaxStreamsPerDB int
 	MaxStreams      int
+	// MaxStoredSQLPerStream and MaxStoredSQLBytesPerStream cap the SQL a
+	// stream keeps with store_sql.
+	MaxStoredSQLPerStream      int
+	MaxStoredSQLBytesPerStream int
 	// ReadTimeout bounds reading a client request, body included.
 	ReadTimeout time.Duration
 	// HTTPIdleTimeout bounds how long an idle keep-alive client connection stays open.
@@ -71,16 +75,18 @@ const defaultMaxBytes = 10 << 20
 
 // Defaults for limits that callers constructing Config directly may leave zero.
 const (
-	DefaultMaxConcurrentPerDB    = 8
-	DefaultMaxStreamsPerDB       = 128
-	DefaultMaxStreams            = 10000
-	DefaultReadTimeout           = 30 * time.Second
-	DefaultHTTPIdleTimeout       = 120 * time.Second
-	DefaultEngine                = "sqlite"
-	DefaultStatementTimeout      = 30 * time.Second
-	DefaultUsageSink             = "none"
-	DefaultUsageFlushInterval    = 30 * time.Second
-	DefaultStorageSampleInterval = 5 * time.Minute
+	DefaultMaxConcurrentPerDB         = 8
+	DefaultMaxStreamsPerDB            = 128
+	DefaultMaxStreams                 = 10000
+	DefaultMaxStoredSQLPerStream      = 1000
+	DefaultMaxStoredSQLBytesPerStream = 4 << 20
+	DefaultReadTimeout                = 30 * time.Second
+	DefaultHTTPIdleTimeout            = 120 * time.Second
+	DefaultEngine                     = "sqlite"
+	DefaultStatementTimeout           = 30 * time.Second
+	DefaultUsageSink                  = "none"
+	DefaultUsageFlushInterval         = 30 * time.Second
+	DefaultStorageSampleInterval      = 5 * time.Minute
 
 	DefaultBackupSyncInterval     = time.Second
 	DefaultBackupSnapshotInterval = 24 * time.Hour
@@ -111,9 +117,13 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxStreamsPerDB:    DefaultMaxStreamsPerDB,
 		MaxStreams:         DefaultMaxStreams,
 		ReadTimeout:        DefaultReadTimeout,
-		HTTPIdleTimeout:    DefaultHTTPIdleTimeout,
-		Engine:             DefaultEngine,
-		StatementTimeout:   DefaultStatementTimeout,
+
+		MaxStoredSQLPerStream:      DefaultMaxStoredSQLPerStream,
+		MaxStoredSQLBytesPerStream: DefaultMaxStoredSQLBytesPerStream,
+
+		HTTPIdleTimeout:  DefaultHTTPIdleTimeout,
+		Engine:           DefaultEngine,
+		StatementTimeout: DefaultStatementTimeout,
 
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
@@ -142,6 +152,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.IntVar(&c.MaxConcurrentPerDB, "max-concurrent-per-db", c.MaxConcurrentPerDB, "maximum client requests in flight per database")
 	fs.IntVar(&c.MaxStreamsPerDB, "max-streams-per-db", c.MaxStreamsPerDB, "maximum open streams per database")
 	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
+	fs.IntVar(&c.MaxStoredSQLPerStream, "max-stored-sql-per-stream", c.MaxStoredSQLPerStream, "maximum store_sql statements per stream")
+	fs.IntVar(&c.MaxStoredSQLBytesPerStream, "max-stored-sql-bytes-per-stream", c.MaxStoredSQLBytesPerStream, "maximum total size of store_sql statements per stream")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
 	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
 	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
@@ -229,6 +241,8 @@ func (c Config) validateLimits() error {
 		{"max-concurrent-per-db", int64(c.MaxConcurrentPerDB)},
 		{"max-streams-per-db", int64(c.MaxStreamsPerDB)},
 		{"max-streams", int64(c.MaxStreams)},
+		{"max-stored-sql-per-stream", int64(c.MaxStoredSQLPerStream)},
+		{"max-stored-sql-bytes-per-stream", int64(c.MaxStoredSQLBytesPerStream)},
 		{"max-open", int64(c.MaxOpen)},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
 	} {
