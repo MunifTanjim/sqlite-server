@@ -592,3 +592,38 @@ func TestWriteManifestOfLockWaitBoundedByOwnTimeout(t *testing.T) {
 		t.Fatalf("pending %v, want [a]", p)
 	}
 }
+
+func TestSweepLogsProgress(t *testing.T) {
+	h, _ := newManifestHarness(t)
+	for _, id := range []string{"a", "b", "c"} {
+		createDB(t, h, id)
+	}
+	setVar(t, &sweepProgressInterval, 0)
+	var mu sync.Mutex
+	var recs []slog.Record
+	old := slog.Default()
+	slog.SetDefault(slog.New(captureHandler{&mu, &recs}))
+	defer slog.SetDefault(old)
+	h.svc.sweepManifests(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	var last map[string]int64
+	n := 0
+	for _, r := range recs {
+		if r.Level != slog.LevelInfo || r.Message != "backup: manifest sweep progress" {
+			continue
+		}
+		n++
+		last = map[string]int64{}
+		r.Attrs(func(a slog.Attr) bool {
+			last[a.Key] = a.Value.Int64()
+			return true
+		})
+	}
+	if n == 0 {
+		t.Fatal("no progress line")
+	}
+	if last["done"] != 3 || last["failed"] != 0 || last["total"] != 3 {
+		t.Fatalf("last progress %v, want done 3 failed 0 total 3", last)
+	}
+}

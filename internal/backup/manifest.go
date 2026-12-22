@@ -16,6 +16,10 @@ import (
 // manifestTimeout bounds each manifest write.
 var manifestTimeout = 10 * time.Second
 
+// sweepProgressInterval is the least time between two progress lines of one
+// sweep. The first sweep after an upgrade can take tens of minutes.
+var sweepProgressInterval = time.Minute
+
 // SetManifestTimeout changes manifestTimeout and returns a function that
 // restores it. It is for tests only and is not safe for concurrent use.
 func SetManifestTimeout(d time.Duration) (restore func()) {
@@ -178,7 +182,8 @@ func (s *Service) sweepManifests(ctx context.Context) {
 	}
 	var failed int
 	var firstErr error
-	for _, id := range ids {
+	lastLog := time.Now()
+	for i, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
@@ -187,6 +192,10 @@ func (s *Service) sweepManifests(ctx context.Context) {
 			if firstErr == nil {
 				firstErr = err
 			}
+		}
+		if time.Since(lastLog) >= sweepProgressInterval {
+			lastLog = time.Now()
+			slog.Info("backup: manifest sweep progress", "done", i+1, "failed", failed, "total", len(ids))
 		}
 	}
 	if failed > 0 {
