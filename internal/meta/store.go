@@ -40,9 +40,14 @@ type Token struct {
 // Store keeps writes on a single connection (w, BEGIN IMMEDIATE) so they queue
 // in Go instead of contending in SQLite's busy handler; reads use r. Backup
 // states are written by states in shared transactions.
+//
+// dbs and toks cache rows read by GetDatabase and GetToken. They stay exact
+// because the server is the only writer: every writer removes its keys.
 type Store struct {
 	r, w   *sql.DB
 	states *stateQueue
+	dbs    rowCache[Database]
+	toks   rowCache[Token]
 }
 
 func Open(path string) (*Store, error) {
@@ -70,7 +75,7 @@ func Open(path string) (*Store, error) {
 		w.Close()
 		return nil, err
 	}
-	return &Store{r: r, w: w, states: newStateQueue(w)}, nil
+	return &Store{r: r, w: w, states: newStateQueue(w), dbs: newRowCache[Database](cacheSize), toks: newRowCache[Token](cacheSize)}, nil
 }
 
 // Close writes the queued backup states, then closes the connections.
@@ -111,6 +116,7 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	if !ValidID(d.ID) {
 		return ErrInvalidID
 	}
+	defer s.dbs.remove(d.ID)
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -153,7 +159,18 @@ func (s *Store) GetDatabase(ctx context.Context, id string) (Database, error) {
 	if !ValidID(id) {
 		return Database{}, ErrNotFound
 	}
-	return getDatabase(ctx, s.r, id)
+	if d, ok := s.dbs.get(id); ok {
+		return d, nil
+	}
+	g := s.dbs.begin()
+	d, err := getDatabase(ctx, s.r, id)
+	if beforeCacheFill != nil {
+		beforeCacheFill()
+	}
+	if err == nil {
+		s.dbs.fill(id, d, g)
+	}
+	return d, err
 }
 
 // rowQuerier is the QueryRowContext method shared by *sql.DB and *sql.Tx.
@@ -198,6 +215,7 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 // updated_at to now, or to one millisecond past the stored value if that is
 // not earlier.
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
+	defer s.dbs.remove(id)
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -234,6 +252,7 @@ func (s *Store) GetDatabaseIncludingDeleted(ctx context.Context, id string) (Dat
 // It sets updated_at to now, or to one millisecond past the stored value if
 // that is not earlier, and returns the stored row.
 func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now time.Time) (Database, error) {
+	defer s.dbs.remove(id)
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return Database{}, err
@@ -288,6 +307,7 @@ func (s *Store) ListPurgeable(ctx context.Context, deletedBefore time.Time) ([]s
 
 // MarkPurged records that the files and backups of deleted database id are gone.
 func (s *Store) MarkPurged(ctx context.Context, id string, now time.Time) error {
+	defer s.dbs.remove(id)
 	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET purged_at = ? WHERE id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL`, ms(now), id)
 	return requireAffected(res, err)
@@ -308,6 +328,7 @@ func requireAffected(res sql.Result, err error) error {
 }
 
 func (s *Store) CreateToken(ctx context.Context, t Token) error {
+	defer s.toks.remove(t.JTI)
 	_, err := s.w.ExecContext(ctx,
 		`INSERT INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		t.JTI, t.DatabaseID, t.TenantID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt))
@@ -318,6 +339,21 @@ func (s *Store) CreateToken(ctx context.Context, t Token) error {
 }
 
 func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
+	if t, ok := s.toks.get(jti); ok {
+		return t, nil
+	}
+	g := s.toks.begin()
+	t, err := s.queryToken(ctx, jti)
+	if beforeCacheFill != nil {
+		beforeCacheFill()
+	}
+	if err == nil {
+		s.toks.fill(jti, t, g)
+	}
+	return t, err
+}
+
+func (s *Store) queryToken(ctx context.Context, jti string) (Token, error) {
 	var t Token
 	var created int64
 	var exp, rev sql.NullInt64
@@ -337,6 +373,7 @@ func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
 }
 
 func (s *Store) RevokeToken(ctx context.Context, jti string, now time.Time) error {
+	defer s.toks.remove(jti)
 	res, err := s.w.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
 	return requireAffected(res, err)
 }
@@ -366,6 +403,7 @@ func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
 	if !ValidID(d.ID) {
 		return false, ErrInvalidID
 	}
+	defer s.dbs.remove(d.ID)
 	res, err := s.w.ExecContext(ctx,
 		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -381,6 +419,7 @@ func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
 // row d.ID with those of d, if the row is not purged and its updated_at is
 // older than d.UpdatedAt. It reports whether it changed the row.
 func (s *Store) ApplyManifest(ctx context.Context, d Database) (bool, error) {
+	defer s.dbs.remove(d.ID)
 	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET max_size_bytes = ?, rows_read_quota = ?, rows_written_quota = ?, deleted_at = ?, updated_at = ?
 		WHERE id = ? AND purged_at IS NULL AND updated_at < ?`,

@@ -13,6 +13,7 @@ type Limits struct{ MaxSizeBytes, RowsReadQuota, RowsWrittenQuota *int64 } // ni
 // It sets updated_at to now, or to one millisecond past the stored value if
 // that is not earlier, so each change gets a new version.
 func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.Time) (Database, error) {
+	defer s.dbs.remove(id)
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return Database{}, err
@@ -43,6 +44,7 @@ func (s *Store) UpdateLimits(ctx context.Context, id string, l Limits, now time.
 }
 
 func (s *Store) SetStorage(ctx context.Context, id string, bytes int64, at time.Time) error {
+	defer s.dbs.remove(id)
 	res, err := s.w.ExecContext(ctx,
 		`UPDATE databases SET storage_bytes = ?, storage_sampled_at = ? WHERE id = ? AND deleted_at IS NULL`,
 		bytes, ms(at), id)
@@ -173,6 +175,13 @@ func (s *Store) SetStorages(ctx context.Context, samples []StorageSample) ([]str
 	if len(samples) == 0 {
 		return nil, nil
 	}
+	defer func() {
+		ids := make([]string, len(samples))
+		for i, sm := range samples {
+			ids[i] = sm.DatabaseID
+		}
+		s.dbs.remove(ids...)
+	}()
 	tx, err := s.w.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
