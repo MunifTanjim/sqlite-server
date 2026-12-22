@@ -3,6 +3,7 @@ package metering
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -1020,5 +1021,53 @@ func TestNewWithNilSink(t *testing.T) {
 	m.Record("a", 1, 1)
 	if err := m.Close(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMeterConcurrentDatabases(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	const dbs, rounds = 16, 1000
+	ids := make([]string, dbs)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("db%02d", i)
+		e.mkDB(t, ids[i], "t1", 0, 0)
+	}
+
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		for range 50 {
+			if err := e.m.Flush(ctx); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				e.m.Record(id, uint64(i+1), 1)
+				if _, err := e.m.Status(ctx, id); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	<-flusherDone
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		u := e.usage(t, id, "2027-01")
+		wantR := uint64(rounds * (i + 1))
+		if u.RowsRead != wantR || u.RowsWritten != rounds || u.QuotaRowsRead != wantR || u.QuotaRowsWritten != rounds {
+			t.Errorf("%s: %+v, want read %d written %d", id, u, wantR, rounds)
+		}
 	}
 }

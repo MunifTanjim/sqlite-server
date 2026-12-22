@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -65,6 +66,33 @@ func (c *counts) add(o counts) {
 	c.active = c.active || o.active
 }
 
+// liveCounts are the counts for one key in pending or inflight. add updates
+// them under mu's read lock, so they are atomic.
+type liveCounts struct {
+	read, written atomic.Uint64
+	active        atomic.Bool
+}
+
+func (l *liveCounts) add(d counts) {
+	if d.read != 0 {
+		l.read.Add(d.read)
+	}
+	if d.written != 0 {
+		l.written.Add(d.written)
+	}
+	if d.active {
+		l.active.Store(true)
+	}
+}
+
+// load is nil-safe: a missing key has zero counts.
+func (l *liveCounts) load() counts {
+	if l == nil {
+		return counts{}
+	}
+	return counts{read: l.read.Load(), written: l.written.Load(), active: l.active.Load()}
+}
+
 // entry is the cached quota state for one (db, month).
 type entry struct {
 	readQuota, writeQuota int64
@@ -79,7 +107,12 @@ type entry struct {
 //     no batch is in flight, so the store holds exactly the counts that are
 //     not in pending.
 //   - mu guards the maps, commitSeq and closed. It is never held across a
-//     store or sink call.
+//     store or sink call. add and a cached Status take only its read lock:
+//     add updates an existing key's liveCounts atomically, and takes the
+//     write lock only to insert a key. Everything that replaces a map or
+//     changes cache, tenants, gen, loads, commitSeq or closed takes the write
+//     lock. The pending swap holds it, so once a batch is in inflight no add
+//     is still writing to it.
 //
 // Cache loads do not take commitMu. commit bumps commitSeq at the pending swap
 // (odd while a batch is in flight) and again when it finishes. A load waits
@@ -100,9 +133,9 @@ type Meter struct {
 	flushMu  sync.Mutex
 	commitMu sync.Mutex
 
-	mu       sync.Mutex
-	pending  map[key]counts
-	inflight map[key]counts               // batch between swap and commit result
+	mu       sync.RWMutex
+	pending  map[key]*liveCounts
+	inflight map[key]*liveCounts          // batch between swap and commit result
 	cache    map[string]map[string]*entry // db -> month -> entry
 	tenants  map[string]string
 	gen      map[string]uint64 // bumped by Invalidate
@@ -133,7 +166,7 @@ func newMeter(st store, sink Sink, o Options) *Meter {
 	}
 	return &Meter{
 		st: st, sink: sink, opts: o,
-		pending: map[key]counts{},
+		pending: map[key]*liveCounts{},
 		cache:   map[string]map[string]*entry{},
 		tenants: map[string]string{},
 		gen:     map[string]uint64{},
@@ -160,27 +193,48 @@ func (m *Meter) SetStorage(dbID string, _ int64) {
 
 func (m *Meter) add(dbID string, d counts) {
 	k := key{dbID, m.month()}
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return
+	}
+	if c := m.pending[k]; c != nil {
+		c.add(d)
+		m.mu.RUnlock()
+		return
+	}
+	m.mu.RUnlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return
 	}
+	m.pendingFor(k).add(d)
+}
+
+// pendingFor returns k's pending counts, inserting them if missing. The
+// caller holds mu's write lock.
+func (m *Meter) pendingFor(k key) *liveCounts {
 	c := m.pending[k]
-	c.add(d)
-	m.pending[k] = c
+	if c == nil {
+		c = &liveCounts{}
+		m.pending[k] = c
+	}
+	return c
 }
 
 // Status reports whether the database is over its read or write quota for the
 // current month. Limits and flushed usage are loaded on first use per (db, month).
 func (m *Meter) Status(ctx context.Context, dbID string) (Status, error) {
 	k := key{dbID, m.month()}
-	m.mu.Lock()
+	m.mu.RLock()
 	if e := m.cache[k.db][k.month]; e != nil {
 		st := m.statusLocked(k, e)
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return st, nil
 	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	return m.loadStatus(ctx, k)
 }
 
@@ -224,10 +278,10 @@ func (m *Meter) runLoad(ctx context.Context, k key, l *statusLoad) (Status, erro
 // Meter.
 func (m *Meter) load(ctx context.Context, k key) (Status, error) {
 	for {
-		m.mu.Lock()
+		m.mu.RLock()
 		s0, g := m.commitSeq, m.gen[k.db]
 		_, touched := m.inflight[k]
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		if touched { // the in-flight batch changes k's row; wait for its commit to end
 			m.commitMu.Lock()
 			m.commitMu.Unlock()
@@ -267,8 +321,9 @@ func (m *Meter) load(ctx context.Context, k key) (Status, error) {
 	}
 }
 
+// statusLocked needs at least mu's read lock.
 func (m *Meter) statusLocked(k key, e *entry) Status {
-	p, f := m.pending[k], m.inflight[k]
+	p, f := m.pending[k].load(), m.inflight[k].load()
 	r := e.flushedRead + p.read + f.read
 	w := e.flushedWritten + p.written + f.written
 	return Status{
@@ -293,9 +348,9 @@ func (m *Meter) Snapshot(ctx context.Context, dbID, month string) (meta.Usage, e
 	if err != nil {
 		return meta.Usage{}, err
 	}
-	m.mu.Lock()
-	p := m.pending[key{dbID, month}]
-	m.mu.Unlock()
+	m.mu.RLock()
+	p := m.pending[key{dbID, month}].load()
+	m.mu.RUnlock()
 	u.RowsRead += p.read
 	u.RowsWritten += p.written
 	u.QuotaRowsRead += p.read
@@ -368,7 +423,7 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 		m.mu.Unlock()
 		return nil, nil
 	}
-	m.pending = map[key]counts{}
+	m.pending = map[key]*liveCounts{}
 	m.inflight = batch
 	m.commitSeq++
 	tenants := map[string]string{}
@@ -396,16 +451,14 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 		m.commitSeq++
 		if !committed {
 			for k, c := range batch {
-				p := m.pending[k]
-				p.add(c)
-				m.pending[k] = p
+				m.pendingFor(k).add(c.load())
 			}
 			return
 		}
 		for k, c := range batch {
 			if e := m.cache[k.db][k.month]; e != nil {
-				e.flushedRead += c.read
-				e.flushedWritten += c.written
+				e.flushedRead += c.read.Load()
+				e.flushedWritten += c.written.Load()
 			}
 		}
 		for id, t := range found {
@@ -435,7 +488,8 @@ func (m *Meter) commit(ctx context.Context) ([]meta.UsageDelta, error) {
 
 	deltas := make([]meta.UsageDelta, 0, len(batch))
 	if err == nil {
-		for k, c := range batch {
+		for k, lc := range batch {
+			c := lc.load()
 			deltas = append(deltas, meta.UsageDelta{
 				DatabaseID: k.db, TenantID: tenants[k.db], Month: k.month,
 				RowsRead: c.read, RowsWritten: c.written, Active: c.active,
