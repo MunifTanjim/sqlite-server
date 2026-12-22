@@ -63,12 +63,12 @@ type Server struct {
 	closeErr   error
 	// shutdownDeadline, set when Serve begins shutting down, is the deadline
 	// for the shutdown. The HTTP drain gets at most half of it; the final
-	// syncs and the usage flush share it. The final meta upload and the
-	// clean-stop saves have their own time limits, so shutdown can overrun
-	// it by up to finalMetaBackupTimeout for the meta upload plus about
-	// backup's cleanSaveTimeout for each batch of databases closed together
-	// (dbmanager closes closeConcurrency at a time). Unix nanoseconds; 0
-	// until set.
+	// syncs and the usage flush share it. The backup-state flush, the final
+	// meta upload and the clean-stop saves have their own time limits, so
+	// shutdown can overrun it by up to flushStatesTimeout plus
+	// finalMetaBackupTimeout, plus about backup's cleanSaveTimeout for each
+	// batch of databases closed together (dbmanager closes closeConcurrency
+	// at a time). Unix nanoseconds; 0 until set.
 	shutdownDeadline atomic.Int64
 }
 
@@ -78,8 +78,14 @@ var wrapBackupStore = func(s backup.Store) backup.Store { return s }
 const onCloseSampleTimeout = 5 * time.Second
 
 // finalMetaBackupTimeout bounds the final meta backup upload. It does not
-// share the shutdown deadline, which the final syncs can use up.
-const finalMetaBackupTimeout = 10 * time.Second
+// share the shutdown deadline, which the final syncs can use up. A variable
+// so tests can shorten it.
+var finalMetaBackupTimeout = 10 * time.Second
+
+// flushStatesTimeout bounds the wait for queued backup-state saves before the
+// final meta backup, so a stuck meta writer cannot use up the upload's own
+// time limit. A variable so tests can shorten it.
+var flushStatesTimeout = 2 * time.Second
 
 // storageFlushInterval is how often size samples taken on close are written.
 const storageFlushInterval = 5 * time.Second
@@ -625,8 +631,17 @@ func (s *Server) doCloseResources() error {
 		}
 	}
 	if s.metaBackup != nil {
-		// Everything that writes to the meta store has stopped, so this
-		// upload holds the final state.
+		// Every caller that writes to the meta store has returned, but a
+		// backup-state save taken after its caller gave up can still be
+		// committing; flush the queue so this upload holds the final state.
+		// The flush has its own, shorter limit so a stuck writer cannot use
+		// up the upload's.
+		qctx, qcancel := context.WithTimeout(context.Background(), flushStatesTimeout)
+		err := s.store.FlushBackupStates(qctx)
+		qcancel()
+		if err != nil {
+			slog.Warn("server: flush backup states before the final meta backup", "err", err)
+		}
 		mctx, mcancel := context.WithTimeout(context.Background(), finalMetaBackupTimeout)
 		defer mcancel()
 		if err := s.metaBackup.Final(mctx); err != nil {

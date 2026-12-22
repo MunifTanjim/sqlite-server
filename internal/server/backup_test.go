@@ -668,3 +668,57 @@ func TestFinalMetaBackupAfterDeadline(t *testing.T) {
 		t.Fatalf("meta backup written %v, before shutdown began %v", fi.ModTime(), start)
 	}
 }
+
+// A backup-state save stuck in the meta writer delays the queue flush before
+// the final meta backup, but must not use up the final upload's time limit.
+func TestFinalMetaBackupAfterStuckStateFlush(t *testing.T) {
+	oldFlush, oldFinal := flushStatesTimeout, finalMetaBackupTimeout
+	flushStatesTimeout, finalMetaBackupTimeout = 300*time.Millisecond, time.Second
+	t.Cleanup(func() { flushStatesTimeout, finalMetaBackupTimeout = oldFlush, oldFinal })
+	entered := make(chan struct{}, 1)
+	t.Cleanup(meta.SetPutStateHookForTesting(func(b meta.BackupState) error {
+		if b.DatabaseID == "stuck" {
+			entered <- struct{}{}
+			time.Sleep(2 * time.Second)
+		}
+		return nil
+	}))
+	backupDir := t.TempDir()
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + backupDir
+		c.BackupSyncInterval = time.Hour
+		c.ShutdownTimeout = 2 * time.Second
+	})
+
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+
+	go f.s.store.PutBackupState(context.Background(), meta.BackupState{DatabaseID: "stuck", UpdatedAt: time.Now()})
+	<-entered
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Serve still running after cancel")
+	}
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	if err != nil {
+		t.Fatalf("meta backup missing: %v", err)
+	}
+	if fi.ModTime().Before(start) {
+		t.Fatalf("meta backup written %v, before shutdown began %v", fi.ModTime(), start)
+	}
+}

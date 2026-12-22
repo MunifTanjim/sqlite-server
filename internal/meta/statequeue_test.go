@@ -743,3 +743,94 @@ func TestStateQueueWritePanic(t *testing.T) {
 	wantTXID(t, s, "c", 2)
 	wantAbsent(t, s, "boom")
 }
+
+func flushAsync(s *Store, ctx context.Context) <-chan error {
+	res := make(chan error, 1)
+	go func() { res <- s.FlushBackupStates(ctx) }()
+	return res
+}
+
+func wantFlushPending(t *testing.T, res <-chan error) {
+	t.Helper()
+	select {
+	case err := <-res:
+		t.Fatalf("flush returned %v before the writes were done", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// Flush waits for a save the worker took after its caller gave up.
+func TestStateQueueFlushWaitsForTakenSave(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	setStateHook(t, func(b BackupState) error {
+		if b.DatabaseID == "a" {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return nil
+	})
+	s := openTest(t)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	putRes := make(chan error, 1)
+	go func() { putRes <- s.PutBackupState(ctx, BackupState{DatabaseID: "a", TXID: 1}) }()
+	<-entered
+	cancel()
+	if err := <-putRes; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a: got %v", err)
+	}
+	res := flushAsync(s, context.Background())
+	wantFlushPending(t, res)
+	unblock()
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	wantTXID(t, s, "a", 1)
+}
+
+func TestStateQueueFlushWaitsForQueued(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, bl.hook)
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+
+	putRes := make(chan error, 1)
+	go func() { putRes <- s.PutBackupState(context.Background(), BackupState{DatabaseID: "q", TXID: 4}) }()
+	waitQueued(t, s, 1)
+	res := flushAsync(s, context.Background())
+	wantFlushPending(t, res)
+	bl.unblock()
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	wantTXID(t, s, "q", 4)
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-putRes; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStateQueueFlushContext(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, bl.hook)
+	s := openTest(t)
+	bl.start(t, s)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.FlushBackupStates(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStateQueueFlushIdle(t *testing.T) {
+	s := openTest(t)
+	if err := s.FlushBackupStates(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

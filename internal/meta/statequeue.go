@@ -47,6 +47,10 @@ type stateQueue struct {
 	urgent, routine []*stateItem
 	seq             uint64
 	closed          bool
+	// inflight is the batch being written.
+	inflight []*stateItem
+	// progress is closed and replaced after each batch is written.
+	progress chan struct{}
 
 	wake    chan struct{} // buffered 1
 	stopped chan struct{}
@@ -55,7 +59,7 @@ type stateQueue struct {
 }
 
 func newStateQueue(w *sql.DB) *stateQueue {
-	q := &stateQueue{w: w, wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+	q := &stateQueue{w: w, wake: make(chan struct{}, 1), stopped: make(chan struct{}), progress: make(chan struct{})}
 	go q.run()
 	return q
 }
@@ -136,7 +140,46 @@ func (q *stateQueue) run() {
 			return
 		}
 		q.write(batch)
+		q.mu.Lock()
+		q.inflight = nil
+		close(q.progress)
+		q.progress = make(chan struct{})
+		q.mu.Unlock()
 	}
+}
+
+// flush waits until every item queued or being written when it is called,
+// other than cancelled queued ones, has been written or has failed, or ctx
+// ends.
+func (q *stateQueue) flush(ctx context.Context) error {
+	q.mu.Lock()
+	last := q.seq
+	for q.pendingUpTo(last) {
+		progress := q.progress
+		q.mu.Unlock()
+		select {
+		case <-progress:
+		case <-q.stopped:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		q.mu.Lock()
+	}
+	q.mu.Unlock()
+	return nil
+}
+
+// pendingUpTo reports whether an item with seq <= last is queued, and not
+// cancelled, or being written.
+func (q *stateQueue) pendingUpTo(last uint64) bool {
+	for _, lane := range [][]*stateItem{q.inflight, q.urgent, q.routine} {
+		for _, it := range lane {
+			if it.seq <= last && (it.taken || !it.cancelled) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // take blocks until it can return a batch of uncancelled items: urgent items
@@ -154,6 +197,7 @@ func (q *stateQueue) take() []*stateItem {
 		q.urgent = takeSameIDs(q.urgent, &batch)
 		q.routine = takeFrom(q.routine, &batch)
 		if len(batch) > 0 {
+			q.inflight = batch
 			return batch
 		}
 		if q.closed {

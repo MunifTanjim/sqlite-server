@@ -177,3 +177,10 @@ func (s *Store) ListManifestPending(ctx context.Context) ([]string, error) {
 	}
 	return ids, rows.Err()
 }
+
+// FlushBackupStates returns once every backup-state save and delete queued
+// or being written when it is called has been written or has failed,
+// including saves whose callers have given up, or when ctx ends.
+func (s *Store) FlushBackupStates(ctx context.Context) error {
+	return s.states.flush(ctx)
+}
