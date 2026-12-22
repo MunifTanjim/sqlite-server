@@ -40,9 +40,14 @@ ALTER TABLE databases ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
 UPDATE databases SET updated_at = COALESCE(deleted_at, created_at);
 `
 
+const schemaV5 = `
+ALTER TABLE backups ADD COLUMN manifest_pending INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX backups_manifest_pending ON backups(database_id) WHERE manifest_pending = 1;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

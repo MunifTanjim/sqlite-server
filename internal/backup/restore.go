@@ -365,6 +365,9 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 		}
 		return RestoreResult{}, err
 	}
+	if err := s.o.Meta.MarkManifestPending(context.WithoutCancel(ctx), id); err != nil {
+		slog.Error("backup: mark manifest pending after restore", "id", id, "error", err)
+	}
 	// The file is replaced; a cancelled or expired ctx must not leave the
 	// old state behind.
 	if err := saveRestoredState(context.WithoutCancel(ctx), s.o.Meta, next); err != nil {
@@ -374,7 +377,9 @@ func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (Restor
 		slog.Error("backup: restored; backup state not saved, next open starts a new chain", "id", id, "error", err)
 		return sr.result, nil
 	}
-	writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
+	if err := writeManifestAndClear(ctx, s.o.Store, s.o.Meta, id); err != nil {
+		slog.Error("backup: write manifest after restore; the sweeper retries", "id", id, "error", err)
+	}
 	slog.Info("backup: chain started by restore", "id", id, "chain", next.Chain, "txid", next.TXID)
 	return sr.result, nil
 }

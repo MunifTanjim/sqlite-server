@@ -121,6 +121,13 @@ type walReplicator struct {
 	lastErrAt *time.Time
 
 	checkpoints atomic.Int64 // sealed checkpoints, for tests
+
+	// manifestDirty is set when a manifest write failed and not cleared
+	// until one succeeds; manifestBusy means a retry goroutine is running.
+	manifestDirty atomic.Bool
+	manifestBusy  atomic.Bool
+	// manifestLogged means a failure was logged at ERROR for this chain.
+	manifestLogged atomic.Bool
 }
 
 func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walReplicator {
@@ -138,7 +145,44 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 	}
 }
 
-func (r *walReplicator) Sync(ctx context.Context) (err error) {
+func (r *walReplicator) Sync(ctx context.Context) error {
+	err := r.syncLocked(ctx)
+	if err == nil && r.manifestDirty.Load() {
+		r.retryManifest()
+	}
+	return err
+}
+
+// retryManifest writes the manifest in the background. At most one such
+// goroutine runs; a failure leaves manifestDirty set for the next sync.
+func (r *walReplicator) retryManifest() {
+	if !r.manifestBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer r.manifestBusy.Store(false)
+		r.writeManifest(context.Background())
+	}()
+}
+
+// writeManifest writes the manifest and clears the pending flag, tracking
+// failures in manifestDirty. The first failure of a chain is logged at
+// ERROR, later ones at DEBUG.
+func (r *walReplicator) writeManifest(ctx context.Context) {
+	r.manifestDirty.Store(false)
+	err := writeManifestAndClear(ctx, r.store, r.meta, r.id)
+	if err == nil {
+		return
+	}
+	r.manifestDirty.Store(true)
+	level := slog.LevelDebug
+	if r.manifestLogged.CompareAndSwap(false, true) {
+		level = slog.LevelError
+	}
+	slog.Log(ctx, level, "backup: write manifest", "id", r.id, "error", err)
+}
+
+func (r *walReplicator) syncLocked(ctx context.Context) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -495,6 +539,9 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	}
 	txid := max(r.st.TXID, maxStored) + 1
 	ts := r.timestamp()
+	if err := r.meta.MarkManifestPending(ctx, r.id); err != nil {
+		return err
+	}
 	if err := r.putSnapshot(ctx, end, txid, ts); err != nil {
 		return err
 	}
@@ -512,7 +559,8 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	r.pos, r.sealed = end, false
 	r.needChain, r.broken = false, false
 	r.lastSnapTXID = txid
-	writeManifestOf(ctx, r.store, r.meta, r.id)
+	r.manifestLogged.Store(false)
+	r.writeManifest(ctx)
 	slog.Info("backup: chain started", "id", r.id, "chain", next.Chain, "txid", txid)
 	return nil
 }

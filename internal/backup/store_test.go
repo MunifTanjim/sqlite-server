@@ -199,3 +199,28 @@ func TestOpenStoreDefaultLimit(t *testing.T) {
 	close(gate)
 	wg.Wait()
 }
+
+func TestManifestPutUsesOwnLane(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	gate := make(chan struct{})
+	var reached atomic.Int32
+	done := make(chan error, 1)
+	go func() { done <- s.Put(ctx, "k/data", &gateReader{gate: gate, reached: &reached}) }()
+	waitFor(t, "data put to start", func() bool { return reached.Load() == 1 })
+
+	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.Put(mctx, ManifestKey("x"), strings.NewReader("m")); err != nil {
+		t.Fatalf("manifest Put blocked behind data slot: %v", err)
+	}
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

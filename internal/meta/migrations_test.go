@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -35,7 +36,7 @@ func TestMigratePlan1File(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, s); v != 4 {
+	if v := userVersion(t, s); v != 5 {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")
@@ -55,7 +56,7 @@ func TestMigratePlan1File(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 4 {
+	if v := userVersion(t, s); v != 5 {
 		t.Fatalf("user_version after reopen = %d", v)
 	}
 	d, err = s.GetDatabase(context.Background(), "old")
@@ -64,9 +65,9 @@ func TestMigratePlan1File(t *testing.T) {
 	}
 }
 
-func TestFreshOpenIsVersion4(t *testing.T) {
+func TestFreshOpenIsVersion5(t *testing.T) {
 	s := openTest(t)
-	if v := userVersion(t, s); v != 4 {
+	if v := userVersion(t, s); v != 5 {
 		t.Fatalf("user_version = %d", v)
 	}
 }
@@ -96,7 +97,7 @@ func TestMigrateV3ToV4SetsUpdatedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 4 {
+	if v := userVersion(t, s); v != 5 {
 		t.Fatalf("user_version = %d", v)
 	}
 	ctx := context.Background()
@@ -107,5 +108,80 @@ func TestMigrateV3ToV4SetsUpdatedAt(t *testing.T) {
 	gone, err := s.GetDatabaseIncludingDeleted(ctx, "gone")
 	if err != nil || !gone.UpdatedAt.Equal(time.UnixMilli(3000)) {
 		t.Fatalf("gone = %+v, %v", gone, err)
+	}
+}
+
+func TestMigration5(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO backups (database_id, updated_at) VALUES ('old', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v := userVersion(t, s); v != 5 {
+		t.Fatalf("user_version = %d", v)
+	}
+	var flag int
+	if err := s.r.QueryRow(`SELECT manifest_pending FROM backups WHERE database_id = 'old'`).Scan(&flag); err != nil || flag != 0 {
+		t.Fatalf("flag = %d, %v", flag, err)
+	}
+}
+
+func TestManifestPendingFlag(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	list := func() []string {
+		t.Helper()
+		ids, err := s.ListManifestPending(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	for _, id := range []string{"a", "b"} {
+		if err := s.MarkManifestPending(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := list(); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("list = %v", got)
+	}
+	if err := s.ClearManifestPending(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("list = %v", got)
+	}
+	if err := s.ClearManifestPending(ctx, "zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBackupState(ctx, BackupState{DatabaseID: "b", TXID: 7, UpdatedAt: time.UnixMilli(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(); !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("after put list = %v", got)
+	}
+	if err := s.DeleteBackupState(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(); len(got) != 0 {
+		t.Fatalf("after delete list = %v", got)
 	}
 }

@@ -475,6 +475,10 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.bgCancel = bgCancel
 	s.bg.Add(4)
+	if s.backups != nil {
+		s.bg.Add(1)
+		go func() { defer s.bg.Done(); s.backups.SweepManifests(bgCtx, time.Minute) }()
+	}
 	if s.metaBackup != nil {
 		s.bg.Add(1)
 		go func() { defer s.bg.Done(); s.metaBackup.Run(bgCtx) }()

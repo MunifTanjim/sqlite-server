@@ -74,22 +74,73 @@ func (s *Service) WriteManifest(ctx context.Context, m Manifest) error {
 	return writeManifest(ctx, s.o.Store, m)
 }
 
-// writeManifestOf writes the manifest of the current meta row of id. A
-// failure is logged and never returned, so callers cannot stall on it.
-func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) {
+// writeManifestOf writes the manifest of the current meta row of id. It
+// returns nil when the row does not exist, as there is nothing to write.
+// Callers log failures.
+func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	defer cancel()
 	d, err := ms.GetDatabaseIncludingDeleted(ctx, id)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
-			slog.Warn("backup: no database row; manifest not written", "id", id)
-		} else {
-			slog.Error("backup: read database row for manifest", "id", id, "error", err)
+			return nil
+		}
+		return fmt.Errorf("read database row: %w", err)
+	}
+	return writeManifest(ctx, st, ManifestOf(d))
+}
+
+// writeManifestAndClear writes the manifest of id and, on success, clears
+// its pending flag.
+func writeManifestAndClear(ctx context.Context, st Store, ms *meta.Store, id string) error {
+	if err := writeManifestOf(ctx, st, ms, id); err != nil {
+		return err
+	}
+	if err := ms.ClearManifestPending(ctx, id); err != nil {
+		return fmt.Errorf("clear manifest pending: %w", err)
+	}
+	return nil
+}
+
+// SweepManifests writes the pending manifests of databases, whether
+// open or not, once now and then every interval, until ctx is done.
+func (s *Service) SweepManifests(ctx context.Context, interval time.Duration) {
+	s.sweepManifests(ctx)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.sweepManifests(ctx)
+		}
+	}
+}
+
+func (s *Service) sweepManifests(ctx context.Context) {
+	ids, err := s.o.Meta.ListManifestPending(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("backup: list pending manifests", "error", err)
 		}
 		return
 	}
-	if err := writeManifest(ctx, st, ManifestOf(d)); err != nil {
-		slog.Error("backup: write manifest", "id", id, "error", err)
+	var failed int
+	var firstErr error
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := writeManifestAndClear(ctx, s.o.Store, s.o.Meta, id); err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if failed > 0 {
+		slog.Error("backup: manifest sweep failed", "failed", failed, "pending", len(ids), "first_error", firstErr)
 	}
 }
 

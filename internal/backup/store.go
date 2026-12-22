@@ -45,6 +45,10 @@ type Store interface {
 // maxPuts <= 0.
 const DefaultMaxConcurrentPuts = 64
 
+// manifestSlots bounds concurrent manifest uploads. Manifests have their own
+// lane so a backlog of data uploads cannot delay them.
+const manifestSlots = 8
+
 // OpenStore opens a bucket URL: file://, s3://, gs:// or azblob://. At most
 // maxPuts uploads run at once; each may buffer several upload parts, so
 // without a bound memory would grow with the number of open databases after
@@ -57,22 +61,28 @@ func OpenStore(ctx context.Context, url string, maxPuts int) (Store, error) {
 	if maxPuts <= 0 {
 		maxPuts = DefaultMaxConcurrentPuts
 	}
-	return &bucketStore{b: b, slots: make(chan struct{}, maxPuts)}, nil
+	return &bucketStore{b: b, slots: make(chan struct{}, maxPuts), manifest: make(chan struct{}, manifestSlots)}, nil
 }
 
 type bucketStore struct {
 	b *blob.Bucket
 	// slots holds one token per Put in flight.
 	slots chan struct{}
+	// manifest holds one token per manifest Put in flight.
+	manifest chan struct{}
 }
 
 func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
+	lane := s.slots
+	if strings.HasSuffix(key, "/manifest.json") {
+		lane = s.manifest
+	}
 	select {
-	case s.slots <- struct{}{}:
+	case lane <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer func() { <-s.slots }()
+	defer func() { <-lane }()
 	// Cancelling the context before Close discards a partial write.
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()

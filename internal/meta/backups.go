@@ -95,3 +95,36 @@ func (s *Store) DeleteBackupState(ctx context.Context, id string) error {
 	_, err := s.w.ExecContext(ctx, `DELETE FROM backups WHERE database_id = ?`, id)
 	return err
 }
+
+// MarkManifestPending flags id as having a manifest that failed to upload. It
+// creates the backup row, with the zero state, when none exists.
+func (s *Store) MarkManifestPending(ctx context.Context, id string) error {
+	_, err := s.w.ExecContext(ctx,
+		`INSERT INTO backups (database_id, updated_at, manifest_pending) VALUES (?, 0, 1)
+		ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1`, id)
+	return err
+}
+
+// ClearManifestPending clears the flag of id; a missing row is not an error.
+func (s *Store) ClearManifestPending(ctx context.Context, id string) error {
+	_, err := s.w.ExecContext(ctx, `UPDATE backups SET manifest_pending = 0 WHERE database_id = ?`, id)
+	return err
+}
+
+// ListManifestPending returns the ids flagged by MarkManifestPending, in id order.
+func (s *Store) ListManifestPending(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT database_id FROM backups WHERE manifest_pending = 1 ORDER BY database_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
