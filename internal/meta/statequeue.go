@@ -1,0 +1,258 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+// ErrClosed is returned by backup-state saves once Close has begun.
+var ErrClosed = errors.New("meta: store closed")
+
+// maxStateBatch is the most saves one transaction writes.
+const maxStateBatch = 256
+
+// putStateHook, when set by tests, runs for each state inside the batch
+// transaction before its upsert; an error fails that state.
+var putStateHook func(BackupState) error
+
+type stateItem struct {
+	b    BackupState
+	seq  uint64
+	done chan error // buffered; receives the result once
+
+	// Guarded by stateQueue.mu.
+	taken, cancelled bool
+}
+
+// stateQueue writes backup states on the writer connection in shared
+// transactions, urgent saves first.
+type stateQueue struct {
+	w *sql.DB
+
+	mu              sync.Mutex
+	urgent, routine []*stateItem
+	seq             uint64
+	closed          bool
+
+	wake    chan struct{} // buffered 1
+	stopped chan struct{}
+
+	stateTxns atomic.Int64 // committed transactions, for tests
+}
+
+func newStateQueue(w *sql.DB) *stateQueue {
+	q := &stateQueue{w: w, wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+	go q.run()
+	return q
+}
+
+// put queues b and waits until it is committed or fails, or ctx ends. When
+// ctx ends before the worker takes b, b is not written.
+func (q *stateQueue) put(ctx context.Context, b BackupState, urgent bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	it := &stateItem{b: b, done: make(chan error, 1)}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return ErrClosed
+	}
+	q.seq++
+	it.seq = q.seq
+	if urgent {
+		q.urgent = append(q.urgent, it)
+	} else {
+		q.routine = append(q.routine, it)
+	}
+	q.mu.Unlock()
+	q.signal()
+
+	select {
+	case err := <-it.done:
+		return err
+	case <-ctx.Done():
+		q.mu.Lock()
+		if !it.taken {
+			it.cancelled = true
+		}
+		q.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (q *stateQueue) signal() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// close rejects new saves, waits for the worker to write the queued ones,
+// and stops it.
+func (q *stateQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+	<-q.stopped
+}
+
+func (q *stateQueue) run() {
+	defer close(q.stopped)
+	for {
+		batch := q.take()
+		if batch == nil {
+			return
+		}
+		q.write(batch)
+	}
+}
+
+// take blocks until it can return a batch of uncancelled items: urgent items
+// first, then the routine and urgent items with the same database ids, then
+// other routine items up to maxStateBatch. It returns nil once the queue is closed
+// and empty.
+func (q *stateQueue) take() []*stateItem {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		var batch []*stateItem
+		q.urgent = takeFrom(q.urgent, &batch)
+		q.routine = takeSameIDs(q.routine, &batch)
+		q.urgent = takeSameIDs(q.urgent, &batch)
+		q.routine = takeFrom(q.routine, &batch)
+		if len(batch) > 0 {
+			return batch
+		}
+		if q.closed {
+			return nil
+		}
+		q.mu.Unlock()
+		<-q.wake
+		q.mu.Lock()
+	}
+}
+
+// takeFrom moves items from the front of lane into batch until batch is full,
+// dropping cancelled ones, and returns the rest of lane.
+func takeFrom(lane []*stateItem, batch *[]*stateItem) []*stateItem {
+	i := 0
+	for ; i < len(lane) && len(*batch) < maxStateBatch; i++ {
+		it := lane[i]
+		lane[i] = nil
+		if it.cancelled {
+			continue
+		}
+		it.taken = true
+		*batch = append(*batch, it)
+	}
+	rest := lane[i:]
+	if len(rest) == 0 {
+		return nil
+	}
+	return rest
+}
+
+// takeSameIDs moves the items of lane whose database id is already in batch
+// into it, even past maxStateBatch, so that every queued save for an id is
+// coalesced in one batch instead of an older one overwriting a newer one in
+// a later batch. It returns the rest of lane.
+func takeSameIDs(lane []*stateItem, batch *[]*stateItem) []*stateItem {
+	if len(lane) == 0 || len(*batch) == 0 {
+		return lane
+	}
+	ids := make(map[string]struct{}, len(*batch))
+	for _, it := range *batch {
+		ids[it.b.DatabaseID] = struct{}{}
+	}
+	rest := lane[:0]
+	for _, it := range lane {
+		if _, ok := ids[it.b.DatabaseID]; !ok {
+			rest = append(rest, it)
+			continue
+		}
+		if !it.cancelled {
+			it.taken = true
+			*batch = append(*batch, it)
+		}
+	}
+	clear(lane[len(rest):])
+	if len(rest) == 0 {
+		return nil
+	}
+	return rest
+}
+
+// stateGroup is the state written for one database id and every caller
+// waiting on it.
+type stateGroup struct {
+	b       BackupState
+	seq     uint64
+	callers []*stateItem
+}
+
+// write coalesces batch by database id, the last queued state winning, and
+// commits it in one transaction. If that fails it writes each id in its own
+// transaction so one bad state does not fail the others.
+func (q *stateQueue) write(batch []*stateItem) {
+	var groups []*stateGroup
+	byID := make(map[string]*stateGroup, len(batch))
+	for _, it := range batch {
+		g := byID[it.b.DatabaseID]
+		if g == nil {
+			g = &stateGroup{}
+			byID[it.b.DatabaseID] = g
+			groups = append(groups, g)
+		}
+		if it.seq > g.seq {
+			g.b, g.seq = it.b, it.seq
+		}
+		g.callers = append(g.callers, it)
+	}
+	err := q.commit(groups)
+	if err == nil || len(groups) == 1 {
+		for _, g := range groups {
+			g.deliver(err)
+		}
+		return
+	}
+	for _, g := range groups {
+		g.deliver(q.commit([]*stateGroup{g}))
+	}
+}
+
+func (g *stateGroup) deliver(err error) {
+	for _, it := range g.callers {
+		it.done <- err
+	}
+}
+
+// commit writes groups in one transaction. It uses context.Background so
+// that one caller's cancellation does not abort the others' writes.
+func (q *stateQueue) commit(groups []*stateGroup) error {
+	ctx := context.Background()
+	tx, err := q.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, g := range groups {
+		if putStateHook != nil {
+			if err := putStateHook(g.b); err != nil {
+				return err
+			}
+		}
+		if err := putBackupStateTx(ctx, tx, g.b); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	q.stateTxns.Add(1)
+	return nil
+}

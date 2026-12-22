@@ -60,8 +60,21 @@ func (s *Store) GetBackupState(ctx context.Context, id string) (BackupState, err
 	return b, nil
 }
 
-// PutBackupState inserts or replaces the state of b.DatabaseID.
+// PutBackupState inserts or replaces the state of b.DatabaseID. It returns
+// once the state is committed, or with an error; when ctx ends first it
+// returns ctx.Err(), and the state may still be written if the writer had
+// already taken it. It returns ErrClosed once Close has begun.
 func (s *Store) PutBackupState(ctx context.Context, b BackupState) error {
+	return s.states.put(ctx, b, false)
+}
+
+// PutBackupStateUrgent is PutBackupState for saves that must not wait behind
+// routine ones: queued urgent states are written first.
+func (s *Store) PutBackupStateUrgent(ctx context.Context, b BackupState) error {
+	return s.states.put(ctx, b, true)
+}
+
+func putBackupStateTx(ctx context.Context, x execer, b BackupState) error {
 	var clean, lastErr any
 	if b.CleanChecksum != nil {
 		clean = *b.CleanChecksum
@@ -73,7 +86,7 @@ func (s *Store) PutBackupState(ctx context.Context, b BackupState) error {
 	if b.Sealed {
 		sealed = 1
 	}
-	_, err := s.w.ExecContext(ctx,
+	_, err := x.ExecContext(ctx,
 		`INSERT INTO backups (database_id, chain, txid, wal_salt1, wal_salt2, wal_cksum1, wal_cksum2, wal_offset, sealed,
 			clean_checksum, last_sync_at, last_snapshot_at, last_error, last_error_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

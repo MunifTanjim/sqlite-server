@@ -38,8 +38,12 @@ type Token struct {
 }
 
 // Store keeps writes on a single connection (w, BEGIN IMMEDIATE) so they queue
-// in Go instead of contending in SQLite's busy handler; reads use r.
-type Store struct{ r, w *sql.DB }
+// in Go instead of contending in SQLite's busy handler; reads use r. Backup
+// states are written by states in shared transactions.
+type Store struct {
+	r, w   *sql.DB
+	states *stateQueue
+}
 
 func Open(path string) (*Store, error) {
 	dsn := func(txlock string) string {
@@ -66,10 +70,14 @@ func Open(path string) (*Store, error) {
 		w.Close()
 		return nil, err
 	}
-	return &Store{r: r, w: w}, nil
+	return &Store{r: r, w: w, states: newStateQueue(w)}, nil
 }
 
-func (s *Store) Close() error { return errors.Join(s.r.Close(), s.w.Close()) }
+// Close writes the queued backup states, then closes the connections.
+func (s *Store) Close() error {
+	s.states.close()
+	return errors.Join(s.r.Close(), s.w.Close())
+}
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
