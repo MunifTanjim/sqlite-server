@@ -460,3 +460,151 @@ func TestStateQueueUrgentBacklogKeepsSameIDOrder(t *testing.T) {
 	}
 	wantTXID(t, s, "x", 3)
 }
+
+// recordOrder installs a hook that records the order of written ids, after
+// the blocker's "block".
+func recordOrder(t *testing.T, bl *blocker) func() []string {
+	var mu sync.Mutex
+	var seen []string
+	setStateHook(t, func(b BackupState) error {
+		if err := bl.hook(b); err != nil {
+			return err
+		}
+		mu.Lock()
+		seen = append(seen, b.DatabaseID)
+		mu.Unlock()
+		return nil
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+func indexOf(ids []string, id string) int {
+	for i, v := range ids {
+		if v == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// queueRoutine queues n routine saves r000.. and waits until they are queued
+// behind the blocker. The returned channel receives their results.
+func queueRoutine(t *testing.T, s *Store, n int) <-chan error {
+	t.Helper()
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			errs <- s.PutBackupState(context.Background(), BackupState{DatabaseID: fmt.Sprintf("r%03d", i)})
+		}()
+	}
+	waitQueued(t, s, n)
+	return errs
+}
+
+func drain(t *testing.T, errs <-chan error, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStateQueuePromoted(t *testing.T) {
+	bl := newBlocker()
+	order := recordOrder(t, bl)
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+
+	const n = 300
+	errs := queueRoutine(t, s, n)
+	promote := make(chan struct{})
+	res := make(chan error, 1)
+	go func() {
+		res <- s.PutBackupStatePromotable(context.Background(), BackupState{DatabaseID: "p", TXID: 7}, promote)
+	}()
+	waitQueued(t, s, n+1)
+	close(promote)
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	drain(t, errs, n)
+	// seen[0] is "block"; the next batch holds up to maxStateBatch items.
+	if idx := indexOf(order(), "p"); idx < 1 || idx > maxStateBatch {
+		t.Fatalf("p at index %d", idx)
+	}
+	wantTXID(t, s, "p", 7)
+}
+
+func TestStateQueuePromoteAfterTaken(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	seenP := 0
+	setStateHook(t, func(b BackupState) error {
+		if b.DatabaseID == "p" {
+			mu.Lock()
+			seenP++
+			mu.Unlock()
+			close(entered)
+			<-release
+		}
+		return nil
+	})
+	s := openTest(t)
+
+	promote := make(chan struct{})
+	res := make(chan error, 1)
+	go func() {
+		res <- s.PutBackupStatePromotable(context.Background(), BackupState{DatabaseID: "p", TXID: 1}, promote)
+	}()
+	<-entered
+	close(promote)
+	close(release)
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBackupState(context.Background(), BackupState{DatabaseID: "z"}); err != nil {
+		t.Fatal(err)
+	}
+	wantTXID(t, s, "p", 1)
+	mu.Lock()
+	defer mu.Unlock()
+	if seenP != 1 {
+		t.Fatalf("p written %d times, want 1", seenP)
+	}
+}
+
+func TestStateQueuePromotableNil(t *testing.T) {
+	bl := newBlocker()
+	order := recordOrder(t, bl)
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+
+	const n = 300
+	errs := queueRoutine(t, s, n)
+	res := make(chan error, 1)
+	go func() {
+		res <- s.PutBackupStatePromotable(context.Background(), BackupState{DatabaseID: "p", TXID: 7}, nil)
+	}()
+	waitQueued(t, s, n+1)
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	drain(t, errs, n)
+	if idx := indexOf(order(), "p"); idx != n+1 {
+		t.Fatalf("p at index %d, want %d (after the routine backlog)", idx, n+1)
+	}
+	wantTXID(t, s, "p", 7)
+}

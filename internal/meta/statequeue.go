@@ -22,6 +22,9 @@ type stateItem struct {
 	b    BackupState
 	seq  uint64
 	done chan error // buffered; receives the result once
+	// promote, once closed, moves the item from the routine lane to the
+	// urgent one if it is still queued.
+	promote <-chan struct{}
 
 	// Guarded by stateQueue.mu.
 	taken, cancelled bool
@@ -52,10 +55,19 @@ func newStateQueue(w *sql.DB) *stateQueue {
 // put queues b and waits until it is committed or fails, or ctx ends. When
 // ctx ends before the worker takes b, b is not written.
 func (q *stateQueue) put(ctx context.Context, b BackupState, urgent bool) error {
+	return q.enqueue(ctx, &stateItem{b: b}, urgent)
+}
+
+// putPromotable is a routine put that becomes urgent once promote is closed.
+func (q *stateQueue) putPromotable(ctx context.Context, b BackupState, promote <-chan struct{}) error {
+	return q.enqueue(ctx, &stateItem{b: b, promote: promote}, false)
+}
+
+func (q *stateQueue) enqueue(ctx context.Context, it *stateItem, urgent bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	it := &stateItem{b: b, done: make(chan error, 1)}
+	it.done = make(chan error, 1)
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -120,6 +132,7 @@ func (q *stateQueue) take() []*stateItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for {
+		q.promoteClosed()
 		var batch []*stateItem
 		q.urgent = takeFrom(q.urgent, &batch)
 		q.routine = takeSameIDs(q.routine, &batch)
@@ -134,6 +147,45 @@ func (q *stateQueue) take() []*stateItem {
 		q.mu.Unlock()
 		<-q.wake
 		q.mu.Lock()
+	}
+}
+
+// promoteClosed moves the routine items whose promote channel is closed to
+// the urgent lane. Both lanes stay in seq order.
+func (q *stateQueue) promoteClosed() {
+	var moved []*stateItem
+	rest := q.routine[:0]
+	for _, it := range q.routine {
+		if it.promote != nil && isClosed(it.promote) {
+			moved = append(moved, it)
+			continue
+		}
+		rest = append(rest, it)
+	}
+	if len(moved) == 0 {
+		return
+	}
+	clear(q.routine[len(rest):])
+	q.routine = rest
+	merged := make([]*stateItem, 0, len(q.urgent)+len(moved))
+	u := q.urgent
+	for len(u) > 0 && len(moved) > 0 {
+		if u[0].seq < moved[0].seq {
+			merged, u = append(merged, u[0]), u[1:]
+		} else {
+			merged, moved = append(merged, moved[0]), moved[1:]
+		}
+	}
+	merged = append(merged, u...)
+	q.urgent = append(merged, moved...)
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 

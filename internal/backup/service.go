@@ -195,6 +195,9 @@ func (s *Service) stopRunner(ru *runner, deadline time.Time) {
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), end)
 	defer cancel()
+	// A routine save the loop is waiting on moves to the urgent lane, so
+	// the loop does not hold up the final sync behind the routine backlog.
+	ru.rep.markStopping()
 	close(ru.stop)
 	select {
 	case <-ru.done:
@@ -229,8 +232,11 @@ func (s *Service) SetDeadline(t time.Time) {
 func (s *Service) Close() error {
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.reps))
-	for id := range s.reps {
+	for id, ru := range s.reps {
 		ids = append(ids, id)
+		// Promote every runner's queued saves before any final sync
+		// queues its own.
+		ru.rep.markStopping()
 	}
 	s.mu.Unlock()
 	var wg sync.WaitGroup

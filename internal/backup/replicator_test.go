@@ -1328,3 +1328,78 @@ func TestOutageUnsealIsUrgent(t *testing.T) {
 		t.Fatal("chain was not broken")
 	}
 }
+
+// A routine save queued behind a routine backlog when Stop starts is
+// promoted to the urgent lane, so the runner's sync ends and the final sync
+// runs before the stop deadline.
+func TestStopPromotesQueuedSave(t *testing.T) {
+	const n = 300
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var blockOnce, releaseOnce sync.Once
+	stopped := make(chan struct{})
+	var seenA atomic.Bool
+	last := fmt.Sprintf("r%03d", n-1)
+	t.Cleanup(meta.SetPutStateHookForTesting(func(b meta.BackupState) error {
+		switch b.DatabaseID {
+		case "block":
+			blockOnce.Do(func() { close(blocked) })
+			<-release
+		case "a":
+			seenA.Store(true)
+		case last:
+			// The batch after the first holds up the writer until the
+			// stop has returned, unless a's save was written before it.
+			if !seenA.Load() {
+				select {
+				case <-stopped:
+				case <-time.After(finalSyncTimeout + 2*time.Second):
+				}
+			}
+		}
+		return nil
+	}))
+	h := newHarness(t, nil)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	ctx := context.Background()
+	errs := make(chan error, n+1)
+	go func() { errs <- h.meta.PutBackupState(ctx, meta.BackupState{DatabaseID: "block"}) }()
+	<-blocked
+	for i := 0; i < n; i++ {
+		go func() { errs <- h.meta.PutBackupState(ctx, meta.BackupState{DatabaseID: fmt.Sprintf("r%03d", i)}) }()
+	}
+	waitFor(t, "routine backlog", func() bool { return h.meta.QueuedBackupStates() == n })
+	db := h.open("a")
+	waitFor(t, "chain-start save", func() bool { return h.meta.QueuedBackupStates() == n+1 })
+	rep := h.rep("a")
+
+	start := time.Now()
+	go func() {
+		h.svc.Stop("a")
+		close(stopped)
+	}()
+	select {
+	case <-rep.stopping:
+	case <-time.After(time.Second):
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-stopped:
+	case <-time.After(2 * finalSyncTimeout):
+		t.Fatal("Stop did not return")
+	}
+	if d := time.Since(start); d >= finalSyncTimeout {
+		t.Fatalf("Stop took %v", d)
+	}
+	if st := h.state("a"); st.CleanChecksum == nil {
+		t.Fatalf("no clean stop recorded: %+v", st)
+	}
+	for i := 0; i < n+1; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

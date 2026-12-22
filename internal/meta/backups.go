@@ -74,6 +74,13 @@ func (s *Store) PutBackupStateUrgent(ctx context.Context, b BackupState) error {
 	return s.states.put(ctx, b, true)
 }
 
+// PutBackupStatePromotable is PutBackupState, except that once promote is
+// closed a still-queued b moves to the urgent lane, keeping its place in the
+// order of saves for its id. A nil promote never closes.
+func (s *Store) PutBackupStatePromotable(ctx context.Context, b BackupState, promote <-chan struct{}) error {
+	return s.states.putPromotable(ctx, b, promote)
+}
+
 func putBackupStateTx(ctx context.Context, x execer, b BackupState) error {
 	var clean, lastErr any
 	if b.CleanChecksum != nil {

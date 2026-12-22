@@ -95,6 +95,11 @@ type walReplicator struct {
 	inited bool
 	closed bool
 
+	// stopping is closed when the service starts stopping the replicator;
+	// routine saves still queued then move to the urgent lane.
+	stopping     chan struct{}
+	stoppingOnce sync.Once
+
 	// putState writes the state through the meta store's routine or urgent
 	// lane; tests replace it to record which.
 	putState func(ctx context.Context, b meta.BackupState, urgent bool) error
@@ -147,14 +152,20 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		snapshotInterval: o.SnapshotInterval,
 		retention:        o.Retention,
 		st:               meta.BackupState{DatabaseID: id},
+		stopping:         make(chan struct{}),
 	}
 	r.putState = func(ctx context.Context, b meta.BackupState, urgent bool) error {
 		if urgent {
 			return r.meta.PutBackupStateUrgent(ctx, b)
 		}
-		return r.meta.PutBackupState(ctx, b)
+		return r.meta.PutBackupStatePromotable(ctx, b, r.stopping)
 	}
 	return r
+}
+
+// markStopping closes stopping, once.
+func (r *walReplicator) markStopping() {
+	r.stoppingOnce.Do(func() { close(r.stopping) })
 }
 
 func (r *walReplicator) Sync(ctx context.Context) error {
