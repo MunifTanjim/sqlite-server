@@ -178,3 +178,25 @@ func TestCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestChangesConnection(t *testing.T) {
+	tests := []struct {
+		sql  string
+		want bool
+	}{
+		{"PRAGMA foreign_keys = 1", true},
+		{"pragma main.defer_foreign_keys=ON", true},
+		{"PRAGMA foreign_keys(1)", true},
+		{"EXPLAIN PRAGMA foreign_keys = 1", true},
+		{"; PRAGMA \"foreign_keys\" = 0", true},
+		{"PRAGMA foreign_keys", false},
+		{"PRAGMA user_version = 3", false},
+		{"SELECT 1", false},
+		{"PRAGMA table_info(t)", false},
+	}
+	for _, tt := range tests {
+		if got := ChangesConnection(tt.sql); got != tt.want {
+			t.Errorf("ChangesConnection(%q) = %v, want %v", tt.sql, got, tt.want)
+		}
+	}
+}

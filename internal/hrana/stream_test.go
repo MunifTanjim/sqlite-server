@@ -672,3 +672,122 @@ func TestSQLWithNULRejected(t *testing.T) {
 		t.Fatalf("count = %s, want 0", got)
 	}
 }
+
+// recordConn records Close and Discard without closing the inner connection.
+type recordConn struct {
+	engine.Conn
+	closed, discarded int
+}
+
+func (c *recordConn) Close() error   { c.closed++; return nil }
+func (c *recordConn) Discard() error { c.discarded++; return nil }
+
+func newRecordStream(t *testing.T, o StreamOptions) (*Stream, *recordConn) {
+	t.Helper()
+	db, err := enginetest.Engine(t).Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	inner, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { inner.Close() })
+	rc := &recordConn{Conn: inner}
+	s, err := NewStream(rc, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, rc
+}
+
+func innerInt(t *testing.T, c engine.Conn, sql string) string {
+	t.Helper()
+	sink := &collectSink{budget: new(int)}
+	*sink.budget = 1 << 20
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, WantRows: true}, sink); err != nil {
+		t.Fatal(err)
+	}
+	return sink.rows[0][0].Integer
+}
+
+func TestStreamDiscardsChangedConnection(t *testing.T) {
+	for name, req := range map[string]StreamRequest{
+		"execute":  execReq("PRAGMA foreign_keys = 1"),
+		"batch":    batchReq(step("PRAGMA defer_foreign_keys = 1", nil)),
+		"sequence": {Type: "sequence", SQL: sp("SELECT 1; PRAGMA foreign_keys = 1")},
+		// Preparing the statement applies the pragma.
+		"describe": {Type: "describe", SQL: sp("PRAGMA foreign_keys = 1")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rc := newRecordStream(t, StreamOptions{})
+			mustOK(t, s.Handle(context.Background(), req))
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if rc.discarded != 1 || rc.closed != 0 {
+				t.Fatalf("discarded = %d, closed = %d; want 1, 0", rc.discarded, rc.closed)
+			}
+		})
+	}
+}
+
+func TestReadOnlyStreamResetsQueryOnly(t *testing.T) {
+	s, rc := newRecordStream(t, StreamOptions{ReadOnly: true})
+	mustOK(t, s.Handle(context.Background(), execReq("SELECT 1")))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rc.closed != 1 || rc.discarded != 0 {
+		t.Fatalf("closed = %d, discarded = %d; want 1, 0", rc.closed, rc.discarded)
+	}
+	if v := innerInt(t, rc.Conn, "PRAGMA query_only"); v != "0" {
+		t.Fatalf("query_only = %s, want 0", v)
+	}
+}
+
+func TestPlainStreamReturned(t *testing.T) {
+	s, rc := newRecordStream(t, StreamOptions{})
+	mustOK(t, s.Handle(context.Background(), execReq("SELECT 1")))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rc.closed != 1 || rc.discarded != 0 {
+		t.Fatalf("closed = %d, discarded = %d; want 1, 0", rc.closed, rc.discarded)
+	}
+}
+
+func TestStreamDiscardsAfterRejectedSequencePragma(t *testing.T) {
+	// ExecuteSequence prepares each statement, which applies a flag pragma,
+	// before the policy check rejects it.
+	for name, tc := range map[string]struct {
+		sql      string
+		readOnly bool
+	}{
+		"foreign_keys read-only": {"PRAGMA foreign_keys = 1", true},
+		"writable_schema":        {"PRAGMA writable_schema = 1", false},
+		"query_only read-only":   {"PRAGMA query_only = 0", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rc := newRecordStream(t, StreamOptions{ReadOnly: tc.readOnly})
+			wantErrCode(t, s.Handle(context.Background(), StreamRequest{Type: "sequence", SQL: sp(tc.sql)}), "BLOCKED")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if rc.discarded != 1 || rc.closed != 0 {
+				t.Fatalf("discarded = %d, closed = %d; want 1, 0", rc.discarded, rc.closed)
+			}
+		})
+	}
+}
+
+func TestDiscardConn(t *testing.T) {
+	rc := &recordConn{}
+	if err := discardConn(rc); err != nil {
+		t.Fatal(err)
+	}
+	if rc.discarded != 1 || rc.closed != 0 {
+		t.Fatalf("discarded = %d, closed = %d; want 1, 0", rc.discarded, rc.closed)
+	}
+}

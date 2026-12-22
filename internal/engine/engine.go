@@ -123,3 +123,23 @@ type Conn interface {
 	// Close rolls back any open transaction.
 	Close() error
 }
+
+// Discarder is implemented by connections that are returned to a pool on
+// Close. Discard closes the underlying connection instead.
+type Discarder interface {
+	Discard() error
+}
+
+// Resetter is implemented by connections that carry state across statements
+// outside a transaction. ResetForReuse is called before a connection is reused
+// by another user; false means the connection cannot be reset and must be
+// closed.
+type Resetter interface {
+	ResetForReuse() bool
+}
+
+// MemoryReleaser is implemented by connections that can free caches they
+// rebuild on demand, such as the page cache.
+type MemoryReleaser interface {
+	ReleaseMemory()
+}

@@ -331,6 +331,51 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("ResetForReuse", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		r, ok := c.(engine.Resetter)
+		if !ok {
+			t.Fatal("conn does not implement engine.Resetter")
+		}
+		exec(t, c, "CREATE TABLE r (id INTEGER PRIMARY KEY, v)")
+		exec(t, c, "INSERT INTO r (v) VALUES (1)")
+		if strings.Contains(t.Name(), "turso") {
+			if r.ResetForReuse() {
+				t.Error("turso: ResetForReuse = true after an insert, want false")
+			}
+			fresh, ok := connect(t, db).(engine.Resetter)
+			if !ok || !fresh.ResetForReuse() {
+				t.Error("turso: ResetForReuse on a fresh conn = false, want true")
+			}
+			return
+		}
+		if !r.ResetForReuse() {
+			t.Error("ResetForReuse = false, want true")
+		}
+		got := query(t, c, "SELECT last_insert_rowid()")
+		if len(got.rows) != 1 || got.rows[0][0].Int != 0 {
+			t.Errorf("last_insert_rowid() = %+v, want 0", got.rows)
+		}
+	})
+
+	t.Run("ReleaseMemory", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		r, ok := c.(engine.MemoryReleaser)
+		if !ok {
+			t.Fatal("conn does not implement engine.MemoryReleaser")
+		}
+		exec(t, c, "CREATE TABLE m (v)")
+		exec(t, c, "INSERT INTO m VALUES (1), (2)")
+		query(t, c, "SELECT v FROM m")
+		r.ReleaseMemory()
+		got := query(t, c, "SELECT count(*) FROM m")
+		if len(got.rows) != 1 || got.rows[0][0].Int != 2 {
+			t.Errorf("count after ReleaseMemory = %+v, want 2", got.rows)
+		}
+	})
+
 	t.Run("NamedArgsPrefixGuess", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)

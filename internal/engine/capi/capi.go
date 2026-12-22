@@ -310,6 +310,28 @@ func (c *conn) afterStatement() {
 	}
 }
 
+// ResetForReuse clears last_insert_rowid() on the sqlite profile. The turso
+// library cannot clear it, so a connection that has inserted is not reusable.
+func (c *conn) ResetForReuse() bool {
+	if c.closed {
+		return false
+	}
+	if c.lib.setLastInsertRowid != nil {
+		c.lib.setLastInsertRowid(c.h, 0)
+		return true
+	}
+	return c.lib.lastInsertRowid(c.h) == 0
+}
+
+// ReleaseMemory frees the page cache on the sqlite profile. The turso library
+// has no equivalent, so there it does nothing.
+func (c *conn) ReleaseMemory() {
+	if c.closed || c.lib.dbReleaseMemory == nil {
+		return
+	}
+	c.lib.dbReleaseMemory(c.h)
+}
+
 func (c *conn) releaseGate() {
 	c.holding = false
 	<-c.gate

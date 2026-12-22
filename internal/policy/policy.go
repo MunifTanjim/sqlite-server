@@ -64,19 +64,9 @@ func Check(sql string, readOnly bool) error {
 		return err
 	}
 	l := &lexer{s: sql}
-	t := l.next()
-	for t.isPunct(";") {
-		t = l.next()
-	}
-	if t.kind == tokWord && t.text == "explain" {
-		t = l.next()
-		if t.kind == tokWord && t.text == "query" {
-			if p := l.next(); p.kind == tokWord && p.text == "plan" {
-				t = l.next()
-			} else {
-				return blocked("statement blocked: malformed EXPLAIN")
-			}
-		}
+	t, ok := statementStart(l)
+	if !ok {
+		return blocked("statement blocked: malformed EXPLAIN")
 	}
 
 	if t.kind == tokWord || t.kind == tokQuoted {
@@ -96,6 +86,61 @@ func Check(sql string, readOnly bool) error {
 		}
 	}
 	return nil
+}
+
+// connPragmas are the client-assignable pragmas whose value stays on the
+// connection after the stream ends.
+var connPragmas = setOf("foreign_keys", "defer_foreign_keys")
+
+// ChangesConnection reports whether sql assigns a pragma whose value stays on
+// the connection: the assignment or call form of foreign_keys or
+// defer_foreign_keys. EXPLAIN counts, as SQLite applies these pragmas while
+// preparing the statement.
+func ChangesConnection(sql string) bool {
+	l := &lexer{s: sql}
+	t, ok := statementStart(l)
+	if !ok || t.kind != tokWord || t.text != "pragma" {
+		return false
+	}
+	name, nxt, ok := pragmaHead(l)
+	return ok && (nxt.isPunct("=") || nxt.isPunct("(")) && connPragmas[name]
+}
+
+// statementStart returns the first token of the statement after leading ';'
+// and an EXPLAIN [QUERY PLAN] prefix. ok is false for a malformed EXPLAIN.
+func statementStart(l *lexer) (t token, ok bool) {
+	t = l.next()
+	for t.isPunct(";") {
+		t = l.next()
+	}
+	if t.kind == tokWord && t.text == "explain" {
+		t = l.next()
+		if t.kind == tokWord && t.text == "query" {
+			if p := l.next(); p.kind != tokWord || p.text != "plan" {
+				return t, false
+			}
+			t = l.next()
+		}
+	}
+	return t, true
+}
+
+// pragmaHead reads "[schema.]name" after PRAGMA and returns the lowercased
+// name and the token after it.
+func pragmaHead(l *lexer) (name string, nxt token, ok bool) {
+	n := l.next()
+	if !n.isName() {
+		return "", token{}, false
+	}
+	nxt = l.next()
+	if nxt.isPunct(".") {
+		n = l.next()
+		if !n.isName() {
+			return "", token{}, false
+		}
+		nxt = l.next()
+	}
+	return strings.ToLower(n.text), nxt, true
 }
 
 // scanAll walks every token of the text. It rejects any content after a
@@ -168,19 +213,10 @@ func isTrigger(head []string) bool {
 }
 
 func checkPragma(l *lexer, readOnly bool) error {
-	name := l.next()
-	if !name.isName() {
+	pragma, nxt, ok := pragmaHead(l)
+	if !ok {
 		return blocked("PRAGMA blocked: cannot identify pragma name")
 	}
-	nxt := l.next()
-	if nxt.isPunct(".") {
-		name = l.next()
-		if !name.isName() {
-			return blocked("PRAGMA blocked: cannot identify pragma name")
-		}
-		nxt = l.next()
-	}
-	pragma := strings.ToLower(name.text)
 
 	switch {
 	case nxt.kind == tokEOF || nxt.isPunct(";"):

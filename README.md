@@ -49,10 +49,12 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 
 ## Engine and statement timeout
 
-Databases run in WAL mode with `synchronous=NORMAL`. A crash of the server
-process loses no acknowledged write. A power cut or OS crash can lose the most
-recent commits but does not corrupt the database. Backups lag by about the
-sync interval (1 s).
+Databases run in WAL mode. The sqlite engine (the default) uses
+`synchronous=NORMAL`; the turso engine profile keeps `synchronous=FULL`. A
+crash of the server process loses no acknowledged write. With
+`synchronous=NORMAL`, a power cut or OS crash can lose the most recent commits
+but does not corrupt the database. Backups lag by about the sync interval
+(1 s).
 
 The default engine is upstream SQLite 3.54.1 plus one patch: Cloudflare
 workerd's `0001-row-counts-plain.patch` (commit `8cd68e7`), which adds rows

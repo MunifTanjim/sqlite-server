@@ -41,6 +41,10 @@ type Stream struct {
 	opts      StreamOptions
 	storedSQL map[int32]string
 	budget    int
+	// changed is set once a statement that leaves per-connection state
+	// behind (policy.ChangesConnection) may have been prepared, so Close
+	// discards the connection instead of returning it to a pool.
+	changed bool
 }
 
 // ResetBudget restores the response budget to MaxResponseBytes.
@@ -69,7 +73,33 @@ func (s *Stream) HasState() bool {
 	return !s.conn.IsAutocommit() || len(s.storedSQL) > 0
 }
 
-func (s *Stream) Close() error { return s.conn.Close() }
+// Close closes the connection. A pooled connection is reset to the state a
+// new stream expects, or discarded when that cannot be done.
+func (s *Stream) Close() error {
+	if !s.changed && s.opts.ReadOnly && s.conn.IsAutocommit() {
+		_, err := s.conn.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA query_only = 0"}, discardSink{})
+		s.changed = err != nil
+	}
+	if s.changed {
+		return discardConn(s.conn)
+	}
+	return s.conn.Close()
+}
+
+// discardConn closes c without returning it to a pool.
+func discardConn(c engine.Conn) error {
+	if d, ok := c.(engine.Discarder); ok {
+		return d.Discard()
+	}
+	return c.Close()
+}
+
+// noteChanges records whether sql leaves per-connection state.
+func (s *Stream) noteChanges(sql string) {
+	if policy.ChangesConnection(sql) {
+		s.changed = true
+	}
+}
 
 const (
 	readQuotaMessage  = "rows read quota exceeded for this month"
@@ -187,7 +217,12 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		// ROLLBACK always run, and under a write block only writes fail.
 		var gateErr *Error
 		res, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) (bool, error) {
+			// The engine has prepared stmt already, which applies a flag
+			// pragma even if the checks below reject it. A rejected statement
+			// may be a blocked flag pragma, so the connection is discarded.
+			s.noteChanges(stmt)
 			if err := policy.Check(stmt, s.opts.ReadOnly); err != nil {
+				s.changed = true
 				return false, err
 			}
 			reject, herr := s.quotaGate(ctx, stmt)
@@ -215,6 +250,8 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		if err := policy.Check(sql, s.opts.ReadOnly); err != nil {
 			return nil, toError(err)
 		}
+		// Preparing a flag pragma applies it.
+		s.noteChanges(sql)
 		d, err := s.conn.Describe(ctx, sql)
 		if err != nil {
 			return nil, toError(err)
@@ -291,6 +328,7 @@ func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
 		return engine.Stmt{}, herr
 	}
 	es.RejectWrites = reject
+	s.noteChanges(sql)
 	return es, nil
 }
 

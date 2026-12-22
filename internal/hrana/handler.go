@@ -139,7 +139,8 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 	}
 	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, StatementTimeout: h.opts.StatementTimeout, DBID: t.DBID, Meter: t.Meter})
 	if err != nil {
-		conn.Close()
+		// query_only may be in an unknown state.
+		discardConn(conn)
 		release()
 		writeErr(w, http.StatusInternalServerError, "cannot create stream")
 		return nil, nil, false

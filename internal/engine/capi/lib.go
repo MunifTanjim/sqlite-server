@@ -18,31 +18,37 @@ import (
 type Lib struct {
 	profile Profile
 
-	open             func(path string, db *uintptr, flags int32, vfs uintptr) int32
-	closeDB          func(db uintptr) int32
-	prepare          func(db uintptr, sql *byte, nbyte int32, stmt, tail *uintptr) int32
-	step             func(stmt uintptr) int32
-	reset            func(stmt uintptr) int32
-	finalize         func(stmt uintptr) int32
-	bindNull         func(stmt uintptr, i int32) int32
-	bindInt64        func(stmt uintptr, i int32, v int64) int32
-	bindDouble       func(stmt uintptr, i int32, v float64) int32
-	bindText         func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
-	bindBlob         func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
-	bindParamCount   func(stmt uintptr) int32
-	bindParamName    func(stmt uintptr, i int32) string
-	bindParamIndex   func(stmt uintptr, name string) int32
-	columnCount      func(stmt uintptr) int32
-	columnName       func(stmt uintptr, i int32) uintptr
-	columnDecltype   func(stmt uintptr, i int32) uintptr
-	columnType       func(stmt uintptr, i int32) int32
-	columnInt64      func(stmt uintptr, i int32) int64
-	columnDouble     func(stmt uintptr, i int32) float64
-	columnText       func(stmt uintptr, i int32) uintptr
-	columnBlob       func(stmt uintptr, i int32) uintptr
-	columnBytes      func(stmt uintptr, i int32) int32
-	changes          func(db uintptr) int32
-	lastInsertRowid  func(db uintptr) int64
+	open            func(path string, db *uintptr, flags int32, vfs uintptr) int32
+	closeDB         func(db uintptr) int32
+	prepare         func(db uintptr, sql *byte, nbyte int32, stmt, tail *uintptr) int32
+	step            func(stmt uintptr) int32
+	reset           func(stmt uintptr) int32
+	finalize        func(stmt uintptr) int32
+	bindNull        func(stmt uintptr, i int32) int32
+	bindInt64       func(stmt uintptr, i int32, v int64) int32
+	bindDouble      func(stmt uintptr, i int32, v float64) int32
+	bindText        func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
+	bindBlob        func(stmt uintptr, i int32, p *byte, n int32, dtor uintptr) int32
+	bindParamCount  func(stmt uintptr) int32
+	bindParamName   func(stmt uintptr, i int32) string
+	bindParamIndex  func(stmt uintptr, name string) int32
+	columnCount     func(stmt uintptr) int32
+	columnName      func(stmt uintptr, i int32) uintptr
+	columnDecltype  func(stmt uintptr, i int32) uintptr
+	columnType      func(stmt uintptr, i int32) int32
+	columnInt64     func(stmt uintptr, i int32) int64
+	columnDouble    func(stmt uintptr, i int32) float64
+	columnText      func(stmt uintptr, i int32) uintptr
+	columnBlob      func(stmt uintptr, i int32) uintptr
+	columnBytes     func(stmt uintptr, i int32) int32
+	changes         func(db uintptr) int32
+	lastInsertRowid func(db uintptr) int64
+	// setLastInsertRowid is nil in the turso profile, whose library does not
+	// export sqlite3_set_last_insert_rowid.
+	setLastInsertRowid func(db uintptr, id int64)
+	// dbReleaseMemory is nil in the turso profile, whose library does not
+	// export sqlite3_db_release_memory.
+	dbReleaseMemory  func(db uintptr) int32
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
 	errmsg           func(db uintptr) string
@@ -182,6 +188,14 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 		purego.RegisterLibFunc(s.fn, h, s.name)
 	}
 	if p == ProfileSQLite {
+		if _, err := purego.Dlsym(h, "sqlite3_set_last_insert_rowid"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_set_last_insert_rowid: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.setLastInsertRowid, h, "sqlite3_set_last_insert_rowid")
+		if _, err := purego.Dlsym(h, "sqlite3_db_release_memory"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_db_release_memory: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.dbReleaseMemory, h, "sqlite3_db_release_memory")
 		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
 			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
 		}

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,11 +27,18 @@ var (
 const (
 	defaultIdleTimeout = 60 * time.Second
 	defaultMaxOpen     = 10000
+	// connPoolSize is the most idle connections kept per open database.
+	// total_changes() is cumulative per connection and is not reset on reuse.
+	connPoolSize = 8
 )
 
 // closeConcurrency bounds the databases Close closes at once. A variable so
 // tests can change it.
 var closeConcurrency = 32
+
+// poolIdleTimeout is how long an unreferenced database keeps its last idle
+// connection. A variable so tests can shorten it.
+var poolIdleTimeout = 5 * time.Second
 
 type Options struct {
 	// IdleTimeout is how long an unreferenced database stays open. Default 60s.
@@ -69,6 +77,160 @@ type entry struct {
 	ready    chan struct{} // closed when the open attempt finishes
 	err      error         // open error, valid after ready is closed
 	closed   chan struct{} // closed after the entry's db has been closed
+
+	poolMu     sync.Mutex
+	pool       []engine.Conn // idle connections, all in autocommit
+	poolClosed bool          // set before the db closes; no more pooling
+	// draining counts connections taken out of the pool to be closed and not
+	// yet closed; finish waits for it before the db closes.
+	draining sync.WaitGroup
+
+	// trimTimer empties the pool once the entry has been unreferenced for
+	// poolIdleTimeout. Guarded by Manager.mu.
+	trimTimer *time.Timer
+}
+
+func (e *entry) takeIdle() engine.Conn {
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	n := len(e.pool)
+	if n == 0 {
+		return nil
+	}
+	c := e.pool[n-1]
+	e.pool[n-1] = nil
+	e.pool = e.pool[:n-1]
+	return c
+}
+
+// putIdle pools c and reports whether it did.
+func (e *entry) putIdle(c engine.Conn) bool {
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	if e.poolClosed || len(e.pool) >= connPoolSize {
+		return false
+	}
+	e.pool = append(e.pool, c)
+	return true
+}
+
+// shrinkPool keeps at most one idle connection, releases its memory, and
+// returns the rest for the caller to close. ReleaseMemory runs under poolMu so
+// no Connect can take the connection while it runs.
+func (e *entry) shrinkPool() []engine.Conn {
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	out := e.cutPoolLocked(min(1, len(e.pool)))
+	if len(e.pool) == 1 {
+		if r, ok := e.pool[0].(engine.MemoryReleaser); ok {
+			r.ReleaseMemory()
+		}
+	}
+	return out
+}
+
+// closePool stops pooling and returns every idle connection for the caller
+// to close.
+func (e *entry) closePool() []engine.Conn {
+	e.poolMu.Lock()
+	defer e.poolMu.Unlock()
+	e.poolClosed = true
+	return e.cutPoolLocked(0)
+}
+
+// cutPoolLocked removes the idle connections after the first n. The caller
+// must pass them to closeConns.
+func (e *entry) cutPoolLocked(n int) []engine.Conn {
+	out := slices.Clone(e.pool[n:])
+	clear(e.pool[n:])
+	e.pool = e.pool[:n]
+	// Nothing is pooled after closePool, so no Add races finish's Wait.
+	if len(out) > 0 {
+		e.draining.Add(len(out))
+	}
+	return out
+}
+
+func (e *entry) closeConns(cs []engine.Conn) {
+	for _, c := range cs {
+		func() {
+			defer e.draining.Done()
+			if err := c.Close(); err != nil {
+				slog.Error("close pooled connection", "id", e.id, "error", err)
+			}
+		}()
+	}
+}
+
+// pooledConn is a connection from Handle.Connect. Close returns the
+// underlying connection to its database's pool when it is in autocommit.
+// After Close or Discard it behaves as a closed connection.
+type pooledConn struct {
+	conn engine.Conn // nil after Close or Discard
+	e    *entry
+}
+
+func errConnClosed() error {
+	return &engine.Error{Code: "SQLITE_MISUSE", Message: "connection is closed"}
+}
+
+func (c *pooledConn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) (engine.ExecResult, error) {
+	if c.conn == nil {
+		return engine.ExecResult{}, errConnClosed()
+	}
+	return c.conn.Execute(ctx, s, sink)
+}
+
+func (c *pooledConn) ExecuteSequence(ctx context.Context, sql string, check engine.SequenceCheck) (engine.ExecResult, error) {
+	if c.conn == nil {
+		return engine.ExecResult{}, errConnClosed()
+	}
+	return c.conn.ExecuteSequence(ctx, sql, check)
+}
+
+func (c *pooledConn) Describe(ctx context.Context, sql string) (engine.DescribeResult, error) {
+	if c.conn == nil {
+		return engine.DescribeResult{}, errConnClosed()
+	}
+	return c.conn.Describe(ctx, sql)
+}
+
+func (c *pooledConn) IsAutocommit() bool {
+	return c.conn == nil || c.conn.IsAutocommit()
+}
+
+func (c *pooledConn) SetBusyTimeout(d time.Duration) {
+	if c.conn != nil {
+		c.conn.SetBusyTimeout(d)
+	}
+}
+
+func (c *pooledConn) Close() error {
+	conn := c.conn
+	if conn == nil {
+		return nil
+	}
+	c.conn = nil
+	if conn.IsAutocommit() && resettable(conn) && c.e.putIdle(conn) {
+		return nil
+	}
+	return conn.Close()
+}
+
+// resettable reports whether conn may be pooled: it has no reset step or its
+// reset succeeded.
+func resettable(conn engine.Conn) bool {
+	r, ok := conn.(engine.Resetter)
+	return !ok || r.ResetForReuse()
+}
+
+func (c *pooledConn) Discard() error {
+	conn := c.conn
+	if conn == nil {
+		return nil
+	}
+	c.conn = nil
+	return conn.Close()
 }
 
 // Manager holds open databases. All open/close decisions happen under mu, and
@@ -83,6 +245,7 @@ type Manager struct {
 	onOpen       func(id string, db engine.DB)
 	beforeClose  func(id string, db engine.DB)
 	canIdleClose func(id string) bool
+	poolIdleTO   time.Duration
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -110,6 +273,7 @@ func New(e engine.Engine, dataDir string, o Options) *Manager {
 		onOpen:       o.OnOpen,
 		beforeClose:  o.BeforeClose,
 		canIdleClose: o.CanIdleClose,
+		poolIdleTO:   poolIdleTimeout,
 		entries:      map[string]*entry{},
 		blocked:      map[string]bool{},
 		idle:         list.New(),
@@ -240,6 +404,9 @@ type pendingClose struct {
 // call finish on the result after releasing m.mu.
 func (m *Manager) detachLocked(e *entry) pendingClose {
 	m.unlistIdle(e)
+	if e.trimTimer != nil {
+		e.trimTimer.Stop()
+	}
 	e.removed = true
 	e.closing = true
 	db := e.db
@@ -250,6 +417,8 @@ func (m *Manager) detachLocked(e *entry) pendingClose {
 // finish closes the engine DB outside the lock, then forgets the entry.
 func (m *Manager) finish(p pendingClose) {
 	if p.db != nil {
+		p.e.closeConns(p.e.closePool())
+		p.e.draining.Wait()
 		if m.beforeClose != nil {
 			m.beforeClose(p.e.id, p.db)
 		}
@@ -334,7 +503,31 @@ func (m *Manager) release(e *entry) {
 	}
 	e.lastUsed = time.Now()
 	e.elem = m.idle.PushFront(e)
+	if e.trimTimer == nil {
+		e.trimTimer = time.AfterFunc(m.poolIdleTO, func() { m.trimPool(e) })
+	} else {
+		e.trimTimer.Reset(m.poolIdleTO)
+	}
 	m.mu.Unlock()
+	e.closeConns(e.shrinkPool())
+}
+
+// trimPool closes every idle connection of e if it has stayed unreferenced
+// for poolIdleTO. A firing that raced a later release or Acquire sees refs > 0
+// or a recent lastUsed and does nothing.
+func (m *Manager) trimPool(e *entry) {
+	m.mu.Lock()
+	if e.closing || e.removed || e.refs > 0 || time.Since(e.lastUsed) < m.poolIdleTO {
+		m.mu.Unlock()
+		return
+	}
+	// The connections are counted in draining before the entry can be
+	// detached, so finish waits for them.
+	e.poolMu.Lock()
+	cs := e.cutPoolLocked(0)
+	e.poolMu.Unlock()
+	m.mu.Unlock()
+	e.closeConns(cs)
 }
 
 // Connect opens a connection. It fails if the handle was released.
@@ -344,7 +537,14 @@ func (h *Handle) Connect() (engine.Conn, error) {
 	if h.released {
 		return nil, ErrReleased
 	}
-	return h.e.db.Connect()
+	if c := h.e.takeIdle(); c != nil {
+		return &pooledConn{conn: c, e: h.e}, nil
+	}
+	c, err := h.e.db.Connect()
+	if err != nil {
+		return nil, err
+	}
+	return &pooledConn{conn: c, e: h.e}, nil
 }
 
 // Release drops the handle's reference. It is safe to call more than once.
