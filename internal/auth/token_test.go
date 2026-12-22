@@ -312,3 +312,82 @@ func TestLoadPrivateKeyRejects(t *testing.T) {
 		t.Fatal("ecdsa key accepted")
 	}
 }
+
+func TestVerifierCachesClaims(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	var parses int
+	parseHook = func() { parses++ }
+	t.Cleanup(func() { parseHook = nil })
+	tok, _, err := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := e.ver.Authorize(ctx, tok, db("db1", "t1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if parses != 1 {
+		t.Fatalf("parsed %d times, want 1", parses)
+	}
+}
+
+func TestVerifierCacheHonoursExpiry(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tok, _, err := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ver.Authorize(ctx, tok, db("db1", "t1")); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(2 * time.Hour)
+	if _, err := e.ver.Authorize(ctx, tok, db("db1", "t1")); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("got %v, want ErrUnauthenticated", err)
+	}
+}
+
+func TestVerifierRevokedAfterCache(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tok, jti, err := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ver.Authorize(ctx, tok, db("db1", "t1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.RevokeToken(ctx, jti, e.now); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.ver.Authorize(ctx, tok, db("db1", "t1"))
+	if !errors.Is(err, ErrUnauthenticated) || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("got %v, want revoked", err)
+	}
+}
+
+func TestVerifierDoesNotCacheFailures(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	var parses int
+	parseHook = func() { parses++ }
+	t.Cleanup(func() { parseHook = nil })
+	tok, _, err := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := tok[:len(tok)-2] + "AA"
+	if bad == tok {
+		bad = tok[:len(tok)-2] + "BB"
+	}
+	for range 2 {
+		if _, err := e.ver.Authorize(ctx, bad, db("db1", "t1")); !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if parses != 2 {
+		t.Fatalf("parsed %d times, want 2", parses)
+	}
+}

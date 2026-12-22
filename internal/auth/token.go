@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
+	"github.com/MunifTanjim/sqlite-server/internal/lru"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -95,10 +98,18 @@ func (i *Issuer) Issue(ctx context.Context, c Claims, ttl time.Duration) (string
 	return tok, jti, nil
 }
 
+const claimsCacheSize = 10000
+
+// parseHook, if set, runs before each signature verification. Tests use it to count parses.
+var parseHook func()
+
 type Verifier struct {
 	Key   ed25519.PublicKey
 	Store *meta.Store
 	Now   func() time.Time
+
+	once  sync.Once
+	cache *lru.Cache[[32]byte, Claims]
 }
 
 func unauth(reason string) error { return fmt.Errorf("%w: %s", ErrUnauthenticated, reason) }
@@ -107,15 +118,27 @@ func unauth(reason string) error { return fmt.Errorf("%w: %s", ErrUnauthenticate
 // whether access is read-only. Store failures are returned wrapped, not as
 // ErrUnauthenticated.
 func (v *Verifier) Authorize(ctx context.Context, token string, db meta.Database) (bool, error) {
-	var c Claims
-	if _, err := jwt.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) { return v.Key, nil },
-		jwt.WithValidMethods([]string{"EdDSA"}),
-		jwt.WithTimeFunc(func() time.Time { return now(v.Now) }),
-	); err != nil {
-		return false, unauth("invalid token")
-	}
-	if c.validate() != nil || c.ID == "" {
-		return false, unauth("invalid claims")
+	v.once.Do(func() { v.cache = lru.New[[32]byte, Claims](claimsCacheSize) })
+	key := sha256.Sum256([]byte(token))
+	c, ok := v.cache.Get(key)
+	if ok {
+		if jwt.NewValidator(jwt.WithTimeFunc(func() time.Time { return now(v.Now) })).Validate(&c) != nil {
+			return false, unauth("invalid token")
+		}
+	} else {
+		if parseHook != nil {
+			parseHook()
+		}
+		if _, err := jwt.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) { return v.Key, nil },
+			jwt.WithValidMethods([]string{"EdDSA"}),
+			jwt.WithTimeFunc(func() time.Time { return now(v.Now) }),
+		); err != nil {
+			return false, unauth("invalid token")
+		}
+		if c.validate() != nil || c.ID == "" {
+			return false, unauth("invalid claims")
+		}
+		v.cache.Add(key, c)
 	}
 	rec, err := v.Store.GetToken(ctx, c.ID)
 	if errors.Is(err, meta.ErrNotFound) {

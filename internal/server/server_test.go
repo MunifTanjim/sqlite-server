@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -232,5 +235,53 @@ func TestMaxPageCount(t *testing.T) {
 		if got := maxPageCount(tc.size); got != tc.want {
 			t.Errorf("maxPageCount(%d) = %d, want %d", tc.size, got, tc.want)
 		}
+	}
+}
+
+func (f *fixture) adminDelete(path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("DELETE", path, nil)
+	req.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
+	rec := httptest.NewRecorder()
+	f.s.AdminHandler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestClientRevokedTokenAfterUse(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("abc")
+	tok := f.token("abc")
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims struct {
+		JTI string `json:"jti"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.JTI == "" {
+		t.Fatalf("jti: %q %v", claims.JTI, err)
+	}
+	if rec := f.adminDelete("/v1/tokens/" + claims.JTI); rec.Code/100 != 2 {
+		t.Fatalf("revoke status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401: %s", rec.Code, rec.Body)
+	}
+}
+
+func TestClientDeletedDBAfterUse(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("abc")
+	tok := f.token("abc")
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := f.adminDelete("/v1/databases/abc"); rec.Code/100 != 2 {
+		t.Fatalf("delete status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404: %s", rec.Code, rec.Body)
 	}
 }
