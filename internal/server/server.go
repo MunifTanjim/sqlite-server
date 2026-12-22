@@ -248,6 +248,13 @@ func newEngine(cfg config.Config) (engine.Engine, error) {
 		return nil, fmt.Errorf("server: load engine library %w (build it with %q)", err, hint)
 	}
 	slog.Info("engine library loaded", "profile", string(p), "path", cfg.EngineLib)
+	if cfg.EngineHeapLimit > 0 {
+		if p == capi.ProfileTurso {
+			slog.Warn("--engine-heap-limit is ignored with --engine turso")
+		} else {
+			lib.SetHardHeapLimit(cfg.EngineHeapLimit)
+		}
+	}
 	return capi.New(lib), nil
 }
 
@@ -282,6 +289,9 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = config.DefaultStatementTimeout
+	}
+	if cfg.MaxValueBytes <= 0 {
+		cfg.MaxValueBytes = config.DefaultMaxValueBytes
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 15 * time.Second
@@ -403,6 +413,8 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{
 		MaxPageCount:     maxPageCount(db.MaxSizeBytes),
 		ManualCheckpoint: s.backups != nil,
+		MaxValueBytes:    s.cfg.MaxValueBytes,
+		MaxSQLBytes:      s.cfg.MaxRequestBytes,
 	})
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrUnavailable) {

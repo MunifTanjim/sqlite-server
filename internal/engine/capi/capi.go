@@ -3,6 +3,7 @@ package capi
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"runtime"
 	"strings"
@@ -23,17 +24,23 @@ const (
 	rcOK         = 0
 	rcBusy       = 5
 	rcLocked     = 6
+	rcNoMem      = 7
 	rcReadOnly   = 8
 	rcInterrupt  = 9
 	rcCorrupt    = 11
 	rcFull       = 13
 	rcCantOpen   = 14
+	rcTooBig     = 18
 	rcConstraint = 19
 	rcMismatch   = 20
 	rcMisuse     = 21
 	rcNotADB     = 26
 	rcRow        = 100
 	rcDone       = 101
+
+	// sqlite3_limit categories.
+	limitLength    = 0
+	limitSQLLength = 1
 
 	// sqlite3_txn_state result for a write transaction.
 	txnWrite = 2
@@ -61,7 +68,8 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 	if timeout <= 0 {
 		timeout = defaultBusyTimeoutMs
 	}
-	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint, gate: make(chan struct{}, 1)}
+	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint,
+		maxValueBytes: opts.MaxValueBytes, maxSQLBytes: opts.MaxSQLBytes, gate: make(chan struct{}, 1)}
 	c, err := d.Connect()
 	if err != nil {
 		return nil, err
@@ -105,6 +113,9 @@ type db struct {
 	busyMs   int64
 
 	manualCkpt bool
+
+	maxValueBytes int64
+	maxSQLBytes   int64
 
 	// gate is the write queue shared by the database's connections: a
 	// connection sends to it before its first write and receives from it when
@@ -162,9 +173,9 @@ func (s *firstRowSink) Row(r []engine.Value) error {
 
 // Connect opens a new handle on the database file and applies the busy
 // timeout and max_page_count to it; the sqlite profile also sets
-// synchronous=NORMAL. Each setting is per connection in SQLite. In the turso
-// profile, handles on the same path share one database instance inside the
-// engine library.
+// synchronous=NORMAL and the value and SQL length limits. Each setting is per
+// connection in SQLite. In the turso profile, handles on the same path share
+// one database instance inside the engine library.
 func (d *db) Connect() (engine.Conn, error) {
 	var h uintptr
 	rc := d.lib.open(d.path, &h, openReadWrite|openCreate, 0)
@@ -176,6 +187,16 @@ func (d *db) Connect() (engine.Conn, error) {
 		return nil, err
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
+	if d.lib.profile == ProfileSQLite {
+		for _, l := range []struct {
+			id int32
+			v  int64
+		}{{limitLength, d.maxValueBytes}, {limitSQLLength, d.maxSQLBytes}} {
+			if l.v > 0 {
+				d.lib.limit(h, l.id, int32(min(l.v, math.MaxInt32)))
+			}
+		}
+	}
 	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs}
 	var pragmas []string
 	if d.lib.profile == ProfileSQLite {
@@ -904,10 +925,14 @@ func mapError(rc int32, msg string) error {
 			e.ExtendedCode = constraintKinds[strings.ToUpper(m[1])]
 		}
 		return e
+	case rcNoMem:
+		return &engine.Error{Code: "SQLITE_NOMEM", Message: orDefault("out of memory")}
 	case rcReadOnly:
 		return &engine.Error{Code: "SQLITE_READONLY", Message: orDefault("database is readonly")}
 	case rcFull:
 		return &engine.Error{Code: "SQLITE_FULL", Message: orDefault("database is full")}
+	case rcTooBig:
+		return &engine.Error{Code: "SQLITE_TOOBIG", Message: orDefault("string or blob too big")}
 	case rcNotADB:
 		return &engine.Error{Code: "SQLITE_NOTADB", Message: orDefault("not a database")}
 	case rcCorrupt:

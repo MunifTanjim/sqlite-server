@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
 )
 
 func TestTruncateMessage(t *testing.T) {
@@ -24,5 +26,13 @@ func TestTruncateMessage(t *testing.T) {
 	over := truncateMessage(strings.Repeat("a", maxErrorBytes+1))
 	if over != strings.Repeat("a", maxErrorBytes)+truncatedMarker {
 		t.Fatalf("4097-byte message: len %d", len(over))
+	}
+}
+
+func TestMapErrorCodes(t *testing.T) {
+	for rc, want := range map[int32]string{7: "SQLITE_NOMEM", 18: "SQLITE_TOOBIG"} {
+		if got := mapError(rc, "").(*engine.Error).Code; got != want {
+			t.Errorf("mapError(%d) code = %q, want %q", rc, got, want)
+		}
 	}
 }

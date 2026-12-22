@@ -93,6 +93,11 @@ type OpenOptions struct {
 	// (wal_autocheckpoint=0) and caps the WAL file left after a manual
 	// checkpoint (journal_size_limit=64 MiB). The caller checkpoints.
 	ManualCheckpoint bool
+	// MaxValueBytes and MaxSQLBytes cap the length of a string or blob value
+	// and of an SQL statement on every connection; 0 keeps the engine default.
+	// The turso profile ignores them.
+	MaxValueBytes int64
+	MaxSQLBytes   int64
 }
 
 type Engine interface {

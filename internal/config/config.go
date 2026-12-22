@@ -48,6 +48,11 @@ type Config struct {
 	EngineLib string
 	// StatementTimeout interrupts a statement that runs longer.
 	StatementTimeout time.Duration
+	// MaxValueBytes caps the length of a string or blob value in the engine.
+	MaxValueBytes int64
+	// EngineHeapLimit is the engine library's hard heap limit in bytes; 0
+	// disables it.
+	EngineHeapLimit int64
 	// UsageSink selects where usage records are published: "none", "stdout",
 	// "file:<path>" or "webhook:<url>".
 	UsageSink string
@@ -84,6 +89,7 @@ const (
 	DefaultHTTPIdleTimeout            = 120 * time.Second
 	DefaultEngine                     = "sqlite"
 	DefaultStatementTimeout           = 30 * time.Second
+	DefaultMaxValueBytes              = 32 << 20
 	DefaultUsageSink                  = "none"
 	DefaultUsageFlushInterval         = 30 * time.Second
 	DefaultStorageSampleInterval      = 5 * time.Minute
@@ -124,6 +130,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		HTTPIdleTimeout:  DefaultHTTPIdleTimeout,
 		Engine:           DefaultEngine,
 		StatementTimeout: DefaultStatementTimeout,
+		MaxValueBytes:    DefaultMaxValueBytes,
 
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
@@ -159,6 +166,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
 	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the engine library (default lib/<os>_<arch>/ for the engine)")
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
+	fs.Int64Var(&c.MaxValueBytes, "max-value-bytes", c.MaxValueBytes, "maximum size of a string or blob value (sqlite engine)")
+	fs.Int64Var(&c.EngineHeapLimit, "engine-heap-limit", c.EngineHeapLimit, "hard heap limit of the engine library in bytes; 0 disables it (sqlite engine)")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
@@ -243,12 +252,16 @@ func (c Config) validateLimits() error {
 		{"max-streams", int64(c.MaxStreams)},
 		{"max-stored-sql-per-stream", int64(c.MaxStoredSQLPerStream)},
 		{"max-stored-sql-bytes-per-stream", int64(c.MaxStoredSQLBytesPerStream)},
+		{"max-value-bytes", c.MaxValueBytes},
 		{"max-open", int64(c.MaxOpen)},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
 	} {
 		if n.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)
 		}
+	}
+	if c.EngineHeapLimit < 0 {
+		return fmt.Errorf("config: engine-heap-limit must not be negative, got %d", c.EngineHeapLimit)
 	}
 	return nil
 }

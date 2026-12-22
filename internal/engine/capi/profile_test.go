@@ -121,3 +121,28 @@ func TestRowCountsFollowD1Rules(t *testing.T) {
 		}
 	}
 }
+
+// TestTursoIgnoresSQLiteOnlyOptions checks that options backed by functions
+// the turso library stubs out are not called there: a stub call aborts the
+// process.
+func TestTursoIgnoresSQLiteOnlyOptions(t *testing.T) {
+	lib, err := capi.Load(enginetest.LibPath(t, "turso"), capi.ProfileTurso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib.SetHardHeapLimit(1 << 30)
+	db, err := capi.New(lib).Open(filepath.Join(t.TempDir(), "d.db"), engine.OpenOptions{
+		MaxValueBytes: 32 << 20,
+		MaxSQLBytes:   10 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	mustExec(t, c, "SELECT 1")
+}

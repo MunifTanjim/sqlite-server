@@ -151,3 +151,12 @@ func TestMaxOpenFlagBoundsOpenDatabases(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxValueBytesReachesEngine(t *testing.T) {
+	f := newFixtureWith(t, func(c *config.Config) { c.MaxValueBytes = 1 << 20 })
+	f.createDB("abc")
+	code, rec := f.sql("abc", "SELECT length(randomblob(2000000))")
+	if code != 200 || !strings.Contains(rec.Body.String(), `"code":"SQLITE_TOOBIG"`) {
+		t.Fatalf("status %d: %s", code, rec.Body)
+	}
+}

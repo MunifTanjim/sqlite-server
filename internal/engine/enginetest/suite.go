@@ -468,6 +468,30 @@ func Run(t *testing.T, e engine.Engine) {
 		wantCode(t, last, "SQLITE_FULL", "")
 	})
 
+	t.Run("LengthLimits", func(t *testing.T) {
+		if strings.Contains(t.Name(), "turso") {
+			t.Skip("turso profile: sqlite3_limit is a stub")
+		}
+		db, _ := open(t, e, engine.OpenOptions{MaxValueBytes: 32 << 20, MaxSQLBytes: 10 << 20})
+		c := connect(t, db)
+		for _, sql := range []string{
+			"SELECT length(randomblob(33554433))",
+			"SELECT length(printf('%.*c', 34603008, 'x'))",
+		} {
+			_, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, WantRows: true}, &collector{})
+			wantCode(t, err, "SQLITE_TOOBIG", "")
+		}
+		if got := query(t, c, "SELECT length(randomblob(16777216))").rows; len(got) != 1 || got[0][0].Int != 16777216 {
+			t.Fatalf("16 MiB blob: rows = %+v", got)
+		}
+		sql := "SELECT length('" + strings.Repeat("x", 9<<20) + "')"
+		if got := query(t, c, sql).rows; len(got) != 1 || got[0][0].Int != 9437184 {
+			t.Fatalf("9 MiB literal: rows = %+v", got)
+		}
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT length('" + strings.Repeat("x", 11<<20) + "')", WantRows: true}, &collector{})
+		wantCode(t, err, "SQLITE_TOOBIG", "")
+	})
+
 	t.Run("SequenceInserts", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)

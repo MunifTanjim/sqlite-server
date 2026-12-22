@@ -51,7 +51,11 @@ type Lib struct {
 	dbReleaseMemory func(db uintptr) int32
 	// txnState is nil in the turso profile, whose library does not export
 	// sqlite3_txn_state.
-	txnState         func(db, schema uintptr) int32
+	txnState func(db, schema uintptr) int32
+	// limit and hardHeapLimit are nil in the turso profile: its library
+	// stubs these functions, and calling a stub aborts the process.
+	limit            func(db uintptr, id, v int32) int32
+	hardHeapLimit    func(n int64) int64
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
 	errmsg           func(db uintptr) uintptr
@@ -203,6 +207,14 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 			return nil, fmt.Errorf("%s: missing symbol sqlite3_txn_state: %w", path, err)
 		}
 		purego.RegisterLibFunc(&l.txnState, h, "sqlite3_txn_state")
+		if _, err := purego.Dlsym(h, "sqlite3_limit"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_limit: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.limit, h, "sqlite3_limit")
+		if _, err := purego.Dlsym(h, "sqlite3_hard_heap_limit64"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_hard_heap_limit64: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.hardHeapLimit, h, "sqlite3_hard_heap_limit64")
 		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
 			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
 		}
@@ -279,4 +291,13 @@ func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
 		}
 	}
 	return l.stmtStatus(st, stmtStatusRowsRead, 0), l.stmtStatus(st, stmtStatusRowsWritten, 0), nil
+}
+
+// SetHardHeapLimit sets the process-wide hard heap limit of the engine
+// library to n bytes. It does nothing in the turso profile.
+func (l *Lib) SetHardHeapLimit(n int64) {
+	if l.profile != ProfileSQLite {
+		return
+	}
+	l.hardHeapLimit(n)
 }

@@ -81,6 +81,15 @@ and checks that the library links only system libraries. It needs `cc`,
   and fails with code `SQLITE_INTERRUPT` and message
   `statement timed out after 30s`. It applies to each execute, batch step,
   cursor step and to a whole sequence.
+- `--max-value-bytes BYTES` (default `33554432`, env
+  `SQLITE_SERVER_MAX_VALUE_BYTES`): the largest string or blob value a
+  statement can store or compute. With the default, a value over 32 MiB fails
+  with code `SQLITE_TOOBIG`. SQL text is capped at `--max-request-bytes` in the
+  same way.
+- `--engine-heap-limit BYTES` (default `0`, off; env
+  `SQLITE_SERVER_ENGINE_HEAP_LIMIT`): a hard limit on the memory the engine
+  library allocates, across all databases. An allocation over it fails, and
+  so does the statement that made it, usually with code `SQLITE_NOMEM`.
 - `--max-stored-sql-per-stream N` (default `1000`, env
   `SQLITE_SERVER_MAX_STORED_SQL_PER_STREAM`): the most statements a stream can
   hold with `store_sql`. Beyond it `store_sql` fails with `PROTOCOL_ERROR`
@@ -97,6 +106,15 @@ and checks that the library links only system libraries. It needs `cc`,
 - `--idle-timeout DURATION` (default `1m`, env `SQLITE_SERVER_IDLE_TIMEOUT`):
   how long a database with no activity stays open before it is closed. Closing
   frees its memory and file descriptors; the next request reopens it.
+
+## Engine profile differences
+
+These protections apply only to the sqlite engine. With `--engine turso`:
+
+- There is no value or SQL length limit: `--max-value-bytes` is ignored and
+  SQL text is not capped at `--max-request-bytes` by the engine.
+- There is no heap backstop: `--engine-heap-limit` is ignored, with a warning
+  at startup.
 
 ## Usage metering and quotas
 

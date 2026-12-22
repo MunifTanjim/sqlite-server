@@ -36,6 +36,9 @@ func TestDefaults(t *testing.T) {
 	if c.UsageSink != "none" || c.UsageWebhookToken != "" || c.UsageFlushInterval != 30*time.Second || c.StorageSampleInterval != 5*time.Minute {
 		t.Fatalf("unexpected metering defaults: %+v", c)
 	}
+	if c.MaxValueBytes != 32<<20 || c.EngineHeapLimit != 0 {
+		t.Fatalf("MaxValueBytes = %d, EngineHeapLimit = %d", c.MaxValueBytes, c.EngineHeapLimit)
+	}
 	if c.BackupUploadConcurrency != 64 || c.MaxOpen != 10000 {
 		t.Fatalf("BackupUploadConcurrency = %d, MaxOpen = %d", c.BackupUploadConcurrency, c.MaxOpen)
 	}
@@ -122,7 +125,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	}
 	for _, flag := range []string{
 		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
-		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream",
+		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream", "--max-value-bytes",
 	} {
 		for _, v := range []string{"0", "-1"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -223,5 +226,19 @@ func TestOpenLimitEnv(t *testing.T) {
 	}
 	if c.MaxOpen != 7 || c.BackupUploadConcurrency != 7 {
 		t.Fatalf("MaxOpen = %d, BackupUploadConcurrency = %d, want 7", c.MaxOpen, c.BackupUploadConcurrency)
+	}
+}
+
+func TestEngineMemoryLimits(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok, "--max-value-bytes", "1024"},
+		envOf(map[string]string{"SQLITE_SERVER_ENGINE_HEAP_LIMIT": "1073741824"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxValueBytes != 1024 || c.EngineHeapLimit != 1<<30 {
+		t.Fatalf("MaxValueBytes = %d, EngineHeapLimit = %d", c.MaxValueBytes, c.EngineHeapLimit)
+	}
+	if _, err := Load([]string{"--admin-token", tok, "--engine-heap-limit", "-1"}, envOf(nil)); err == nil {
+		t.Fatal("--engine-heap-limit -1 accepted")
 	}
 }
