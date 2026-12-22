@@ -834,33 +834,97 @@ func Run(t *testing.T, e engine.Engine) {
 		t.Cleanup(func() { _ = db2.Close() })
 		g := connect(t, db)
 		a := connect(t, db)
+		p := connect(t, db)
 		x := connect(t, db2)
 		exec(t, g, "CREATE TABLE t (v)")
+		exec(t, p, "CREATE TEMP TABLE p (v)")
 		exec(t, x, "BEGIN IMMEDIATE")
-		// A write that fails busy inside a transaction leaves g holding the
-		// gate without SQLite's write lock.
-		g.SetBusyTimeout(time.Millisecond)
-		exec(t, g, "BEGIN")
-		_, err = g.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
-		wantCode(t, err, "SQLITE_BUSY", "")
-		if g.IsAutocommit() {
-			t.Fatal("busy insert ended the transaction")
-		}
+		// g's insert holds the gate while it waits for x's write lock, until
+		// it fails busy at held.
 		const held = 250 * time.Millisecond
+		g.SetBusyTimeout(held)
 		start := time.Now()
+		gDone := make(chan error, 1)
 		go func() {
-			time.Sleep(held)
-			_, _ = g.Execute(context.Background(), engine.Stmt{SQL: "ROLLBACK"}, nil)
+			_, err := g.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+			gDone <- err
 		}()
+		// A write to a temp table takes the gate but not x's write lock, so it
+		// fails busy only once g holds the gate.
+		p.SetBusyTimeout(time.Millisecond)
+		for {
+			_, err := p.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO temp.p VALUES (1)"}, nil)
+			if err != nil {
+				wantCode(t, err, "SQLITE_BUSY", "")
+				break
+			}
+			if time.Since(start) > held/2 {
+				t.Fatal("g did not take the gate")
+			}
+			time.Sleep(time.Millisecond)
+		}
 		_, err = a.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (2)"}, nil)
 		d := time.Since(start)
 		wantCode(t, err, "SQLITE_BUSY", "")
+		wantCode(t, <-gDone, "SQLITE_BUSY", "")
 		if d < held {
 			t.Errorf("busy after %v, before the gate was released at %v", d, held)
 		}
 		if d >= 500*time.Millisecond {
 			t.Errorf("busy after %v, want under the 300ms busy timeout + 200ms", d)
 		}
+	})
+
+	t.Run("WriteGateReleasedWithoutWriteLock", func(t *testing.T) {
+		if strings.Contains(t.Name(), "turso") {
+			t.Skip("turso profile: no sqlite3_txn_state; the gate is released only at autocommit")
+		}
+		db, path := open(t, e, engine.OpenOptions{BusyTimeout: 200 * time.Millisecond})
+		db2, err := e.Open(path, engine.OpenOptions{BusyTimeout: 200 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		a := connect(t, db)
+		b := connect(t, db)
+		x := connect(t, db2)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, x, "BEGIN IMMEDIATE")
+		exec(t, a, "BEGIN")
+		_, err = a.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if a.IsAutocommit() {
+			t.Fatal("busy insert ended the transaction")
+		}
+		exec(t, x, "COMMIT")
+		start := time.Now()
+		exec(t, b, "INSERT INTO t VALUES (2)")
+		if d := time.Since(start); d >= 150*time.Millisecond {
+			t.Errorf("insert took %v while a held no write lock", d)
+		}
+		exec(t, a, "INSERT INTO t VALUES (3)")
+		start = time.Now()
+		_, err = b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (4)"}, nil)
+		d := time.Since(start)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		if d < 150*time.Millisecond {
+			t.Errorf("busy after %v, want the 200ms busy timeout to apply", d)
+		}
+		exec(t, a, "COMMIT")
+		exec(t, b, "INSERT INTO t VALUES (4)")
+	})
+
+	t.Run("WriteGateHeldUntilCommit", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 200 * time.Millisecond})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "BEGIN")
+		exec(t, a, "INSERT INTO t VALUES (1)")
+		_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (2)"}, nil)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		exec(t, a, "COMMIT")
+		exec(t, b, "INSERT INTO t VALUES (2)")
 	})
 
 	t.Run("SetBusyTimeout", func(t *testing.T) {

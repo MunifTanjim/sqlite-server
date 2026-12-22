@@ -48,7 +48,10 @@ type Lib struct {
 	setLastInsertRowid func(db uintptr, id int64)
 	// dbReleaseMemory is nil in the turso profile, whose library does not
 	// export sqlite3_db_release_memory.
-	dbReleaseMemory  func(db uintptr) int32
+	dbReleaseMemory func(db uintptr) int32
+	// txnState is nil in the turso profile, whose library does not export
+	// sqlite3_txn_state.
+	txnState         func(db, schema uintptr) int32
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
 	errmsg           func(db uintptr) string
@@ -196,6 +199,10 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 			return nil, fmt.Errorf("%s: missing symbol sqlite3_db_release_memory: %w", path, err)
 		}
 		purego.RegisterLibFunc(&l.dbReleaseMemory, h, "sqlite3_db_release_memory")
+		if _, err := purego.Dlsym(h, "sqlite3_txn_state"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_txn_state: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.txnState, h, "sqlite3_txn_state")
 		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
 			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
 		}

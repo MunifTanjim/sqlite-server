@@ -813,3 +813,106 @@ func TestSequenceCannotSetWritableSchema(t *testing.T) {
 		t.Fatalf("writable_schema = %s, want 0", v)
 	}
 }
+
+// newSharedStreams opens a read-only and a read-write stream on one database
+// with table t.
+func newSharedStreams(t *testing.T, ro, rw StreamOptions) (*Stream, *Stream) {
+	t.Helper()
+	db, err := enginetest.Engine(t).Open(filepath.Join(t.TempDir(), "data.db"), engine.OpenOptions{BusyTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	open := func(o StreamOptions) *Stream {
+		conn, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewStream(conn, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	w := open(rw)
+	mustOK(t, w.Handle(context.Background(), execReq("CREATE TABLE t(x)")))
+	return open(ro), w
+}
+
+func wantFastInsert(t *testing.T, w *Stream) {
+	t.Helper()
+	start := time.Now()
+	mustOK(t, w.Handle(context.Background(), execReq("INSERT INTO t VALUES (2)")))
+	if d := time.Since(start); d >= 500*time.Millisecond {
+		t.Fatalf("insert took %v", d)
+	}
+}
+
+func TestReadOnlyFailedWriteDoesNotBlockWriters(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, r.Handle(ctx, execReq("BEGIN")))
+	res := r.Handle(ctx, execReq("INSERT INTO t VALUES (1)"))
+	wantErrCode(t, res, "SQLITE_READONLY")
+	if res.Error.Message != "attempt to write a readonly database" {
+		t.Fatalf("message = %q", res.Error.Message)
+	}
+	if r.conn.IsAutocommit() {
+		t.Fatal("read-only transaction ended")
+	}
+	wantFastInsert(t, w)
+}
+
+func TestReadOnlyBeginImmediateRefused(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	wantErrCode(t, r.Handle(ctx, execReq("BEGIN IMMEDIATE")), "BLOCKED")
+	wantErrCode(t, r.Handle(ctx, execReq("BEGIN EXCLUSIVE")), "BLOCKED")
+	wantFastInsert(t, w)
+}
+
+func TestReadOnlyTransactionStillWorks(t *testing.T) {
+	r, _ := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, r.Handle(ctx, execReq("BEGIN")))
+	if count(t, r, "SELECT count(*) FROM t") != "0" {
+		t.Fatal("unexpected rows")
+	}
+	mustOK(t, r.Handle(ctx, execReq("COMMIT")))
+
+	br := mustOK(t, r.Handle(ctx, batchReq(step("BEGIN", nil), step("SELECT count(*) FROM t", okC(0)), step("COMMIT", okC(1))))).Result.(BatchResult)
+	for i := range br.StepResults {
+		if br.StepErrors[i] != nil || br.StepResults[i] == nil {
+			t.Fatalf("step %d: %+v", i, br.StepErrors[i])
+		}
+	}
+
+	mustOK(t, r.Handle(ctx, StreamRequest{Type: "sequence", SQL: sp("BEGIN; SELECT count(*) FROM t; COMMIT")}))
+	if !r.conn.IsAutocommit() {
+		t.Fatal("transaction left open")
+	}
+}
+
+func TestReadOnlySequenceWriteIsReadonly(t *testing.T) {
+	r, _ := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	wantErrCode(t, r.Handle(context.Background(), StreamRequest{Type: "sequence", SQL: sp("SELECT 1; INSERT INTO t VALUES (1)")}), "SQLITE_READONLY")
+}
+
+// A read-only stream refuses a write before it waits for the write gate, so a
+// writer holding the gate does not delay the error.
+func TestReadOnlyWriteDoesNotWaitForWriter(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, w.Handle(ctx, execReq("BEGIN IMMEDIATE")))
+	for _, req := range []StreamRequest{
+		execReq("INSERT INTO t VALUES (1)"),
+		{Type: "sequence", SQL: sp("SELECT 1; INSERT INTO t VALUES (1)")},
+	} {
+		start := time.Now()
+		wantErrCode(t, r.Handle(ctx, req), "SQLITE_READONLY")
+		if d := time.Since(start); d >= 500*time.Millisecond {
+			t.Fatalf("%s: error after %v", req.Type, d)
+		}
+	}
+}

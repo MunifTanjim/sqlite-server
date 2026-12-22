@@ -112,10 +112,23 @@ var errQuotaGate = errors.New("hrana: quota gate")
 
 func quotaError(msg string) *Error { return &Error{Code: "QUOTA_EXCEEDED", Message: msg} }
 
-func toError(err error) *Error {
-	if errors.Is(err, engine.ErrWriteRejected) {
-		return quotaError(writeQuotaMessage)
+// writeRejected is the error for engine.ErrWriteRejected. A read-only stream
+// rejects every write, so there it is not a quota error.
+func (s *Stream) writeRejected() *Error {
+	if s.opts.ReadOnly {
+		return &Error{Code: "SQLITE_READONLY", Message: "attempt to write a readonly database"}
 	}
+	return quotaError(writeQuotaMessage)
+}
+
+func (s *Stream) toError(err error) *Error {
+	if errors.Is(err, engine.ErrWriteRejected) {
+		return s.writeRejected()
+	}
+	return toError(err)
+}
+
+func toError(err error) *Error {
 	var ee *engine.Error
 	if errors.As(err, &ee) {
 		return &Error{Message: ee.Message, Code: ee.Code, ExtendedCode: ee.ExtendedCode}
@@ -128,7 +141,7 @@ func toError(err error) *Error {
 // while the parent was still live, it becomes the in-band timeout error.
 func (s *Stream) stmtContext(ctx context.Context) (context.Context, context.CancelFunc, func(error) *Error) {
 	if s.opts.StatementTimeout <= 0 {
-		return ctx, func() {}, toError
+		return ctx, func() {}, s.toError
 	}
 	sctx, cancel := context.WithTimeout(ctx, s.opts.StatementTimeout)
 	convert := func(err error) *Error {
@@ -138,7 +151,7 @@ func (s *Stream) stmtContext(ctx context.Context) (context.Context, context.Canc
 				Message: fmt.Sprintf("statement timed out after %s", s.opts.StatementTimeout),
 			}
 		}
-		return toError(err)
+		return s.toError(err)
 	}
 	return sctx, cancel, convert
 }
@@ -230,7 +243,7 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 				gateErr = herr
 				return false, errQuotaGate
 			}
-			return reject, nil
+			return reject || s.opts.ReadOnly, nil
 		})
 		if res.RowsRead > 0 || res.RowsWritten > 0 {
 			s.record(res)
@@ -327,7 +340,10 @@ func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
 	if herr != nil {
 		return engine.Stmt{}, herr
 	}
-	es.RejectWrites = reject
+	// A read-only stream rejects writes before they run: a write that takes
+	// the write gate and then fails on query_only inside a transaction would
+	// hold the gate on the turso profile until the transaction ends.
+	es.RejectWrites = reject || s.opts.ReadOnly
 	s.noteChanges(sql)
 	return es, nil
 }

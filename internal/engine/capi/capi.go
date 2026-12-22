@@ -34,6 +34,9 @@ const (
 	rcRow        = 100
 	rcDone       = 101
 
+	// sqlite3_txn_state result for a write transaction.
+	txnWrite = 2
+
 	// sqlite3_stmt_status counters.
 	stmtStatusRowsRead    = 1025
 	stmtStatusRowsWritten = 1026
@@ -104,7 +107,8 @@ type db struct {
 
 	// gate is the write queue shared by the database's connections: a
 	// connection sends to it before its first write and receives from it when
-	// it is back in autocommit. Blocked senders are served in FIFO order.
+	// it no longer holds a write transaction (in the turso profile, when it is
+	// back in autocommit). Blocked senders are served in FIFO order.
 	gate chan struct{}
 
 	mu     sync.Mutex
@@ -298,13 +302,25 @@ func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
 }
 
 // afterStatement restores the busy timeout and releases the gate if the
-// connection is back in autocommit.
+// connection holds no write transaction. A write that failed inside a
+// transaction, for example on SQLITE_BUSY or query_only, leaves the
+// transaction open without SQLite's write lock. The turso library has no
+// sqlite3_txn_state, so there the gate is kept until autocommit.
 func (c *conn) afterStatement() {
 	if c.shortBusy {
 		c.lib.busyTimeout(c.h, int32(c.busyMs))
 		c.shortBusy = false
 	}
-	if c.holding && c.lib.getAutocommit(c.h) != 0 {
+	if !c.holding {
+		return
+	}
+	if c.lib.profile == ProfileSQLite {
+		if c.lib.txnState(c.h, 0) != txnWrite {
+			c.releaseGate()
+		}
+		return
+	}
+	if c.lib.getAutocommit(c.h) != 0 {
 		c.releaseGate()
 	}
 }
