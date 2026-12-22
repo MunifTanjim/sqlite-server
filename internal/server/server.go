@@ -558,6 +558,9 @@ func (s *Server) closeResources() error {
 	return s.closeErr
 }
 
+// earlyUsageFlushMax caps the time the pre-sync usage flush may spend publishing.
+const earlyUsageFlushMax = 2 * time.Second
+
 func (s *Server) doCloseResources() error {
 	s.registry.Close()
 	if s.bgCancel != nil {
@@ -568,6 +571,17 @@ func (s *Server) doCloseResources() error {
 	deadline := time.Now().Add(s.cfg.ShutdownTimeout)
 	if ns := s.shutdownDeadline.Load(); ns != 0 {
 		deadline = time.Unix(0, ns)
+	}
+	// Commit usage before the final syncs, which can hold the meta writer for
+	// a long time. One attempt: the store commit has its own timeout, and the
+	// sink publish gets at most half of the remaining shutdown time so a slow
+	// sink cannot use up the budget of the final syncs. Losing a few seconds
+	// of usage is acceptable, so a failure is a warning.
+	pctx, pcancel := context.WithTimeout(context.Background(), min(time.Until(deadline)/2, earlyUsageFlushMax))
+	err := s.meter.Flush(pctx)
+	pcancel()
+	if err != nil {
+		slog.Warn("server: flush usage before final syncs", "err", err)
 	}
 	if s.backups != nil {
 		s.backups.SetDeadline(deadline)
@@ -592,7 +606,7 @@ func (s *Server) doCloseResources() error {
 		errs = append(errs, fmt.Errorf("server: flush storage samples: %w", err))
 	}
 	if err := s.meter.Close(fctx); err != nil {
-		errs = append(errs, fmt.Errorf("server: flush usage: %w", err))
+		slog.Warn("server: flush usage at shutdown", "err", err)
 	}
 	if s.sinkCloser != nil {
 		if err := s.sinkCloser.Close(); err != nil {
