@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -710,6 +712,48 @@ func TestManifestWriteIsBounded(t *testing.T) {
 		want(t, rec, 201)
 	case <-time.After(time.Second):
 		t.Fatal("create did not return within 1s on blocked storage")
+	}
+}
+
+// failingPutStore fails every Put while fail is set.
+type failingPutStore struct {
+	backup.Store
+	fail *atomic.Bool
+}
+
+func (s failingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if s.fail.Load() {
+		return errors.New("injected put failure")
+	}
+	return s.Store.Put(ctx, key, r)
+}
+
+func TestAdminManifestFailureLeavesFlag(t *testing.T) {
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	var fail atomic.Bool
+	fail.Store(true)
+	var svc *backup.Service
+	f := newFixWith(t, func(d *Deps) {
+		svc = backup.NewService(backup.Options{Store: failingPutStore{st, &fail}, Meta: d.Store})
+		d.Backups = svc
+	})
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	ctx := context.Background()
+	if p, err := f.store.ListManifestPending(ctx); err != nil || !reflect.DeepEqual(p, []string{"abc"}) {
+		t.Fatalf("pending %v, %v; want [abc]", p, err)
+	}
+
+	fail.Store(false)
+	if err := svc.WriteManifestOf(ctx, "abc"); err != nil {
+		t.Fatal(err)
+	}
+	manifest(t, st, "abc")
+	if p, err := f.store.ListManifestPending(ctx); err != nil || len(p) != 0 {
+		t.Fatalf("pending %v, %v; want none", p, err)
 	}
 }
 

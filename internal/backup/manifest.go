@@ -67,13 +67,6 @@ func writeManifest(ctx context.Context, st Store, m Manifest) error {
 	return st.Put(ctx, ManifestKey(m.ID), bytes.NewReader(b))
 }
 
-// WriteManifest stores m as the manifest of m.ID, within manifestTimeout.
-func (s *Service) WriteManifest(ctx context.Context, m Manifest) error {
-	ctx, cancel := context.WithTimeout(ctx, manifestTimeout)
-	defer cancel()
-	return writeManifest(ctx, s.o.Store, m)
-}
-
 // writeManifestOf writes the manifest of the current meta row of id. It
 // returns the zero time, with nothing written, when the row does not exist
 // or is purged; otherwise it returns the updated_at of the row it wrote.
@@ -120,14 +113,31 @@ func putManifest(ctx context.Context, st Store, m Manifest) error {
 	return writeManifest(ctx, st, m)
 }
 
-// writeManifestAndClear writes the manifest of id and, on success, clears
-// its pending flag.
-func writeManifestAndClear(ctx context.Context, st Store, ms *meta.Store, id string) error {
-	written, err := writeManifestOf(ctx, st, ms, id)
+// WriteManifestOf writes the manifest of the current meta row of id and
+// clears its pending flag for the version written. It holds the id lock
+// throughout, so writes for one id cannot land out of order and cannot
+// follow Purge. The wait for the lock is bounded by manifestTimeout. It uploads nothing when the flag is not set, or when the
+// row does not exist or is purged.
+func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
+	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
+	unlock, err := s.locks.lock(lctx, id)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("wait for manifest lock: %w", err)
+	}
+	defer unlock()
+	pending, err := s.o.Meta.ManifestPending(ctx, id)
+	if err != nil {
+		return fmt.Errorf("read manifest pending: %w", err)
+	}
+	if !pending {
+		return nil
+	}
+	written, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
 	if err != nil {
 		return err
 	}
-	if err := ms.ClearManifestPending(ctx, id, written); err != nil {
+	if err := s.o.Meta.ClearManifestPending(ctx, id, written); err != nil {
 		return fmt.Errorf("clear manifest pending: %w", err)
 	}
 	return nil
@@ -163,7 +173,7 @@ func (s *Service) sweepManifests(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := writeManifestAndClear(ctx, s.o.Store, s.o.Meta, id); err != nil {
+		if err := s.WriteManifestOf(ctx, id); err != nil {
 			failed++
 			if firstErr == nil {
 				firstErr = err
@@ -207,6 +217,8 @@ func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {
 
 // Purge deletes the backup of id, including its manifest, and its backup
 // state. It refuses to run while a replicator for id is active.
+// It holds the id lock, so a manifest write queued behind it finds no
+// pending flag and uploads nothing.
 func (s *Service) Purge(ctx context.Context, id string) error {
 	if !meta.ValidID(id) {
 		return meta.ErrInvalidID
@@ -217,6 +229,11 @@ func (s *Service) Purge(ctx context.Context, id string) error {
 	if active {
 		return fmt.Errorf("backup: cannot purge %s while it is replicating", id)
 	}
+	unlock, err := s.locks.lock(ctx, id)
+	if err != nil {
+		return fmt.Errorf("backup: purge %s: %w", id, err)
+	}
+	defer unlock()
 	if err := s.o.Store.DeletePrefix(ctx, DBRoot(id)+"/"); err != nil {
 		return fmt.Errorf("backup: purge %s: %w", id, err)
 	}

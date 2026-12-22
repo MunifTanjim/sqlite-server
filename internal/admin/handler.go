@@ -162,7 +162,7 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: created, UpdatedAt: created, MaxSizeBytes: max}
 	switch err := h.d.Store.CreateDatabase(r.Context(), db); {
 	case err == nil:
-		h.writeManifest(r, db)
+		h.writeManifest(r, id)
 		writeJSON(w, http.StatusCreated, toJSON(db))
 	case errors.Is(err, meta.ErrInvalidID):
 		writeErr(w, http.StatusBadRequest, "invalid database id")
@@ -206,10 +206,6 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	now := h.d.Now()
 	err := h.d.Store.DeleteDatabase(r.Context(), id, now)
-	var d meta.Database
-	if err == nil {
-		d, err = h.d.Store.GetDatabaseIncludingDeleted(r.Context(), id)
-	}
 	switch {
 	case err == nil:
 	case errors.Is(err, meta.ErrNotFound):
@@ -219,7 +215,7 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, r, err)
 		return
 	}
-	h.writeManifest(r, d)
+	h.writeManifest(r, id)
 	h.d.Registry.CloseDB(id)
 	if err := h.d.Manager.Remove(id); err != nil {
 		internalErr(w, r, err)
@@ -228,14 +224,15 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// writeManifest stores the manifest of d when backups are enabled. A failure
-// is logged and does not fail the request.
-func (h *handler) writeManifest(r *http.Request, d meta.Database) {
+// writeManifest stores the manifest of the current row of id when backups
+// are enabled. A failure is logged and does not fail the request; the
+// pending flag stays set for the sweeper.
+func (h *handler) writeManifest(r *http.Request, id string) {
 	if h.d.Backups == nil {
 		return
 	}
-	if err := h.d.Backups.WriteManifest(r.Context(), backup.ManifestOf(d)); err != nil {
-		slog.Error("admin: write manifest", "db", d.ID, "err", err)
+	if err := h.d.Backups.WriteManifestOf(r.Context(), id); err != nil {
+		slog.Error("admin: write manifest", "db", id, "err", err)
 	}
 }
 
@@ -255,7 +252,7 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case err == nil:
-		h.writeManifest(r, d)
+		h.writeManifest(r, id)
 		writeJSON(w, http.StatusOK, toJSON(d))
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "database not found")
@@ -392,7 +389,7 @@ func (h *handler) updateDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.d.Meter.Invalidate(id)
-	h.writeManifest(r, d)
+	h.writeManifest(r, id)
 	if req.MaxSizeBytes != nil && *req.MaxSizeBytes != old.MaxSizeBytes {
 		if err := h.d.Manager.Remove(id); err != nil {
 			slog.Error("admin: close database after size change", "db", id, "err", err)

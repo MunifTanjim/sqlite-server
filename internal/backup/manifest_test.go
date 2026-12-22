@@ -19,7 +19,7 @@ func TestReadManifestsAndPurge(t *testing.T) {
 			d := time.UnixMilli(2000)
 			m.DeletedAt = &d
 		}
-		if err := h.svc.WriteManifest(ctx, m); err != nil {
+		if err := writeManifest(ctx, h.store, m); err != nil {
 			t.Fatal(err)
 		}
 		if err := h.store.Put(ctx, LTXKey(id, 0, 2, 2), strings.NewReader("x")); err != nil {
@@ -99,7 +99,7 @@ func TestReadManifestsSkipsDirsWithoutManifest(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
 	for _, id := range []string{"c", "a"} {
-		if err := h.svc.WriteManifest(ctx, Manifest{ID: id, TenantID: "t", CreatedAt: time.UnixMilli(1000)}); err != nil {
+		if err := writeManifest(ctx, h.store, Manifest{ID: id, TenantID: "t", CreatedAt: time.UnixMilli(1000)}); err != nil {
 			t.Fatal(err)
 		}
 	}

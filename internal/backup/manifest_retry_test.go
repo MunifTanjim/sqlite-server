@@ -252,10 +252,260 @@ func TestChainStartWritesNoManifest(t *testing.T) {
 	db := h.open("a")
 	defer h.close("a", db)
 	waitFor(t, "chain start", func() bool { return h.state("a").Chain == 1 })
+	h.sync("a")
+	time.Sleep(100 * time.Millisecond)
 	if n := ms.puts.Load(); n != 0 {
 		t.Fatalf("manifest puts %d, want 0", n)
 	}
 	if p := h.pending(); len(p) != 0 {
 		t.Fatalf("pending %v", p)
+	}
+}
+
+// pauseManifestPuts blocks manifest Puts until the returned release is called.
+// started receives once, when the first manifest Put begins.
+func pauseManifestPuts(ms *manifestStore) (started <-chan struct{}, release func()) {
+	block := make(chan struct{})
+	ms.block.Store(&block)
+	st := make(chan struct{}, 1)
+	hook := func(key string) {
+		if strings.HasSuffix(key, "/manifest.json") {
+			select {
+			case st <- struct{}{}:
+			default:
+			}
+		}
+	}
+	ms.onPut.Store(&hook)
+	var once sync.Once
+	return st, func() { once.Do(func() { close(block) }) }
+}
+
+func waitDone(t *testing.T, what string, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+		return nil
+	}
+}
+
+func assertBlocked(t *testing.T, what string, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("%s returned (%v) while the id lock is held", what, err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestPurgeWinsOverQueuedWrite(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	if err := h.meta.DeleteDatabase(ctx, "a", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := h.svc.locks.lock(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	purged := make(chan error, 1)
+	go func() { purged <- h.svc.Purge(ctx, "a") }()
+	assertBlocked(t, "Purge", purged)
+	unlock()
+	if err := waitDone(t, "Purge", purged); err != nil {
+		t.Fatal(err)
+	}
+
+	// purged_at is still NULL here, as in server/purge.go before MarkPurged.
+	if err := h.svc.WriteManifestOf(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if h.hasManifest("a") {
+		t.Fatal("manifest written after purge")
+	}
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("manifest puts %d, want 0", n)
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
+func TestOlderUploadCannotLandLast(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	started, release := pauseManifestPuts(ms)
+	defer release()
+
+	first := make(chan error, 1)
+	go func() { first <- h.svc.WriteManifestOf(ctx, "a") }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first manifest put did not start")
+	}
+
+	size := int64(4096)
+	v2, err := h.meta.UpdateLimits(ctx, "a", meta.Limits{MaxSizeBytes: &size}, time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() { second <- h.svc.WriteManifestOf(ctx, "a") }()
+	assertBlocked(t, "second WriteManifestOf", second)
+
+	release()
+	if err := waitDone(t, "first WriteManifestOf", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitDone(t, "second WriteManifestOf", second); err != nil {
+		t.Fatal(err)
+	}
+	if n := ms.puts.Load(); n != 2 {
+		t.Fatalf("manifest puts %d, want 2 (v1, then v2 by the first writer)", n)
+	}
+	mans, err := ReadManifests(ctx, h.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mans) != 1 || !mans[0].UpdatedAt.Equal(v2.UpdatedAt) || mans[0].MaxSizeBytes != 4096 {
+		t.Fatalf("manifests %+v, want updated_at %v", mans, v2.UpdatedAt)
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
+func TestSweepCanceledLeavesFlag(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	createDB(t, h, "a")
+	started, release := pauseManifestPuts(ms)
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { h.svc.sweepManifests(ctx); done <- nil }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("manifest put did not start")
+	}
+	cancel()
+	waitDone(t, "sweep", done)
+	if p := h.pending(); !reflect.DeepEqual(p, []string{"a"}) {
+		t.Fatalf("pending %v, want [a]", p)
+	}
+}
+
+func TestWriteManifestOfSkipsWhenNotPending(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	d, err := h.meta.GetDatabase(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.meta.ClearManifestPending(ctx, "a", d.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.WriteManifestOf(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("manifest puts %d, want 0", n)
+	}
+}
+
+func TestWriteManifestOfSkipsPurgedRow(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	ctx := context.Background()
+	createDB(t, h, "a")
+	now := time.Now()
+	if err := h.meta.DeleteDatabase(ctx, "a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.meta.MarkPurged(ctx, "a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.meta.MarkManifestPending(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.WriteManifestOf(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("manifest puts %d, want 0", n)
+	}
+	if p := h.pending(); len(p) != 0 {
+		t.Fatalf("pending %v", p)
+	}
+}
+
+func TestWriteManifestOfLockWaitBounded(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	createDB(t, h, "a")
+	unlock, err := h.svc.locks.lock(context.Background(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.svc.WriteManifestOf(ctx, "a") }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WriteManifestOf did not return within 1s while the lock was held")
+	}
+	unlock()
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("manifest puts %d, want 0", n)
+	}
+	if p := h.pending(); !reflect.DeepEqual(p, []string{"a"}) {
+		t.Fatalf("pending %v, want [a]", p)
+	}
+	h.svc.locks.mu.Lock()
+	n := len(h.svc.locks.m)
+	h.svc.locks.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d locks left in the map, want 0", n)
+	}
+}
+
+// With no deadline on the caller's ctx, manifestTimeout alone bounds the
+// wait for the id lock.
+func TestWriteManifestOfLockWaitBoundedByOwnTimeout(t *testing.T) {
+	h, ms := newManifestHarness(t)
+	createDB(t, h, "a")
+	defer SetManifestTimeout(50 * time.Millisecond)()
+	unlock, err := h.svc.locks.lock(context.Background(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- h.svc.WriteManifestOf(context.Background(), "a") }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err %v, want deadline exceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WriteManifestOf did not return while the lock was held")
+	}
+	if n := ms.puts.Load(); n != 0 {
+		t.Fatalf("manifest puts %d, want 0", n)
+	}
+	if p := h.pending(); !reflect.DeepEqual(p, []string{"a"}) {
+		t.Fatalf("pending %v, want [a]", p)
 	}
 }

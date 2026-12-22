@@ -211,28 +211,28 @@ func TestRecoverPrefersNewerManifest(t *testing.T) {
 	}
 
 	// Changes after the meta upload reach the bucket only as manifests.
-	writeManifest := func(id string) {
+	writeRowManifest := func(id string) {
 		t.Helper()
 		d, err := h.meta.GetDatabaseIncludingDeleted(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.svc.WriteManifest(ctx, ManifestOf(d)); err != nil {
+		if err := writeManifest(ctx, h.store, ManifestOf(d)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := h.meta.DeleteDatabase(ctx, "a", now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	writeManifest("a")
+	writeRowManifest("a")
 	if _, err := h.meta.UndeleteDatabase(ctx, "b", now.Add(-24*time.Hour), now.Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	writeManifest("b")
+	writeRowManifest("b")
 	if _, err := h.meta.UpdateLimits(ctx, "c", meta.Limits{RowsReadQuota: ptr(int64(77))}, now.Add(-3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	writeManifest("c")
+	writeRowManifest("c")
 
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := Recover(ctx, RecoverOptions{

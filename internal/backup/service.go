@@ -42,6 +42,9 @@ type Service struct {
 	mu       sync.Mutex
 	reps     map[string]*runner
 	deadline time.Time
+
+	// locks serializes manifest writes and Purge per database id.
+	locks idLocks
 }
 
 // runner is a replicator and its sync loop.
