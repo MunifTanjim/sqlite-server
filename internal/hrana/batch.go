@@ -52,29 +52,32 @@ func (s *Stream) execBatch(ctx context.Context, b Batch) BatchResult {
 	for i, step := range b.Steps {
 		ok, err := s.evalCond(step.Condition, i, out.StepResults, out.StepErrors)
 		if err != nil {
-			out.StepErrors[i] = inputError("%v", err)
+			out.StepErrors[i] = s.fitError(inputError("%v", err))
 			continue
 		}
 		if !ok {
 			continue
 		}
 		res, herr := s.execStmt(ctx, step.Stmt)
-		out.StepResults[i], out.StepErrors[i] = res, herr
+		out.StepResults[i], out.StepErrors[i] = res, s.fitError(herr)
 	}
 	return out
 }
 
-// cursorSink streams rows to emit as cursor entries. A row whose estimated
-// encoded size exceeds maxRow is not emitted: the sink drops it and every
-// later row of the statement, which still runs to completion, and Cursor
-// then reports RESPONSE_TOO_LARGE for the step.
+// cursorSink streams rows to emit as cursor entries. Column names are
+// charged to the stream budget and rows are not. When the columns do not
+// fit, or a row's estimated encoded size exceeds maxRow, the sink emits
+// nothing more for the statement, which still runs to completion, and
+// Cursor then reports RESPONSE_TOO_LARGE for the step.
 type cursorSink struct {
-	step     uint32
-	emit     func(CursorEntry) error
-	maxRow   int
-	begun    bool
-	exceeded bool
-	emitErr  error
+	s            *Stream
+	step         uint32
+	emit         func(CursorEntry) error
+	maxRow       int
+	begun        bool
+	exceeded     bool
+	colsTooLarge bool
+	emitErr      error
 }
 
 func (c *cursorSink) begin(cols []Col) error {
@@ -84,7 +87,12 @@ func (c *cursorSink) begin(cols []Col) error {
 }
 
 func (c *cursorSink) Begin(cols []engine.Col) error {
-	if err := c.begin(colsFromEngine(cols)); err != nil {
+	hc := colsFromEngine(cols)
+	if !c.s.charge(colsSize(hc)) {
+		c.exceeded, c.colsTooLarge = true, true
+		return nil
+	}
+	if err := c.begin(hc); err != nil {
 		c.emitErr = err
 		return err
 	}
@@ -127,6 +135,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 	results := make([]*StmtResult, n)
 	errs := make([]*Error, n)
 	stepErr := func(i int, herr *Error) error {
+		herr = s.fitError(herr)
 		errs[i] = herr
 		step := uint32(i)
 		return emit(CursorEntry{Type: "step_error", Step: &step, Error: herr})
@@ -149,7 +158,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 			}
 			continue
 		}
-		sink := &cursorSink{step: uint32(i), emit: emit, maxRow: s.opts.MaxResponseBytes}
+		sink := &cursorSink{s: s, step: uint32(i), emit: emit, maxRow: s.opts.MaxResponseBytes}
 		sctx, cancel, convert := s.stmtContext(ctx)
 		res, err := s.conn.Execute(sctx, es, sink)
 		cancel()
@@ -159,9 +168,12 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 		}
 		if err == nil && sink.exceeded {
 			herr := &Error{
-				Code: "RESPONSE_TOO_LARGE",
-				Message: fmt.Sprintf("a row exceeds %d bytes. "+
-					"The statement ran to completion and any changes were applied", s.opts.MaxResponseBytes),
+				Code:    codeResponseTooLarge,
+				Message: fmt.Sprintf("a row exceeds %d bytes", s.opts.MaxResponseBytes) + ranToCompletion,
+			}
+			if sink.colsTooLarge {
+				herr = s.responseTooLarge()
+				herr.Message += ranToCompletion
 			}
 			if e := stepErr(i, herr); e != nil {
 				return e

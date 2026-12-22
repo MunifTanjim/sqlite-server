@@ -18,12 +18,12 @@ const defaultMaxResponseBytes = 10 << 20
 
 type StreamOptions struct {
 	ReadOnly bool
-	// MaxResponseBytes caps the estimated encoded size of the rows
-	// accumulated between calls to ResetBudget (execute and batch requests
-	// draw from one stream-held budget; the HTTP handler resets it at the
-	// start of every pipeline request). Cursor responses are not capped as a
-	// whole, but each cursor row is limited to MaxResponseBytes. Zero means
-	// 10 MiB.
+	// MaxResponseBytes caps the estimated encoded size of the rows, column
+	// names, describe parameters and errors accumulated between calls to
+	// ResetBudget (every request draws from one stream-held budget; the HTTP
+	// handler resets it at the start of every pipeline and cursor request).
+	// Cursor rows are not charged, but each is limited to MaxResponseBytes.
+	// Zero means 10 MiB.
 	MaxResponseBytes int
 	// StatementTimeout bounds one statement: an execute request, each batch
 	// or cursor step, and a whole sequence. Zero means no limit.
@@ -49,6 +49,42 @@ type Stream struct {
 
 // ResetBudget restores the response budget to MaxResponseBytes.
 func (s *Stream) ResetBudget() { s.budget = s.opts.MaxResponseBytes }
+
+// charge draws n bytes from the response budget. When they do not fit, the
+// budget is exhausted and charge reports false.
+func (s *Stream) charge(n int) bool {
+	if n <= 0 {
+		return true
+	}
+	if n <= s.budget {
+		s.budget -= n
+		return true
+	}
+	s.budget = -1
+	return false
+}
+
+// codeResponseTooLarge is only ever set by this package, never by the
+// engine, on fixed-size errors that replace a result that does not fit.
+const codeResponseTooLarge = "RESPONSE_TOO_LARGE"
+
+func (s *Stream) responseTooLarge() *Error {
+	return &Error{Code: codeResponseTooLarge, Message: fmt.Sprintf("response exceeds %d bytes", s.opts.MaxResponseBytes)}
+}
+
+// ranToCompletion is appended to the response-too-large message of a
+// statement that was executed.
+const ranToCompletion = ". The statement ran to completion and any changes were applied"
+
+// fitError charges herr to the budget, or replaces it with the fixed
+// response-too-large error when it does not fit. A response-too-large error
+// is itself such a replacement and is not charged.
+func (s *Stream) fitError(herr *Error) *Error {
+	if herr == nil || herr.Code == codeResponseTooLarge || s.charge(errorSize(herr)) {
+		return herr
+	}
+	return s.responseTooLarge()
+}
 
 type discardSink struct{}
 
@@ -202,7 +238,7 @@ func (s *Stream) lookupSQL(sql *string, id *int32) (string, *Error) {
 func (s *Stream) Handle(ctx context.Context, req StreamRequest) StreamResult {
 	resp, herr := s.handle(ctx, req)
 	if herr != nil {
-		return StreamResult{Type: "error", Error: herr}
+		return StreamResult{Type: "error", Error: s.fitError(herr)}
 	}
 	return StreamResult{Type: "ok", Response: resp}
 }
@@ -273,8 +309,13 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		for _, p := range d.Params {
 			out.Params = append(out.Params, DescribeParam{Name: p})
 		}
+		size := paramsSize(out.Params)
 		for _, c := range d.Cols {
 			out.Cols = append(out.Cols, DescribeCol{Name: c.Name, Decltype: c.Decltype})
+			size += colSize(c.Name, c.Decltype)
+		}
+		if !s.charge(size) {
+			return nil, s.responseTooLarge()
 		}
 		return &StreamResponse{Type: "describe", Result: out}, nil
 	case "store_sql":
@@ -359,6 +400,46 @@ const (
 )
 
 func base64Len(n int) int { return (n + 2) / 3 * 4 }
+
+// Per-item sizes of the JSON wrapper of a column, an error and a describe
+// parameter, strings excluded; each is an upper bound with nulls and
+// separators included.
+const (
+	colOverhead   = 40
+	errorOverhead = 64
+	paramOverhead = 24
+)
+
+func optTextSize(s *string) int {
+	if s == nil {
+		return 0
+	}
+	return textSize(*s)
+}
+
+func colSize(name string, decltype *string) int {
+	return colOverhead + textSize(name) + optTextSize(decltype)
+}
+
+func colsSize(cols []Col) int {
+	n := 0
+	for _, c := range cols {
+		n += colSize(c.Name, c.Decltype)
+	}
+	return n
+}
+
+func errorSize(e *Error) int {
+	return errorOverhead + textSize(e.Message) + textSize(e.Code) + textSize(e.ExtendedCode)
+}
+
+func paramsSize(params []DescribeParam) int {
+	n := 0
+	for _, p := range params {
+		n += paramOverhead + optTextSize(p.Name)
+	}
+	return n
+}
 
 // estimateSize returns an upper bound of the JSON-encoded size of a row: the
 // fixed wrapper per value, the payload as encoded (integers as decimal
@@ -457,28 +538,34 @@ func lastInsertID(r engine.ExecResult) *string {
 // completion. PeekRow rejects a row whose values cannot fit before they are
 // copied out of the engine, so at most the remaining budget is copied.
 type collectSink struct {
-	cols     []Col
-	rows     [][]Value
-	budget   *int
-	exceeded bool
+	s            *Stream
+	cols         []Col
+	rows         [][]Value
+	exceeded     bool
+	colsTooLarge bool
 }
 
 func (c *collectSink) Begin(cols []engine.Col) error {
 	c.cols = colsFromEngine(cols)
+	if !c.s.charge(colsSize(c.cols)) {
+		c.colsTooLarge = true
+		c.exceed()
+	}
 	return nil
 }
 
 func (c *collectSink) exceed() {
 	c.exceeded = true
+	c.cols = nil
 	c.rows = nil
-	*c.budget = -1
+	c.s.budget = -1
 }
 
 func (c *collectSink) PeekRow(hdr []engine.ValueHeader) bool {
 	if c.exceeded {
 		return false
 	}
-	if minSize(hdr) > *c.budget {
+	if minSize(hdr) > c.s.budget {
 		c.exceed()
 		return false
 	}
@@ -489,8 +576,8 @@ func (c *collectSink) Row(row []engine.Value) error {
 	if c.exceeded {
 		return nil
 	}
-	*c.budget -= estimateSize(row)
-	if *c.budget < 0 {
+	c.s.budget -= estimateSize(row)
+	if c.s.budget < 0 {
 		c.exceed()
 		return nil
 	}
@@ -507,7 +594,7 @@ func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
 	if herr != nil {
 		return nil, herr
 	}
-	sink := &collectSink{budget: &s.budget}
+	sink := &collectSink{s: s}
 	sctx, cancel, convert := s.stmtContext(ctx)
 	defer cancel()
 	start := nowFunc()
@@ -517,11 +604,16 @@ func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
 	if err != nil {
 		return nil, convert(err)
 	}
+	if sink.colsTooLarge {
+		herr := s.responseTooLarge()
+		herr.Message += ranToCompletion
+		return nil, herr
+	}
 	if sink.exceeded {
 		return nil, &Error{
-			Code: "RESPONSE_TOO_LARGE",
-			Message: fmt.Sprintf("result exceeds %d bytes; use the cursor endpoint. "+
-				"The statement ran to completion and any changes were applied", s.opts.MaxResponseBytes),
+			Code: codeResponseTooLarge,
+			Message: fmt.Sprintf("result exceeds %d bytes; use the cursor endpoint", s.opts.MaxResponseBytes) +
+				ranToCompletion,
 		}
 	}
 	return &StmtResult{

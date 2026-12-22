@@ -240,6 +240,7 @@ func (h *handler) cursor(w http.ResponseWriter, r *http.Request, t Target) {
 	}
 
 	ctx := r.Context()
+	lease.Stream().ResetBudget()
 	err := lease.Stream().Cursor(ctx, body.Batch, func(e CursorEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err

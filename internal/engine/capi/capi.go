@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -198,7 +199,7 @@ func (d *db) Connect() (engine.Conn, error) {
 func openError(lib *Lib, h uintptr, rc int32) error {
 	msg := ""
 	if h != 0 {
-		msg = lib.errmsg(h)
+		msg = cStringPrefix(lib.errmsg(h), maxErrorBytes)
 	}
 	if msg == "" {
 		msg = fmt.Sprintf("cannot open database (code %d)", rc)
@@ -431,9 +432,41 @@ func (c *conn) release(st uintptr) { c.lib.finalize(st) }
 func (c *conn) errorFor(rc int32) error {
 	msg := ""
 	if ext := c.lib.extendedErrcode(c.h); ext&0xff == rc&0xff {
-		msg = c.lib.errmsg(c.h)
+		msg = cStringPrefix(c.lib.errmsg(c.h), maxErrorBytes)
 	}
 	return mapError(rc, msg)
+}
+
+const (
+	maxErrorBytes   = 4096
+	truncatedMarker = "…(truncated)"
+)
+
+// cStringPrefix copies at most max+1 bytes of the NUL-terminated string at
+// p, enough for truncateMessage to see that a longer string was cut.
+func cStringPrefix(p uintptr, max int) string {
+	if p == 0 {
+		return ""
+	}
+	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&p))
+	n := 0
+	for n <= max && *(*byte)(unsafe.Add(ptr, n)) != 0 {
+		n++
+	}
+	return string(bytesAt(p, n))
+}
+
+// truncateMessage cuts s to at most maxErrorBytes, at a UTF-8 sequence
+// boundary, and appends truncatedMarker.
+func truncateMessage(s string) string {
+	if len(s) <= maxErrorBytes {
+		return s
+	}
+	i := maxErrorBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + truncatedMarker
 }
 
 func closedErr() error {
@@ -852,6 +885,7 @@ var constraintRe = regexp.MustCompile(`(?i)\b(UNIQUE|NOT NULL|PRIMARY KEY|FOREIG
 // mapError converts a result code and the connection's error message to
 // *engine.Error. msg may be empty.
 func mapError(rc int32, msg string) error {
+	msg = truncateMessage(msg)
 	primary := rc & 0xff
 	orDefault := func(def string) string {
 		if msg != "" {

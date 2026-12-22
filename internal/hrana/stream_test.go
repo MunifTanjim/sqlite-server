@@ -322,6 +322,7 @@ func TestResponseCap(t *testing.T) {
 	if !strings.Contains(r.Error.Message, "1024") || !strings.Contains(r.Error.Message, "cursor") {
 		t.Fatalf("message: %q", r.Error.Message)
 	}
+	s.ResetBudget()
 	rows := 0
 	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("SELECT v FROM big", nil)}}, func(e CursorEntry) error {
 		if e.Type == "row" {
@@ -704,8 +705,7 @@ func newRecordStream(t *testing.T, o StreamOptions) (*Stream, *recordConn) {
 
 func innerInt(t *testing.T, c engine.Conn, sql string) string {
 	t.Helper()
-	sink := &collectSink{budget: new(int)}
-	*sink.budget = 1 << 20
+	sink := &collectSink{s: &Stream{budget: 1 << 20}}
 	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, WantRows: true}, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -914,5 +914,119 @@ func TestReadOnlyWriteDoesNotWaitForWriter(t *testing.T) {
 		if d := time.Since(start); d >= 500*time.Millisecond {
 			t.Fatalf("%s: error after %v", req.Type, d)
 		}
+	}
+}
+
+const hugeErrorSQL = "SELECT json_extract('{}', printf('%.*c', 3000000, 'x'))"
+
+func wantTruncated(t *testing.T, e *Error) {
+	t.Helper()
+	const marker = "…(truncated)"
+	if e == nil {
+		t.Fatal("want error")
+	}
+	if len(e.Message) > 4096+len(marker) || !strings.HasSuffix(e.Message, marker) {
+		t.Fatalf("message length %d (code %s)", len(e.Message), e.Code)
+	}
+}
+
+func TestHugeErrorMessageBounded(t *testing.T) {
+	s := newTestStream(t, StreamOptions{ReadOnly: true, MaxResponseBytes: 1 << 20})
+	r := s.Handle(context.Background(), execReq(hugeErrorSQL))
+	if r.Type != "error" {
+		t.Fatalf("want error, got %+v", r)
+	}
+	wantTruncated(t, r.Error)
+}
+
+func TestTriggerRaiseMessageBounded(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1 << 20})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	mustOK(t, s.Handle(ctx, execReq("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, printf('%.*c', 5000000, 'x')); END")))
+	r := s.Handle(ctx, execReq("INSERT INTO t VALUES(1)"))
+	if r.Type != "error" {
+		t.Fatalf("want error, got %+v", r)
+	}
+	wantTruncated(t, r.Error)
+}
+
+func TestCommitAfterOverflowReportsOK(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true, MaxResponseBytes: 1 << 20}, StreamOptions{MaxResponseBytes: 1 << 20})
+	ctx := context.Background()
+	w.ResetBudget()
+	mustOK(t, w.Handle(ctx, execReq("BEGIN")))
+	wantErrCode(t, w.Handle(ctx, execReq("SELECT randomblob(2000000)")), "RESPONSE_TOO_LARGE")
+	mustOK(t, w.Handle(ctx, execReq("INSERT INTO t VALUES (7)")))
+	mustOK(t, w.Handle(ctx, execReq("COMMIT")))
+	if count(t, r, "SELECT count(*) FROM t WHERE x = 7") != "1" {
+		t.Fatal("inserted row not visible")
+	}
+}
+
+func TestRollbackAfterOverflowReportsOK(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true, MaxResponseBytes: 1 << 20}, StreamOptions{MaxResponseBytes: 1 << 20})
+	ctx := context.Background()
+	w.ResetBudget()
+	mustOK(t, w.Handle(ctx, execReq("BEGIN")))
+	wantErrCode(t, w.Handle(ctx, execReq("SELECT randomblob(2000000)")), "RESPONSE_TOO_LARGE")
+	mustOK(t, w.Handle(ctx, execReq("INSERT INTO t VALUES (7)")))
+	mustOK(t, w.Handle(ctx, execReq("ROLLBACK")))
+	if count(t, r, "SELECT count(*) FROM t WHERE x = 7") != "0" {
+		t.Fatal("rolled-back row visible")
+	}
+}
+
+func TestColumnOverflowMessage(t *testing.T) {
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: 1 << 20})
+	r := s.Handle(context.Background(), execReq(aliasSQL(2<<20)))
+	wantErrCode(t, r, "RESPONSE_TOO_LARGE")
+	if strings.Contains(r.Error.Message, "cursor") || !strings.HasPrefix(r.Error.Message, "response exceeds 1048576 bytes") {
+		t.Fatalf("message: %q", r.Error.Message)
+	}
+}
+
+// aliasSQL selects no rows under a column name of n bytes.
+func aliasSQL(n int) string {
+	return `SELECT 1 AS "` + strings.Repeat("a", n) + `" WHERE 0`
+}
+
+func TestCursorColumnBudget(t *testing.T) {
+	const budget = 4 << 20
+	s := newTestStream(t, StreamOptions{MaxResponseBytes: budget})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "store_sql", SQLID: new(int32(1)), SQL: sp(aliasSQL(1 << 20))}))
+	var steps []BatchStep
+	for range 20 {
+		steps = append(steps, BatchStep{Stmt: Stmt{SQLID: new(int32(1))}})
+	}
+	s.ResetBudget()
+	colBytes, begins, tooLarge := 0, 0, 0
+	err := s.Cursor(ctx, Batch{Steps: steps}, func(e CursorEntry) error {
+		switch e.Type {
+		case "step_begin":
+			begins++
+			for _, c := range e.Cols {
+				colBytes += len(c.Name)
+				if c.Decltype != nil {
+					colBytes += len(*c.Decltype)
+				}
+			}
+		case "step_error":
+			if e.Error.Code != "RESPONSE_TOO_LARGE" {
+				t.Fatalf("step error %+v", e.Error)
+			}
+			tooLarge++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if colBytes > budget {
+		t.Fatalf("step_begin column bytes %d > %d", colBytes, budget)
+	}
+	if begins == 0 || tooLarge == 0 || begins+tooLarge != 20 {
+		t.Fatalf("begins %d, too large %d", begins, tooLarge)
 	}
 }

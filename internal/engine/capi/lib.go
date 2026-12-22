@@ -54,7 +54,7 @@ type Lib struct {
 	txnState         func(db, schema uintptr) int32
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
-	errmsg           func(db uintptr) string
+	errmsg           func(db uintptr) uintptr
 	extendedErrcode  func(db uintptr) int32
 	stmtReadonly     func(stmt uintptr) int32
 	stmtStatus       func(stmt uintptr, op, reset int32) int32

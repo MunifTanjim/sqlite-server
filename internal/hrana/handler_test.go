@@ -495,3 +495,42 @@ func TestHandlerPipelineWriteDeadline(t *testing.T) {
 	}
 	eventuallyIdle(t, f)
 }
+
+func TestStoredAliasAmplificationBounded(t *testing.T) {
+	const budget = 10 << 20
+	f := newHFix(t, HandlerOptions{MaxResponseBytes: budget}, time.Minute)
+	sql, _ := json.Marshal(aliasSQL(1 << 20))
+	reqs := []string{`{"type":"store_sql","sql_id":1,"sql":` + string(sql) + `}`}
+	for range 100 {
+		reqs = append(reqs, `{"type":"execute","stmt":{"sql_id":1}}`)
+	}
+	for range 100 {
+		reqs = append(reqs, `{"type":"describe","sql_id":1}`)
+	}
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", append(reqs, `{"type":"close"}`)...))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %.300s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Results []json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Results) != len(reqs)+1 {
+		t.Fatalf("%d results", len(body.Results))
+	}
+	results, _ := json.Marshal(body.Results)
+	if limit := budget + 256*len(body.Results); len(results) > limit {
+		t.Fatalf("results %d bytes > %d", len(results), limit)
+	}
+	for _, i := range []int{100, 200} {
+		var r StreamResult
+		if err := json.Unmarshal(body.Results[i], &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Type != "error" || r.Error.Code != "RESPONSE_TOO_LARGE" {
+			t.Fatalf("result %d: %.200s", i, body.Results[i])
+		}
+	}
+}

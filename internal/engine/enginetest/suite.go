@@ -984,6 +984,20 @@ func Run(t *testing.T, e engine.Engine) {
 		wantCode(t, err, "SQLITE_INTERRUPT", "")
 	})
 
+	t.Run("ErrorMessageTruncated", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT json_extract('{}', printf('%.*c', 3000000, 'x'))"}, nil)
+		var ee *engine.Error
+		if !errors.As(err, &ee) {
+			t.Fatalf("error = %v (%T), want *engine.Error", err, err)
+		}
+		const marker = "…(truncated)"
+		if len(ee.Message) > 4096+len(marker) || !strings.HasSuffix(ee.Message, marker) {
+			t.Fatalf("message length %d, suffix %q", len(ee.Message), ee.Message[max(0, len(ee.Message)-20):])
+		}
+	})
+
 	t.Run("DescribeBasics", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
