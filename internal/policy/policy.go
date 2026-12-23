@@ -189,8 +189,7 @@ func scanAll(sql string) error {
 				}
 			}
 			if t.isName() && strings.HasPrefix(strings.ToLower(t.text), "pragma_") {
-				name := strings.ToLower(t.text)[len("pragma_"):]
-				if !pragmaFuncs[name] {
+				if !PragmaFuncAllowed(t.text[len("pragma_"):]) {
 					return blocked("pragma function %q is not allowed", t.text)
 				}
 			}
@@ -217,24 +216,34 @@ func checkPragma(l *lexer, readOnly bool) error {
 	if !ok {
 		return blocked("PRAGMA blocked: cannot identify pragma name")
 	}
-
-	switch {
-	case nxt.kind == tokEOF || nxt.isPunct(";"):
-		if readPragmas[pragma] || readFormOnly[pragma] {
-			return nil
-		}
-		return blocked("PRAGMA %s is not allowed", pragma)
-	case nxt.isEq() || nxt.isPunct("("):
-		if writePragmas[pragma] {
-			if readOnly {
-				return blocked("PRAGMA %s cannot be changed on a read-only stream", pragma)
-			}
-			return nil
-		}
-		if nxt.isPunct("(") && argPragmas[pragma] {
-			return nil
-		}
-		return blocked("PRAGMA %s cannot be set", pragma)
+	hasArg := nxt.isEq() || nxt.isPunct("(")
+	if !hasArg && nxt.kind != tokEOF && !nxt.isPunct(";") {
+		return blocked("PRAGMA %s is not allowed in this form", pragma)
 	}
-	return blocked("PRAGMA %s is not allowed in this form", pragma)
+	// The assignment form of an argPragmas name is read-only too, but only
+	// the call form is accepted from clients.
+	if PragmaAllowed(pragma, hasArg, readOnly) && (!nxt.isEq() || writePragmas[pragma]) {
+		return nil
+	}
+	switch {
+	case !hasArg:
+		return blocked("PRAGMA %s is not allowed", pragma)
+	case readOnly && writePragmas[pragma]:
+		return blocked("PRAGMA %s cannot be changed on a read-only stream", pragma)
+	}
+	return blocked("PRAGMA %s cannot be set", pragma)
 }
+
+// PragmaAllowed reports whether a client may run pragma name (any case),
+// with an argument (assignment or call form) when hasArg is set.
+func PragmaAllowed(name string, hasArg, readOnly bool) bool {
+	name = strings.ToLower(name)
+	if !hasArg {
+		return readPragmas[name] || readFormOnly[name]
+	}
+	return (writePragmas[name] && !readOnly) || argPragmas[name]
+}
+
+// PragmaFuncAllowed reports whether a client may use the pragma_<name>
+// table-valued function; name is given without the prefix, in any case.
+func PragmaFuncAllowed(name string) bool { return pragmaFuncs[strings.ToLower(name)] }

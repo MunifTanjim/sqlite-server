@@ -187,3 +187,25 @@ type Resetter interface {
 type MemoryReleaser interface {
 	ReleaseMemory()
 }
+
+// AccessMode selects the checks the engine applies to statements as it
+// prepares them, behind the SQL policy. Only the sqlite profile applies them.
+type AccessMode uint8
+
+const (
+	// AccessServer applies no checks; connections start in it. It is for
+	// statements the server runs itself.
+	AccessServer AccessMode = iota
+	// AccessReadWrite denies what the SQL policy blocks for a client stream:
+	// ATTACH, DETACH, TEMP objects, load_extension, and pragmas and pragma
+	// functions outside the policy's allowlist.
+	AccessReadWrite
+	// AccessReadOnly is AccessReadWrite with the pragma assignments of a
+	// read-only stream denied too.
+	AccessReadOnly
+)
+
+// AccessSetter is implemented by connections that apply an AccessMode.
+type AccessSetter interface {
+	SetAccess(AccessMode)
+}

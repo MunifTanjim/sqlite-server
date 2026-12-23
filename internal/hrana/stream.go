@@ -124,6 +124,11 @@ func NewStream(conn engine.Conn, o StreamOptions) (*Stream, error) {
 			return nil, fmt.Errorf("enable read-only mode: %w", err)
 		}
 	}
+	mode := engine.AccessReadWrite
+	if o.ReadOnly {
+		mode = engine.AccessReadOnly
+	}
+	setAccess(conn, mode)
 	return &Stream{conn: conn, opts: o, storedSQL: map[int32]string{}, budget: o.MaxResponseBytes}, nil
 }
 
@@ -136,6 +141,7 @@ func (s *Stream) HasState() bool {
 // Close closes the connection. A pooled connection is reset to the state a
 // new stream expects, or discarded when that cannot be done.
 func (s *Stream) Close() error {
+	setAccess(s.conn, engine.AccessServer)
 	if !s.changed && s.opts.ReadOnly && s.conn.IsAutocommit() {
 		_, err := s.conn.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA query_only = 0"}, discardSink{})
 		s.changed = err != nil
@@ -144,6 +150,12 @@ func (s *Stream) Close() error {
 		return discardConn(s.conn)
 	}
 	return s.conn.Close()
+}
+
+func setAccess(c engine.Conn, m engine.AccessMode) {
+	if a, ok := c.(engine.AccessSetter); ok {
+		a.SetAccess(m)
+	}
 }
 
 // discardConn closes c without returning it to a pool.

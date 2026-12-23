@@ -217,3 +217,27 @@ func TestChangesConnection(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowlistHelpers(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		hasArg, readOnly bool
+		want             bool
+	}{
+		{"table_info", true, true, true},
+		{"user_version", true, false, true},
+		{"user_version", true, true, false},
+		{"writable_schema", true, false, false},
+		{"database_list", false, false, false},
+	} {
+		if got := PragmaAllowed(tc.name, tc.hasArg, tc.readOnly); got != tc.want {
+			t.Errorf("PragmaAllowed(%q, %v, %v) = %v, want %v", tc.name, tc.hasArg, tc.readOnly, got, tc.want)
+		}
+	}
+	if !PragmaFuncAllowed("TABLE_INFO") {
+		t.Error(`PragmaFuncAllowed("TABLE_INFO") = false, want true`)
+	}
+	if PragmaFuncAllowed("database_list") {
+		t.Error(`PragmaFuncAllowed("database_list") = true, want false`)
+	}
+}

@@ -36,6 +36,7 @@ const (
 	rcConstraint = 19
 	rcMismatch   = 20
 	rcMisuse     = 21
+	rcAuth       = 23
 	rcNotADB     = 26
 	rcRow        = 100
 	rcDone       = 101
@@ -239,7 +240,13 @@ func (d *db) Connect() (engine.Conn, error) {
 	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs, wal: d.wal, manualCkpt: d.manualCkpt}
 	if d.lib.profile == ProfileSQLite {
 		c.hooksID = registerHooks(c)
-		d.lib.progressHandler(h, progressInterval, hookCallbacks(), c.hooksID)
+		progress, authorizer := hookCallbacks()
+		d.lib.progressHandler(h, progressInterval, progress, c.hooksID)
+		if rc := d.lib.setAuthorizer(h, authorizer, c.hooksID); rc != rcOK {
+			err := c.errorFor(rc)
+			_ = c.Close()
+			return nil, err
+		}
 		for _, l := range []struct {
 			id int32
 			v  int64
@@ -315,6 +322,11 @@ type conn struct {
 	// hooksID finds the connection from its C callbacks; 0 in the turso
 	// profile, which installs none.
 	hooksID uintptr
+	// access is read by the authorizer while statements are prepared.
+	// authDenied is set when the authorizer denies an action: some denials,
+	// such as of a function, fail with SQLITE_ERROR rather than SQLITE_AUTH.
+	access     engine.AccessMode
+	authDenied bool
 	// cur is the statement run is stepping, with its row limits. quotaStop is
 	// the message of the quota that stopped it, if any.
 	cur       uintptr
@@ -412,6 +424,8 @@ func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
 // whether the WAL is under its cap afterwards. It does not wait for readers
 // or writers: if one blocks the checkpoint, the write is refused.
 func (c *conn) truncateWAL() bool {
+	defer func(m engine.AccessMode) { c.access = m }(c.access)
+	c.access = engine.AccessServer
 	c.lib.busyTimeout(c.h, 0)
 	defer c.lib.busyTimeout(c.h, int32(c.busyMs))
 	if st, _, err := c.prepare("PRAGMA wal_checkpoint(TRUNCATE)"); err == nil && st != 0 {
@@ -453,12 +467,18 @@ func (c *conn) afterStatement() {
 	}
 }
 
-// ResetForReuse clears last_insert_rowid() on the sqlite profile. The turso
-// library cannot clear it, so a connection that has inserted is not reusable.
+// SetAccess sets the checks the authorizer applies. The turso profile has no
+// authorizer and only stores the mode.
+func (c *conn) SetAccess(m engine.AccessMode) { c.access = m }
+
+// ResetForReuse restores AccessServer and clears last_insert_rowid() on the
+// sqlite profile. The turso library cannot clear it, so a connection that has
+// inserted is not reusable.
 func (c *conn) ResetForReuse() bool {
 	if c.closed {
 		return false
 	}
+	c.access = engine.AccessServer
 	if c.lib.setLastInsertRowid != nil {
 		c.lib.setLastInsertRowid(c.h, 0)
 		return true
@@ -521,6 +541,7 @@ func cstring(s string) []byte {
 func (c *conn) prepare(sql string) (st uintptr, off int, err error) {
 	buf := cstring(sql)
 	var tail uintptr
+	c.authDenied = false
 	rc := c.lib.prepare(c.h, &buf[0], -1, &st, &tail)
 	runtime.KeepAlive(buf)
 	if rc != rcOK {
@@ -564,6 +585,10 @@ func (c *conn) errorFor(rc int32) error {
 	msg := ""
 	if ext := c.lib.extendedErrcode(c.h); ext&0xff == rc&0xff {
 		msg = cStringPrefix(c.lib.errmsg(c.h), maxErrorBytes)
+	}
+	if c.authDenied {
+		c.authDenied = false
+		rc = rcAuth
 	}
 	return mapError(rc, msg)
 }
@@ -625,6 +650,7 @@ func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, interruptErr(err)
 	}
+	c.authDenied = false
 	rc := c.lib.step(st)
 	if rc == rcRow || rc == rcDone {
 		return rc, nil
@@ -1090,6 +1116,8 @@ func mapError(rc int32, msg string) error {
 		return &engine.Error{Code: "SQLITE_CANTOPEN", Message: orDefault("unable to open database")}
 	case rcMismatch:
 		return &engine.Error{Code: "SQLITE_MISMATCH", Message: orDefault("datatype mismatch")}
+	case rcAuth:
+		return &engine.Error{Code: "BLOCKED", Message: orDefault("not authorized")}
 	}
 	native := orDefault(fmt.Sprintf("error code %d", rc))
 	switch {

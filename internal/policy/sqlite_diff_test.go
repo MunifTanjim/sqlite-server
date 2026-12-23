@@ -9,7 +9,7 @@ import (
 
 	"github.com/ebitengine/purego"
 
-	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest/libpath"
 )
 
 type rawToken struct {
@@ -43,7 +43,7 @@ type sqliteLib struct {
 }
 
 func loadSQLite(t *testing.T) *sqliteLib {
-	h, err := purego.Dlopen(enginetest.LibPath(t, "sqlite"), purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	h, err := purego.Dlopen(libpath.LibPath(t, "sqlite"), purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
 		t.Fatal(err)
 	}

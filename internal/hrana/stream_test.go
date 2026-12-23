@@ -3,6 +3,7 @@ package hrana
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
@@ -703,8 +705,10 @@ func newRecordStream(t *testing.T, o StreamOptions) (*Stream, *recordConn) {
 	return s, rc
 }
 
+// innerInt runs sql as the server would, leaving c in engine.AccessServer.
 func innerInt(t *testing.T, c engine.Conn, sql string) string {
 	t.Helper()
+	setAccess(c, engine.AccessServer)
 	sink := &collectSink{s: &Stream{budget: 1 << 20}}
 	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, WantRows: true}, sink); err != nil {
 		t.Fatal(err)
@@ -1245,5 +1249,79 @@ func TestRequestTimeoutBlocksCommitAndSavepointRollback(t *testing.T) {
 	})
 	if err != nil || s.InTransaction() {
 		t.Errorf("cursor ROLLBACK: err=%v inTxn=%v entries=%+v", err, s.InTransaction(), entries)
+	}
+}
+
+// A pooled connection carries the access mode of the stream that used it
+// last unless every stream sets its own.
+// countingEngine counts the connections its databases open.
+type countingEngine struct {
+	engine.Engine
+	n *int
+}
+
+func (e countingEngine) Open(path string, o engine.OpenOptions) (engine.DB, error) {
+	db, err := e.Engine.Open(path, o)
+	if err != nil {
+		return nil, err
+	}
+	return countingDB{DB: db, n: e.n}, nil
+}
+
+type countingDB struct {
+	engine.DB
+	n *int
+}
+
+func (d countingDB) Connect() (engine.Conn, error) {
+	*d.n++
+	return d.DB.Connect()
+}
+
+func TestPooledConnAccessFollowsStream(t *testing.T) {
+	var connects int
+	m := dbmanager.New(countingEngine{Engine: enginetest.Engine(t), n: &connects}, t.TempDir(), dbmanager.Options{})
+	t.Cleanup(func() { m.Close() })
+	hd, err := m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hd.Release)
+	open := func(readOnly bool) (*Stream, engine.Conn) {
+		t.Helper()
+		c, err := hd.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewStream(c, StreamOptions{ReadOnly: readOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, c
+	}
+	const set = "PRAGMA user_version = 3"
+
+	rw, _ := open(false)
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, c := open(true)
+	_, err = c.Execute(context.Background(), engine.Stmt{SQL: set}, discardSink{})
+	var ee *engine.Error
+	if !errors.As(err, &ee) || ee.Code != "BLOCKED" {
+		t.Fatalf("%s on a reused read-only stream conn: err = %v, want BLOCKED", set, err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rw, c = open(false)
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: set}, discardSink{}); err != nil {
+		t.Fatalf("%s on a reused read-write stream conn: %v", set, err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if connects != 1 {
+		t.Fatalf("engine connections opened = %d, want 1 (every stream reuses the pooled conn)", connects)
 	}
 }

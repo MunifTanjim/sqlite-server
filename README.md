@@ -57,6 +57,11 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   names are rejected with `BLOCKED`, because TEMP storage is not bounded by the
   database size limit. This also rejects a table alias or CTE named `temp` used
   as a qualifier.
+- The SQL policy that rejects statements with `BLOCKED` reads the SQL text
+  itself. On the sqlite engine it is backed by an SQLite authorizer that
+  denies, as each client statement is prepared, `ATTACH`, `DETACH`, TEMP
+  objects, `load_extension` and pragmas or `pragma_*` functions outside the
+  policy's allowlist, so SQL the policy misreads still gets `BLOCKED`.
 
 ## Engine and statement timeout
 
@@ -167,6 +172,8 @@ These protections apply only to the sqlite engine. With `--engine turso`:
   statements are under-counted.
 - Quotas are checked only before each statement, so one statement can
   overshoot a quota without bound.
+- There is no authorizer behind the SQL policy: a statement the policy
+  misreads reaches the engine unchecked.
 - The turso library spills sorts and `DISTINCT` to a `tursodb_temp_file` on
   disk and ignores `SQLITE_TMPDIR`, so `--engine-temp-dir` is applied to it
   through `TMPDIR`, which also redirects other temporary files of the process.

@@ -431,6 +431,7 @@ func TestRegistryMaxTxnAge(t *testing.T) {
 		t.Fatalf("release count %d", got)
 	}
 	var cp rowsSink
+	setAccess(rw.conn, engine.AccessServer)
 	if _, err := rw.conn.Execute(ctx, engine.Stmt{SQL: "PRAGMA wal_checkpoint(TRUNCATE)", WantRows: true}, &cp); err != nil {
 		t.Fatal(err)
 	}

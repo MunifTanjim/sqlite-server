@@ -73,7 +73,7 @@ func TestHookCallbacksCreatedOnce(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
-	if n := capi.CallbackCount(); n != 1 {
-		t.Errorf("CallbackCount = %d, want 1", n)
+	if n := capi.CallbackCount(); n != 2 {
+		t.Errorf("CallbackCount = %d, want 2", n)
 	}
 }

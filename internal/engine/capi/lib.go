@@ -57,7 +57,9 @@ type Lib struct {
 	limit         func(db uintptr, id, v int32) int32
 	hardHeapLimit func(n int64) int64
 	// progressHandler is nil in the turso profile, which never calls it.
-	progressHandler  func(db uintptr, n int32, cb, ud uintptr)
+	progressHandler func(db uintptr, n int32, cb, ud uintptr)
+	// setAuthorizer is nil in the turso profile, where it returns SQLITE_ERROR.
+	setAuthorizer    func(db, cb, ud uintptr) int32
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
 	errmsg           func(db uintptr) uintptr
@@ -221,6 +223,10 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 			return nil, fmt.Errorf("%s: missing symbol sqlite3_progress_handler: %w", path, err)
 		}
 		purego.RegisterLibFunc(&l.progressHandler, h, "sqlite3_progress_handler")
+		if _, err := purego.Dlsym(h, "sqlite3_set_authorizer"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_set_authorizer: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.setAuthorizer, h, "sqlite3_set_authorizer")
 		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
 			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
 		}

@@ -153,4 +153,10 @@ func TestTursoIgnoresSQLiteOnlyOptions(t *testing.T) {
 	if err != nil || res.AffectedRowCount != 1000 {
 		t.Fatalf("insert with Limits: %+v, %v; want 1000 rows inserted (Limits are ignored)", res, err)
 	}
+	a, ok := c.(engine.AccessSetter)
+	if !ok {
+		t.Fatal("conn does not implement engine.AccessSetter")
+	}
+	a.SetAccess(engine.AccessReadOnly)
+	mustExec(t, c, "SELECT count(*) FROM t")
 }

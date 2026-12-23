@@ -205,6 +205,12 @@ func (c *pooledConn) SetBusyTimeout(d time.Duration) {
 	}
 }
 
+func (c *pooledConn) SetAccess(m engine.AccessMode) {
+	if a, ok := c.conn.(engine.AccessSetter); ok {
+		a.SetAccess(m)
+	}
+}
+
 func (c *pooledConn) Close() error {
 	conn := c.conn
 	if conn == nil {

@@ -506,6 +506,11 @@ func Run(t *testing.T, e engine.Engine) {
 		if err := reader.Close(); err != nil {
 			t.Fatal(err)
 		}
+		// The writer's checkpoint runs on a client connection, which must
+		// not deny it.
+		if a, ok := c.(engine.AccessSetter); ok {
+			a.SetAccess(engine.AccessReadWrite)
+		}
 		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, &collector{}); err != nil {
 			t.Fatalf("update after the reader closed: %v", err)
 		}
@@ -1135,6 +1140,54 @@ func Run(t *testing.T, e engine.Engine) {
 		const marker = "…(truncated)"
 		if len(ee.Message) > 4096+len(marker) || !strings.HasSuffix(ee.Message, marker) {
 			t.Fatalf("message length %d, suffix %q", len(ee.Message), ee.Message[max(0, len(ee.Message)-20):])
+		}
+	})
+
+	t.Run("Authorizer", func(t *testing.T) {
+		if strings.Contains(t.Name(), "turso") {
+			t.Skip("turso profile: sqlite3_set_authorizer returns SQLITE_ERROR")
+		}
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE t(a, b)")
+		a, ok := c.(engine.AccessSetter)
+		if !ok {
+			t.Fatal("conn does not implement engine.AccessSetter")
+		}
+		denied := []string{
+			"ATTACH 'x.db' AS x",
+			"DETACH main",
+			"CREATE TEMP TABLE tt(x)",
+			"CREATE TEMP VIEW tv AS SELECT 1",
+			"CREATE VIRTUAL TABLE temp.vt USING fts5vocab(main, f, row)",
+			"SELECT load_extension('x')",
+			"PRAGMA writable_schema = 1",
+			"SELECT * FROM pragma_database_list",
+			"SELECT $a('x) AS v, * FROM pragma_database_list --')",
+		}
+		a.SetAccess(engine.AccessReadWrite)
+		for _, sql := range denied {
+			_, err := c.Execute(context.Background(), engine.Stmt{SQL: sql, WantRows: true}, &collector{})
+			wantCode(t, err, "BLOCKED", "")
+			_, err = c.ExecuteSequence(context.Background(), sql, nil)
+			wantCode(t, err, "BLOCKED", "")
+			_, err = c.Describe(context.Background(), sql)
+			wantCode(t, err, "BLOCKED", "")
+		}
+		query(t, c, "SELECT * FROM pragma_table_info('t')")
+		exec(t, c, "PRAGMA user_version = 1")
+
+		a.SetAccess(engine.AccessReadOnly)
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA user_version = 2"}, &collector{})
+		wantCode(t, err, "BLOCKED", "")
+		query(t, c, "PRAGMA user_version")
+
+		a.SetAccess(engine.AccessServer)
+		if v := query(t, c, "PRAGMA writable_schema").rows[0][0].Int; v != 0 {
+			t.Errorf("writable_schema = %d, want 0", v)
+		}
+		for _, sql := range []string{"PRAGMA query_only = 1", "PRAGMA query_only = 0", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_size_limit = 1"} {
+			exec(t, c, sql)
 		}
 	})
 
