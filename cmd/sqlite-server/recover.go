@@ -13,6 +13,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
+	"github.com/MunifTanjim/sqlite-server/internal/logging"
 )
 
 // recoverNode rebuilds an empty data directory from a backup bucket.
@@ -22,6 +23,7 @@ func recoverNode(args []string) error {
 	dataDir := fs.String("data-dir", "", "data directory to rebuild; it must not hold a meta.db (required)")
 	lib := fs.String("engine-lib", "", "path of the engine library (default lib/<os>_<arch>/ for the sqlite engine)")
 	retention := fs.Duration("deleted-retention", config.DefaultDeletedRetention, "restore databases deleted within this long")
+	logFormat := fs.String("log-format", envOr("SQLITE_SERVER_LOG_FORMAT", config.DefaultLogFormat), `log format: "text" or "json"`)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -37,7 +39,11 @@ func recoverNode(args []string) error {
 	if *lib == "" {
 		*lib = capi.DefaultLibPath(capi.ProfileSQLite)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	logger, err := logging.New(*logFormat, os.Stderr)
+	if err != nil {
+		return fmt.Errorf("recover: --log-format: %w", err)
+	}
+	slog.SetDefault(logger)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -68,4 +74,11 @@ func recoverNode(args []string) error {
 	}
 	fmt.Printf("reconciled from manifests: %d\n", rep.Reconciled)
 	return err
+}
+
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }

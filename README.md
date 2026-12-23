@@ -37,6 +37,18 @@ console.log((await db.execute("SELECT * FROM t")).rows);
 
 With `--base-domain example.com`, databases are also addressed as `https://mydb.example.com`.
 
+## Logs and version
+
+Logs go to stderr. `--log-format text` (default, env `SQLITE_SERVER_LOG_FORMAT`)
+writes `slog` text lines. `--log-format json` writes one JSON object per line
+with the keys `severity` (`DEBUG`, `INFO`, `WARNING` or `ERROR`), `message` and
+`time`, plus the record's attributes. `recover` takes the same flag.
+
+`sqlite-server version` prints `sqlite-server <version>`. The version is `dev`
+unless set at build time with
+`-ldflags "-X github.com/MunifTanjim/sqlite-server/internal/version.Version=<v>"`.
+The `sqlite-server started` log line includes it.
+
 ## Known limitations
 
 - Each database admits at most `--max-concurrent-per-db` (default 8) client

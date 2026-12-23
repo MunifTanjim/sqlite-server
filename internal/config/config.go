@@ -95,6 +95,8 @@ type Config struct {
 	BackupUploadConcurrency int
 	// DeletedRetention is how long a deleted database's backups are kept.
 	DeletedRetention time.Duration
+	// LogFormat is the log output format: "text" or "json".
+	LogFormat string
 }
 
 const defaultMaxBytes = 10 << 20
@@ -131,6 +133,7 @@ const (
 	DefaultBackupUploadConcurrency = 64
 	DefaultMaxOpen                 = 10000
 	DefaultDeletedRetention        = 168 * time.Hour
+	DefaultLogFormat               = "text"
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -181,6 +184,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		BackupUploadConcurrency: DefaultBackupUploadConcurrency,
 		MaxOpen:                 DefaultMaxOpen,
 		DeletedRetention:        DefaultDeletedRetention,
+		LogFormat:               DefaultLogFormat,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -227,6 +231,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
 	fs.IntVar(&c.BackupUploadConcurrency, "backup-upload-concurrency", c.BackupUploadConcurrency, "maximum backup uploads in flight")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention, "how long a deleted database's backups are kept")
+	fs.StringVar(&c.LogFormat, "log-format", c.LogFormat, `log format: "text" or "json"`)
 
 	// Apply env values as defaults, so explicit flags override them.
 	var envErr error
@@ -263,6 +268,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 }
 
 func (c Config) validateLimits() error {
+	if c.LogFormat != "text" && c.LogFormat != "json" {
+		return fmt.Errorf(`config: log-format must be "text" or "json", got %q`, c.LogFormat)
+	}
 	if c.Engine != string(capi.ProfileSQLite) && c.Engine != string(capi.ProfileTurso) {
 		return fmt.Errorf(`config: engine must be "sqlite" or "turso", got %q`, c.Engine)
 	}

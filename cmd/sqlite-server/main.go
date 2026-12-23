@@ -11,7 +11,9 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
+	"github.com/MunifTanjim/sqlite-server/internal/logging"
 	"github.com/MunifTanjim/sqlite-server/internal/server"
+	"github.com/MunifTanjim/sqlite-server/internal/version"
 )
 
 func main() {
@@ -33,8 +35,11 @@ func run(args []string) error {
 		return tokenKey(args)
 	case "recover":
 		return recoverNode(args)
+	case "version":
+		fmt.Println("sqlite-server", version.Version)
+		return nil
 	default:
-		return fmt.Errorf("unknown command %q (want serve, token-key or recover)", cmd)
+		return fmt.Errorf("unknown command %q (want serve, token-key, recover or version)", cmd)
 	}
 }
 
@@ -43,7 +48,11 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	logger, err := logging.New(cfg.LogFormat, os.Stderr)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
 	s, err := server.New(cfg)
 	if err != nil {
 		return err

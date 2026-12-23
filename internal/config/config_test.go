@@ -265,3 +265,21 @@ func TestEngineTempDir(t *testing.T) {
 		t.Fatalf("env: dir = %q, err = %v", c.EngineTempDir, err)
 	}
 }
+
+func TestLogFormat(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil || c.LogFormat != "text" {
+		t.Fatalf("default: %q, %v", c.LogFormat, err)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--log-format", "json"}, envOf(nil))
+	if err != nil || c.LogFormat != "json" {
+		t.Fatalf("flag: %q, %v", c.LogFormat, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_LOG_FORMAT": "json"}))
+	if err != nil || c.LogFormat != "json" {
+		t.Fatalf("env: %q, %v", c.LogFormat, err)
+	}
+	if _, err := Load([]string{"--admin-token", tok, "--log-format", "xml"}, envOf(nil)); err == nil {
+		t.Fatal("expected an error for --log-format xml")
+	}
+}

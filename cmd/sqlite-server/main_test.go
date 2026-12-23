@@ -1,0 +1,36 @@
+package main
+
+import (
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestVersionCommand(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	t.Cleanup(func() { os.Stdout = old })
+	runErr := run([]string{"version"})
+	os.Stdout = old
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	if string(out) != "sqlite-server dev\n" {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestRecoverRejectsUnknownLogFormat(t *testing.T) {
+	dir := t.TempDir()
+	err := run([]string{"recover", "--backup-url", "file://" + dir, "--data-dir", dir + "/data", "--engine-lib", dir + "/missing", "--log-format", "xml"})
+	if err == nil || !strings.Contains(err.Error(), "log-format") {
+		t.Fatalf("err = %v, want a log-format error", err)
+	}
+}

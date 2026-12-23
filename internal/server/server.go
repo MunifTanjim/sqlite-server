@@ -33,6 +33,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/memtrim"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
+	"github.com/MunifTanjim/sqlite-server/internal/version"
 )
 
 var _ hrana.Meter = (*metering.Meter)(nil)
@@ -614,7 +615,7 @@ func (s *Server) Run(ctx context.Context) error {
 // canceled or one fails. It takes ownership of the listeners and of the
 // server's resources.
 func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
-	slog.Info("sqlite-server started", "listen", cl.Addr().String(), "admin_listen", al.Addr().String())
+	slog.Info("sqlite-server started", "version", version.Version, "listen", cl.Addr().String(), "admin_listen", al.Addr().String())
 
 	// The background loops outlive HTTP shutdown; closeResources stops them.
 	bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
