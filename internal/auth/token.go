@@ -114,16 +114,46 @@ type Verifier struct {
 
 func unauth(reason string) error { return fmt.Errorf("%w: %s", ErrUnauthenticated, reason) }
 
+// Grant is what a verified token allows. Allows checks it against a database.
+type Grant struct {
+	DatabaseID string
+	TenantID   string
+	ReadOnly   bool
+}
+
+// Allows reports whether the grant covers db. A tenant grant never covers a
+// database with no tenant.
+func (g Grant) Allows(db meta.Database) bool {
+	if g.DatabaseID != "" {
+		return g.DatabaseID == db.ID
+	}
+	return db.TenantID != "" && g.TenantID == db.TenantID
+}
+
 // Authorize verifies token and checks it grants access to db. It returns
 // whether access is read-only. Store failures are returned wrapped, not as
 // ErrUnauthenticated.
 func (v *Verifier) Authorize(ctx context.Context, token string, db meta.Database) (bool, error) {
+	g, err := v.Verify(ctx, token)
+	if err != nil {
+		return false, err
+	}
+	if !g.Allows(db) {
+		return false, fmt.Errorf("%w: token not valid for this database", ErrForbidden)
+	}
+	return g.ReadOnly, nil
+}
+
+// Verify checks the token's signature, claims and store record, without
+// reference to any database. Store failures are returned wrapped, not as
+// ErrUnauthenticated.
+func (v *Verifier) Verify(ctx context.Context, token string) (Grant, error) {
 	v.once.Do(func() { v.cache = lru.New[[32]byte, Claims](claimsCacheSize) })
 	key := sha256.Sum256([]byte(token))
 	c, ok := v.cache.Get(key)
 	if ok {
 		if jwt.NewValidator(jwt.WithTimeFunc(func() time.Time { return now(v.Now) })).Validate(&c) != nil {
-			return false, unauth("invalid token")
+			return Grant{}, unauth("invalid token")
 		}
 	} else {
 		if parseHook != nil {
@@ -133,35 +163,28 @@ func (v *Verifier) Authorize(ctx context.Context, token string, db meta.Database
 			jwt.WithValidMethods([]string{"EdDSA"}),
 			jwt.WithTimeFunc(func() time.Time { return now(v.Now) }),
 		); err != nil {
-			return false, unauth("invalid token")
+			return Grant{}, unauth("invalid token")
 		}
 		if c.validate() != nil || c.ID == "" {
-			return false, unauth("invalid claims")
+			return Grant{}, unauth("invalid claims")
 		}
 		v.cache.Add(key, c)
 	}
 	rec, err := v.Store.GetToken(ctx, c.ID)
 	if errors.Is(err, meta.ErrNotFound) {
-		return false, unauth("unknown token")
+		return Grant{}, unauth("unknown token")
 	}
 	if err != nil {
-		return false, fmt.Errorf("auth: look up token: %w", err)
+		return Grant{}, fmt.Errorf("auth: look up token: %w", err)
 	}
 	if rec.RevokedAt != nil {
-		return false, unauth("token revoked")
+		return Grant{}, unauth("token revoked")
 	}
 	if rec.ExpiresAt != nil && !now(v.Now).Before(*rec.ExpiresAt) {
-		return false, unauth("token expired")
+		return Grant{}, unauth("token expired")
 	}
 	if rec.DatabaseID != c.DatabaseID || rec.TenantID != c.TenantID || rec.Access != c.Access {
-		return false, unauth("token does not match record")
+		return Grant{}, unauth("token does not match record")
 	}
-	if c.DatabaseID != "" {
-		if c.DatabaseID != db.ID {
-			return false, fmt.Errorf("%w: token not valid for this database", ErrForbidden)
-		}
-	} else if db.TenantID == "" || c.TenantID != db.TenantID {
-		return false, fmt.Errorf("%w: token not valid for this database", ErrForbidden)
-	}
-	return c.Access == accessRO, nil
+	return Grant{DatabaseID: c.DatabaseID, TenantID: c.TenantID, ReadOnly: c.Access == accessRO}, nil
 }

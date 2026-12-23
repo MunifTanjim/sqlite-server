@@ -120,6 +120,42 @@ func TestTenantToken(t *testing.T) {
 	}
 }
 
+func TestVerifyAndAllows(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	dbTok, _, err := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "ro"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := e.ver.Verify(ctx, dbTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.ReadOnly || g.DatabaseID != "db1" || g.TenantID != "" {
+		t.Fatalf("grant %+v", g)
+	}
+	if !g.Allows(db("db1", "t1")) || g.Allows(db("db2", "t1")) {
+		t.Fatal("db token must allow its database only")
+	}
+	tenTok, _, err := e.iss.Issue(ctx, Claims{TenantID: "t1", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err = e.ver.Verify(ctx, tenTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.ReadOnly || g.TenantID != "t1" {
+		t.Fatalf("grant %+v", g)
+	}
+	if !g.Allows(db("db1", "t1")) || !g.Allows(db("db2", "t1")) || g.Allows(db("db3", "t2")) || g.Allows(db("db4", "")) {
+		t.Fatal("tenant token must allow its tenant's databases only")
+	}
+	if _, err := e.ver.Verify(ctx, "garbage"); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("bad token: %v", err)
+	}
+}
+
 func TestDBTokenForbiddenOnOtherDB(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

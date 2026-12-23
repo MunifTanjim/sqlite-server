@@ -137,8 +137,35 @@ func TestClientTokenForOtherDB(t *testing.T) {
 	f := newFixture(t)
 	f.createDB("abc")
 	f.createDB("other")
-	if rec := f.post("/db/abc/v3/pipeline", f.token("other")); rec.Code != 403 {
+	rec := f.post("/db/abc/v3/pipeline", f.token("other"))
+	if rec.Code != 404 || strings.TrimSpace(rec.Body.String()) != `{"error":"database not found"}` {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+}
+
+func TestClientAuthBeforeLookup(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("a")
+	err := f.s.store.CreateDatabase(context.Background(), meta.Database{ID: "b", TenantID: "t2", CreatedAt: time.Now(), MaxSizeBytes: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, path, tok string
+		code            int
+	}{
+		{"unknown id, bad token", "/db/nope/v3/pipeline", "garbage", 401},
+		{"existing id, bad token", "/db/a/v3/pipeline", "garbage", 401},
+		{"unknown id, valid token", "/db/nope/v3/pipeline", f.token("a"), 404},
+		{"existing id, token for another db", "/db/b/v3/pipeline", f.token("a"), 404},
+	} {
+		rec := f.post(c.path, c.tok)
+		if rec.Code != c.code {
+			t.Fatalf("%s: status %d: %s", c.name, rec.Code, rec.Body)
+		}
+		if c.code == 404 && strings.TrimSpace(rec.Body.String()) != `{"error":"database not found"}` {
+			t.Fatalf("%s: body %s", c.name, rec.Body)
+		}
 	}
 }
 

@@ -449,6 +449,16 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	grant, err := s.verifier.Verify(ctx, tok)
+	switch {
+	case errors.Is(err, auth.ErrUnauthenticated):
+		writeErr(w, http.StatusUnauthorized, "invalid token")
+		return
+	case err != nil:
+		slog.Error("client: verify token", "db", id, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	db, err := s.store.GetDatabase(ctx, id)
 	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
@@ -459,17 +469,8 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	readOnly, err := s.verifier.Authorize(ctx, tok, db)
-	switch {
-	case errors.Is(err, auth.ErrUnauthenticated):
-		writeErr(w, http.StatusUnauthorized, "invalid token")
-		return
-	case errors.Is(err, auth.ErrForbidden):
-		writeErr(w, http.StatusForbidden, "forbidden")
-		return
-	case err != nil:
-		slog.Error("client: authorize", "db", id, "err", err)
-		writeErr(w, http.StatusInternalServerError, "internal error")
+	if !grant.Allows(db) {
+		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
 	// The slots are held until the hrana handler returns, so they cover the
@@ -512,7 +513,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, Tenant: tenant, ReadOnly: readOnly, Handle: h, Meter: s.meter}))
+	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, Tenant: tenant, ReadOnly: grant.ReadOnly, Handle: h, Meter: s.meter}))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
 	sw := &statusWriter{ResponseWriter: w}
 	s.hrana.ServeHTTP(sw, r2)

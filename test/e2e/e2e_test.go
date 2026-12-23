@@ -222,8 +222,8 @@ func TestGoClient(t *testing.T) {
 	t.Run("token for another database", func(t *testing.T) {
 		bad := e.open(t, "godb", otherTok)
 		_, err := bad.Exec("SELECT 1")
-		if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "forbidden") {
-			t.Fatalf("want 403 forbidden, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "database not found") {
+			t.Fatalf("want 404 database not found, got %v", err)
 		}
 	})
 
