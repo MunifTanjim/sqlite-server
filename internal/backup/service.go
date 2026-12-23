@@ -45,6 +45,18 @@ type Service struct {
 
 	// locks serializes manifest writes and Purge per database id.
 	locks idLocks
+
+	// closing is set by Close; no maintenance is queued after it.
+	closing bool
+	// Close-time maintenance queue; see maintqueue.go. Guarded by mu except
+	// the WaitGroup and Once.
+	maint       map[string]*maintJob
+	maintFailed map[string]time.Time
+	maintQ      chan *maintJob
+	maintCtx    context.Context
+	maintStop   context.CancelFunc
+	maintOnce   sync.Once
+	maintWG     sync.WaitGroup
 }
 
 // runner is a replicator and its sync loop.
@@ -87,6 +99,8 @@ func (s *Service) Start(id string, db engine.DB) {
 		slog.Error("backup: replicator already running; stopping it", "id", id)
 		s.Stop(id)
 	}
+	// The new replicator's own maintenance must not overlap a close-time pass.
+	s.cancelMaintenance(id)
 	ctx, cancel := context.WithCancel(context.Background())
 	rep := newWALReplicator(id, db, s.dbPath(id), s.o)
 	ru := &runner{
@@ -169,9 +183,9 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 }
 
 // Stop ends replication of id: it makes a final sync, truncates the WAL and
-// records a clean stop, then compacts and applies retention unless a
-// shutdown deadline is set. It returns when done or when the final-sync deadline
-// passes. A panic is logged, never propagated.
+// records a clean stop, then queues compaction and retention to run in the
+// background unless a shutdown deadline is set. It returns when the final
+// sync is done or its deadline passes. A panic is logged, never propagated.
 func (s *Service) Stop(id string) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -214,9 +228,7 @@ func (s *Service) stopRunner(ru *runner, deadline time.Time) {
 	// At shutdown the deadline is shared by every database's final sync;
 	// maintenance waits for the next start.
 	if deadline.IsZero() && ctx.Err() == nil {
-		mctx, mcancel := context.WithTimeout(ctx, stopMaintenanceTimeout)
-		ru.rep.maintain(mctx, true)
-		mcancel()
+		s.queueMaintenance(ru.rep.id, ru.rep)
 	}
 }
 
@@ -228,9 +240,11 @@ func (s *Service) SetDeadline(t time.Time) {
 	s.mu.Unlock()
 }
 
-// Close stops every replicator still running, as Stop does.
+// Close stops every replicator still running, as Stop does, and cancels
+// close-time maintenance.
 func (s *Service) Close() error {
 	s.mu.Lock()
+	s.closing = true
 	ids := make([]string, 0, len(s.reps))
 	for id, ru := range s.reps {
 		ids = append(ids, id)
@@ -248,6 +262,7 @@ func (s *Service) Close() error {
 		}()
 	}
 	wg.Wait()
+	s.closeMaintenance()
 	return nil
 }
 

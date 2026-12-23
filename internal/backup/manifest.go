@@ -247,6 +247,7 @@ func (s *Service) Purge(ctx context.Context, id string) error {
 	if active {
 		return fmt.Errorf("backup: cannot purge %s while it is replicating", id)
 	}
+	s.cancelMaintenance(id)
 	unlock, err := s.locks.lock(ctx, id)
 	if err != nil {
 		return fmt.Errorf("backup: purge %s: %w", id, err)

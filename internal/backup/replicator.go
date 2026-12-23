@@ -44,9 +44,9 @@ var (
 	// maintRetry is how long after a failed maintenance pass the next one
 	// runs; after a successful pass it is an hour.
 	maintRetry = 5 * time.Minute
-	// stopMaintenanceTimeout caps the compaction and retention pass in Stop,
+	// closeMaintenanceTimeout caps the compaction and retention pass queued by Stop,
 	// which runs after the final sync.
-	stopMaintenanceTimeout = 2 * time.Second
+	closeMaintenanceTimeout = time.Minute
 	// barrierTimeout bounds the upload made while writers are blocked.
 	barrierTimeout = 2 * time.Second
 	// writerBusyTimeout is how long the barrier waits for the write lock;
@@ -1236,13 +1236,13 @@ func fileCRC64(path string) (int64, error) {
 }
 
 // maintain compacts and applies retention. Unless force is set, it runs at
-// most once per hour, or maintRetry after a failure. Failures are logged.
-func (r *walReplicator) maintain(ctx context.Context, force bool) {
+// most once per hour, or maintRetry after a failure. Failures are logged and
+// reported.
+func (r *walReplicator) maintain(ctx context.Context, force bool) (failed bool) {
 	now := r.now()
 	if !force && now.Before(r.nextMaint) {
-		return
+		return false
 	}
-	failed := false
 	if err := compactHour(ctx, r.store, r.id, now); err != nil {
 		failed = true
 		if ctx.Err() == nil {
@@ -1260,4 +1260,5 @@ func (r *walReplicator) maintain(ctx context.Context, force bool) {
 	} else {
 		r.nextMaint = now.Add(time.Hour)
 	}
+	return failed
 }

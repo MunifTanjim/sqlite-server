@@ -251,43 +251,125 @@ func TestRetentionNoOldSnapshot(t *testing.T) {
 // blockRangeStore blocks GetRange until the context is cancelled.
 type blockRangeStore struct {
 	Store
-	blocked atomic.Int32
+	blocked  atomic.Int32
+	released atomic.Int32
 }
 
 func (s *blockRangeStore) GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
 	s.blocked.Add(1)
 	<-ctx.Done()
+	s.released.Add(1)
 	return nil, ctx.Err()
 }
 
-// TestStopCancelsSlowMaintenance hangs maintenance in the loop and again in
-// Stop: the final sync must stay clean and Stop must return within the cap.
-func TestStopCancelsSlowMaintenance(t *testing.T) {
+// closeWithBlockedMaintenance writes to "a", waits for the sync loop's
+// maintenance to block, then stops replication. It returns how long Stop took
+// and the blocked count once the close-time maintenance has blocked too.
+func closeWithBlockedMaintenance(t *testing.T, h *harness, bs *blockRangeStore) (time.Duration, int32) {
+	t.Helper()
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
+	waitFor(t, "loop maintenance to block", func() bool { return bs.blocked.Load() > 0 })
+	c.Close()
+	before := bs.blocked.Load()
+	start := time.Now()
+	h.stop("a", db)
+	took := time.Since(start)
+	waitFor(t, "close-time maintenance to block", func() bool { return bs.blocked.Load() > before })
+	return took, bs.blocked.Load()
+}
+
+func newBlockingHarness(t *testing.T) (*harness, *blockRangeStore) {
 	var bs *blockRangeStore
 	h := newHarness(t, func(o *Options) {
 		bs = &blockRangeStore{Store: o.Store}
 		o.Store = bs
 	})
-	db := h.open("a")
-	c := h.conn(db)
-	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
-	exec(t, c, "INSERT INTO t (v) VALUES ('one')")
-	deadline := time.Now().Add(10 * time.Second)
-	for bs.blocked.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("maintenance never started")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	c.Close()
-	start := time.Now()
-	h.close("a", db)
-	if d := time.Since(start); d > stopMaintenanceTimeout+time.Second {
-		t.Fatalf("stop took %v", d)
+	return h, bs
+}
+
+// Stop returns after the final sync; close-time maintenance runs afterwards.
+func TestStopDoesNotWaitForMaintenance(t *testing.T) {
+	h, bs := newBlockingHarness(t)
+	took, _ := closeWithBlockedMaintenance(t, h, bs)
+	if took > time.Second {
+		t.Fatalf("stop took %v while maintenance was blocked", took)
 	}
 	if st := h.state("a"); st.CleanChecksum == nil {
 		t.Fatalf("final sync was not clean: %+v", st)
 	}
+}
+
+// Reopening a database cancels its close-time maintenance before the new
+// replicator starts, so the two never overlap.
+func TestStartCancelsCloseMaintenance(t *testing.T) {
+	h, bs := newBlockingHarness(t)
+	_, blocked := closeWithBlockedMaintenance(t, h, bs)
+	db := h.open("a")
+	defer h.stop("a", db)
+	if got := bs.released.Load(); got < blocked {
+		t.Fatalf("close-time maintenance still running after Start (released %d of %d)", got, blocked)
+	}
+}
+
+func TestPurgeCancelsCloseMaintenance(t *testing.T) {
+	h, bs := newBlockingHarness(t)
+	_, blocked := closeWithBlockedMaintenance(t, h, bs)
+	if err := h.svc.Purge(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := bs.released.Load(); got < blocked {
+		t.Fatalf("close-time maintenance still running after Purge (released %d of %d)", got, blocked)
+	}
+}
+
+func TestCloseCancelsCloseMaintenance(t *testing.T) {
+	h, bs := newBlockingHarness(t)
+	_, blocked := closeWithBlockedMaintenance(t, h, bs)
+	start := time.Now()
+	if err := h.svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Close took %v", d)
+	}
+	if got := bs.released.Load(); got < blocked {
+		t.Fatalf("close-time maintenance still running after Close (released %d of %d)", got, blocked)
+	}
+}
+
+// A failed close-time maintenance suppresses the next one for maintRetry.
+func TestCloseMaintenanceBacksOff(t *testing.T) {
+	h := newHarness(t, nil)
+	fs := &failListStore{Store: h.store}
+	fs.fail.Store(true)
+	now := time.Now()
+	o := h.svc.o
+	o.Store = fs
+	o.Now = func() time.Time { return now }
+	h.svc.o.Now = o.Now
+	r := newWALReplicator("m", nil, h.dbPath("m"), o)
+	idle := func() bool {
+		h.svc.mu.Lock()
+		defer h.svc.mu.Unlock()
+		return len(h.svc.maint) == 0
+	}
+
+	h.svc.queueMaintenance("m", r)
+	waitFor(t, "first maintenance", func() bool { return fs.lists.Load() > 0 && idle() })
+	n := fs.lists.Load()
+	now = now.Add(time.Minute)
+	h.svc.queueMaintenance("m", r)
+	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "queue to drain", idle)
+	if got := fs.lists.Load(); got != n {
+		t.Fatalf("failed maintenance retried after 1m (%d more Lists)", got-n)
+	}
+	now = now.Add(maintRetry)
+	h.svc.queueMaintenance("m", r)
+	waitFor(t, "retry after back-off", func() bool { return fs.lists.Load() > n })
 }
 
 // failListStore fails List while fail is set and counts calls.

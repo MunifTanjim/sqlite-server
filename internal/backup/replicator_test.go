@@ -132,7 +132,24 @@ func (h *harness) openWith(id string, opts engine.OpenOptions) engine.DB {
 }
 
 // close stops replication and closes the database like the manager does.
+// close stops replication, waits for the close-time maintenance it queued,
+// and closes the database.
 func (h *harness) close(id string, db engine.DB) {
+	h.t.Helper()
+	h.svc.Stop(id)
+	waitFor(h.t, "close-time maintenance of "+id, func() bool {
+		h.svc.mu.Lock()
+		defer h.svc.mu.Unlock()
+		return h.svc.maint[id] == nil
+	})
+	if err := db.Close(); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// stop stops replication and closes the database without waiting for
+// close-time maintenance.
+func (h *harness) stop(id string, db engine.DB) {
 	h.t.Helper()
 	h.svc.Stop(id)
 	if err := db.Close(); err != nil {
