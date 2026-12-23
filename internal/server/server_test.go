@@ -312,3 +312,18 @@ func TestClientDeletedDBAfterUse(t *testing.T) {
 		t.Fatalf("status %d, want 404: %s", rec.Code, rec.Body)
 	}
 }
+
+func TestDatabaseCloseRequestsTrim(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	if f.s.trimmer.Pending() {
+		t.Fatal("trim pending before any database closed")
+	}
+	if err := f.s.manager.Remove("abc"); err != nil {
+		t.Fatal(err)
+	}
+	if !f.s.trimmer.Pending() {
+		t.Fatal("closing a database did not request a trim")
+	}
+}

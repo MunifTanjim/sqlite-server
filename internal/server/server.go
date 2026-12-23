@@ -30,6 +30,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
+	"github.com/MunifTanjim/sqlite-server/internal/memtrim"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
 )
@@ -52,6 +53,7 @@ type Server struct {
 	slotWait time.Duration
 	meter    *metering.Meter
 	sampler  *metering.Sampler
+	trimmer  *memtrim.Trimmer
 	// backups and backupStore are nil when backups are disabled.
 	backups     *backup.Service
 	backupStore backup.Store
@@ -90,6 +92,9 @@ var flushStatesTimeout = 2 * time.Second
 
 // storageFlushInterval is how often size samples taken on close are written.
 const storageFlushInterval = 5 * time.Second
+
+// trimInterval is the most often freed engine memory is returned to the OS.
+const trimInterval = 30 * time.Second
 
 func New(cfg config.Config) (*Server, error) {
 	cfg = withDefaults(cfg)
@@ -181,7 +186,10 @@ func New(cfg config.Config) (*Server, error) {
 	mopts := dbmanager.Options{
 		IdleTimeout: cfg.IdleTimeout,
 		MaxOpen:     cfg.MaxOpen,
-		OnClose:     func(id string) { s.sampleOnClose(id) },
+		OnClose: func(id string) {
+			s.sampleOnClose(id)
+			s.trimmer.Notify()
+		},
 	}
 	if backups != nil {
 		mopts.OnOpen = backups.Start
@@ -193,6 +201,7 @@ func New(cfg config.Config) (*Server, error) {
 	meter := metering.New(store, sink, metering.Options{FlushInterval: cfg.UsageFlushInterval})
 	s = &Server{
 		cfg:      cfg,
+		trimmer:  memtrim.New(trimInterval),
 		store:    store,
 		manager:  mgr,
 		registry: reg,
@@ -623,6 +632,8 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	go func() { defer s.bg.Done(); s.sampler.Run(bgCtx, s.manager.OpenIDs) }()
 	go func() { defer s.bg.Done(); s.runPurge(bgCtx) }()
 	go func() { defer s.bg.Done(); s.runStorageFlush(bgCtx) }()
+	s.bg.Add(1)
+	go func() { defer s.bg.Done(); s.trimmer.Run(bgCtx) }()
 
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()
