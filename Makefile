@@ -21,4 +21,7 @@ e2e: engine
 release:
 	./scripts/release.sh
 
-.PHONY: build engine test lint e2e release
+smoke:
+	./deploy/linux/smoke.sh
+
+.PHONY: build engine test lint e2e release smoke

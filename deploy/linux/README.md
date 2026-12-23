@@ -10,6 +10,7 @@ front for HTTPS. The files here do not depend on any cloud provider.
 | `sqlite-server.service` | systemd unit |
 | `env.example` | Template for `/etc/sqlite-server/env` |
 | `Caddyfile` | Reverse proxy for `{$DOMAIN}` |
+| `smoke.sh` | Release smoke test (`make smoke`) |
 
 ## Host requirements
 
@@ -99,3 +100,7 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 ## Tests
 
 `bash deploy/linux/test/deploy_test.sh` runs both scripts unprivileged in a temporary tree with stubbed `systemctl`, `mkfs` and `blkid`. It needs no root and touches no real device, `/etc` or systemd. The scripts honour `ROOT=<dir>` (path prefix; the steps that change the real system are skipped), `SYSTEMCTL`, `MKFS` and `BLKID` for this purpose.
+
+## Smoke test
+
+`make smoke` (run from the repository root) builds the release, unpacks it into a temporary directory, starts the server from the unpacked tree on free local ports with JSON logs, and checks `/readyz`, an admin-created database and token, a `SELECT 1` pipeline request, the request counter in `/metrics`, the JSON log format, and a clean exit on SIGTERM with `/readyz` no longer answering 200. It also runs `caddy validate` on the Caddyfile when `caddy` is installed and otherwise prints that it was skipped. It needs `curl`, `jq` and `objdump`, and removes its temporary files on exit.
