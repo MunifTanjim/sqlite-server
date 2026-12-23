@@ -180,14 +180,17 @@ func (s *Service) sweepManifests(ctx context.Context) {
 		}
 		return
 	}
-	var failed int
+	var failed, written int
+	defer func() { s.pendingManifests.Store(int64(len(ids) - written)) }()
 	var firstErr error
 	lastLog := time.Now()
 	for i, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.WriteManifestOf(ctx, id); err != nil {
+		if err := s.WriteManifestOf(ctx, id); err == nil {
+			written++
+		} else {
 			failed++
 			if firstErr == nil {
 				firstErr = err
@@ -202,6 +205,10 @@ func (s *Service) sweepManifests(ctx context.Context) {
 		slog.Error("backup: manifest sweep failed", "failed", failed, "pending", len(ids), "first_error", firstErr)
 	}
 }
+
+// PendingManifests returns the number of manifests the last sweep left
+// pending: the ones that failed, or that it did not reach.
+func (s *Service) PendingManifests() int { return int(s.pendingManifests.Load()) }
 
 // ReadManifests returns the manifest of every database in st, in id order.
 func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {

@@ -391,3 +391,21 @@ func (q *stateQueue) commit(groups []*stateGroup) error {
 	q.stateTxns.Add(1)
 	return nil
 }
+
+// QueuedBackupStates returns the number of backup-state saves and deletes
+// waiting to be written, not counting cancelled ones or the batch being
+// written.
+func (s *Store) QueuedBackupStates() int {
+	q := s.states
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, lane := range [][]*stateItem{q.urgent, q.routine} {
+		for _, it := range lane {
+			if !it.cancelled {
+				n++
+			}
+		}
+	}
+	return n
+}

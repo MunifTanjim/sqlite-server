@@ -76,7 +76,7 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 		timeout = defaultBusyTimeoutMs
 	}
 	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint,
-		maxValueBytes: opts.MaxValueBytes, maxSQLBytes: opts.MaxSQLBytes, gate: make(chan struct{}, 1)}
+		maxValueBytes: opts.MaxValueBytes, maxSQLBytes: opts.MaxSQLBytes, gate: make(chan struct{}, 1), onWriteWait: opts.OnWriteWait}
 	if opts.MaxWALFactor > 0 {
 		d.wal = &walCap{path: path + "-wal", dataPath: path, factor: int64(opts.MaxWALFactor), minCap: opts.MinWALCapBytes, maxPages: int64(opts.MaxPageCount)}
 		d.wal.setPageSize(defaultPageSize)
@@ -142,7 +142,8 @@ type db struct {
 	// connection sends to it before its first write and receives from it when
 	// it no longer holds a write transaction (in the turso profile, when it is
 	// back in autocommit). Blocked senders are served in FIFO order.
-	gate chan struct{}
+	gate        chan struct{}
+	onWriteWait func(time.Duration, bool)
 
 	mu     sync.Mutex
 	keeper engine.Conn
@@ -237,7 +238,7 @@ func (d *db) Connect() (engine.Conn, error) {
 		return nil, err
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
-	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs, wal: d.wal, manualCkpt: d.manualCkpt}
+	c := &conn{lib: d.lib, h: h, gate: d.gate, onWriteWait: d.onWriteWait, busyMs: d.busyMs, wal: d.wal, manualCkpt: d.manualCkpt}
 	if d.lib.profile == ProfileSQLite {
 		c.hooksID = registerHooks(c)
 		progress, authorizer := hookCallbacks()
@@ -307,10 +308,11 @@ type conn struct {
 	h      uintptr
 	closed bool
 
-	gate    chan struct{}
-	holding bool
-	busyMs  int64
-	wal     *walCap
+	gate        chan struct{}
+	onWriteWait func(time.Duration, bool)
+	holding     bool
+	busyMs      int64
+	wal         *walCap
 	// manualCkpt is set when the replicator is the only checkpointer.
 	manualCkpt bool
 	// walExempt skips the WAL cap for this connection.
@@ -416,10 +418,17 @@ func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
 	case <-ctx.Done():
 		return interruptErr(ctx.Err())
 	case <-timer.C:
+		if c.onWriteWait != nil {
+			c.onWriteWait(time.Since(start), true)
+		}
 		return &engine.Error{Code: "SQLITE_BUSY", Message: "database is locked"}
 	}
 	c.holding = true
-	if w := time.Since(start).Milliseconds(); w > 0 {
+	waited := time.Since(start)
+	if c.onWriteWait != nil {
+		c.onWriteWait(waited, false)
+	}
+	if w := waited.Milliseconds(); w > 0 {
 		c.lib.busyTimeout(c.h, int32(max(c.busyMs-w, 1)))
 		c.shortBusy = true
 	}
@@ -663,7 +672,7 @@ func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 	}
 	if rc&0xff == rcInterrupt {
 		if c.quotaStop != "" {
-			return 0, &engine.Error{Code: "QUOTA_EXCEEDED", Message: c.quotaStop}
+			return 0, &engine.Error{Code: engine.QuotaExceededCode, Message: c.quotaStop}
 		}
 		if err := ctx.Err(); err != nil {
 			return 0, interruptErr(err)

@@ -69,7 +69,51 @@ per database or per tenant.
   Requests to `/metrics` are not counted.
 - `sqlite_server_http_request_duration_seconds{class}`: request duration
   histogram, buckets from 1 ms to 60 s.
+- `sqlite_server_databases_open`: databases open or opening.
+- `sqlite_server_database_opens_total`, `sqlite_server_database_closes_total`:
+  databases opened and closed (idle, evicted, removed or at shutdown).
+- `sqlite_server_database_evictions_total`: databases closed to stay within
+  `--max-open`.
+- `sqlite_server_connections_idle`: pooled idle connections across open
+  databases.
+- `sqlite_server_connections_opened_total`: engine connections opened for
+  client requests (pooled reuse is not counted).
+- `sqlite_server_write_wait_seconds`: time statements waited for a database's
+  write queue, histogram, buckets from 1 ms to 10 s. Only waits are observed,
+  including those that timed out.
+- `sqlite_server_write_wait_timeouts_total`: waits for the write queue that
+  hit the busy timeout (`SQLITE_BUSY`).
+- `sqlite_server_concurrency_rejections_total{scope}`: requests rejected with
+  HTTP 503 by `--max-concurrent-per-db` (`scope="database"`) or
+  `--max-concurrent-per-tenant` (`scope="tenant"`).
+- `sqlite_server_quota_rejections_total{kind}`: statements rejected with
+  `QUOTA_EXCEEDED` by the rows read (`kind="read"`) or rows written
+  (`kind="write"`) quota.
+- `sqlite_server_auth_failures_total{reason}`: client requests rejected for
+  their token: `invalid` (missing, malformed, unknown or untrusted),
+  `expired`, `revoked`, or `forbidden` (a valid token for another database,
+  answered with 404).
+- `sqlite_server_usage_flushes_total`, `sqlite_server_usage_flush_failures_total`:
+  usage flushes, and those whose commit to the metadata store failed.
+- `sqlite_server_usage_publish_failures_total`: usage publishes to the sink
+  that failed.
 - The standard Go runtime (`go_*`) and process (`process_*`) metrics.
+
+With backups enabled:
+
+- `sqlite_server_backup_syncs_total`, `sqlite_server_backup_sync_failures_total`:
+  backup syncs, including final syncs at close, and those that failed.
+- `sqlite_server_backup_sync_duration_seconds`: backup sync duration
+  histogram, buckets from 10 ms to 30 s.
+
+  Both include the idle syncs that find nothing to ship: each open database
+  syncs every `--backup-sync-interval`.
+- `sqlite_server_backup_states_queued`: backup-state saves waiting for the
+  metadata writer.
+- `sqlite_server_backup_manifests_pending`: manifests the last sweep (every
+  minute) left pending.
+- `sqlite_server_meta_backup_last_success_timestamp_seconds`: Unix time of the
+  last meta database upload; 0 before the first.
 
 ## Known limitations
 

@@ -427,3 +427,39 @@ func TestVerifierDoesNotCacheFailures(t *testing.T) {
 		t.Fatalf("parsed %d times, want 2", parses)
 	}
 }
+
+func TestFailureReason(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	revoked, jti, _ := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Hour)
+	if err := e.store.RevokeToken(ctx, jti, e.now); err != nil {
+		t.Fatal(err)
+	}
+	expiring, _, _ := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Minute)
+	cached, _, _ := e.iss.Issue(ctx, Claims{DatabaseID: "db1", Access: "rw"}, time.Minute)
+	if _, err := e.ver.Verify(ctx, cached); err != nil {
+		t.Fatal(err)
+	}
+	rowJTI := "row-expired"
+	past := e.now.Add(-time.Minute)
+	if err := e.store.CreateToken(ctx, meta.Token{JTI: rowJTI, DatabaseID: "db1", Access: "rw", CreatedAt: e.now.Add(-time.Hour), ExpiresAt: &past}); err != nil {
+		t.Fatal(err)
+	}
+	rowExpired := sign(t, e.priv, jwt.SigningMethodEdDSA, Claims{DatabaseID: "db1", Access: "rw", RegisteredClaims: jwt.RegisteredClaims{ID: rowJTI}})
+	e.now = e.now.Add(2 * time.Minute)
+	for _, c := range []struct{ name, tok, want string }{
+		{"revoked", revoked, "revoked"},
+		{"expired", expiring, "expired"},
+		{"expired after caching", cached, "expired"},
+		{"expired per stored row", rowExpired, "expired"},
+		{"garbage", "garbage", "invalid"},
+	} {
+		_, err := e.ver.Verify(ctx, c.tok)
+		if !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("%s: got %v", c.name, err)
+		}
+		if got := FailureReason(err); got != c.want {
+			t.Errorf("%s: FailureReason(%v) = %q, want %q", c.name, err, got, c.want)
+		}
+	}
+}

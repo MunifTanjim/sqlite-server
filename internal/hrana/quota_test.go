@@ -3,9 +3,12 @@ package hrana
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
@@ -355,5 +358,40 @@ func TestQuotaWriteBlockedAllowsJournalModeRead(t *testing.T) {
 				t.Fatalf("journal_mode = %q, want wal", got)
 			}
 		})
+	}
+}
+
+func TestHandlerReportsQuotaRejections(t *testing.T) {
+	var mu sync.Mutex
+	var kinds []string
+	f := newHFix(t, HandlerOptions{OnQuotaRejected: func(kind string) {
+		mu.Lock()
+		kinds = append(kinds, kind)
+		mu.Unlock()
+	}}, time.Minute)
+	m := &fakeMeter{}
+	do := func(path, body string) {
+		t.Helper()
+		hd, err := f.m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req = req.WithContext(WithTarget(req.Context(), Target{DBID: "db1", Handle: hd, Meter: m}))
+		rec := httptest.NewRecorder()
+		f.h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+	}
+	do("/v3/pipeline", pipeBody("", exec("CREATE TABLE t(x)"), `{"type":"close"}`))
+	m.set(metering.Status{WriteBlocked: true})
+	do("/v3/pipeline", pipeBody("", exec("INSERT INTO t VALUES (1)"), exec("SELECT 1"), `{"type":"close"}`))
+	m.set(metering.Status{ReadBlocked: true})
+	do("/v3/cursor", `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}}]}}`)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(kinds, ",") != "write,read" {
+		t.Fatalf("rejections %v, want [write read]", kinds)
 	}
 }

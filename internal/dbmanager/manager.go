@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -88,6 +89,9 @@ type entry struct {
 	// trimTimer empties the pool once the entry has been unreferenced for
 	// poolIdleTimeout. Guarded by Manager.mu.
 	trimTimer *time.Timer
+
+	// idleConns is the manager-wide count of pooled connections.
+	idleConns *atomic.Int64
 }
 
 func (e *entry) takeIdle() engine.Conn {
@@ -100,6 +104,7 @@ func (e *entry) takeIdle() engine.Conn {
 	c := e.pool[n-1]
 	e.pool[n-1] = nil
 	e.pool = e.pool[:n-1]
+	e.idleConns.Add(-1)
 	return c
 }
 
@@ -111,6 +116,7 @@ func (e *entry) putIdle(c engine.Conn) bool {
 		return false
 	}
 	e.pool = append(e.pool, c)
+	e.idleConns.Add(1)
 	return true
 }
 
@@ -144,6 +150,7 @@ func (e *entry) cutPoolLocked(n int) []engine.Conn {
 	out := slices.Clone(e.pool[n:])
 	clear(e.pool[n:])
 	e.pool = e.pool[:n]
+	e.idleConns.Add(-int64(len(out)))
 	// Nothing is pooled after closePool, so no Add races finish's Wait.
 	if len(out) > 0 {
 		e.draining.Add(len(out))
@@ -261,6 +268,33 @@ type Manager struct {
 
 	stop chan struct{}
 	done chan struct{}
+
+	opens, closes, evictions, connsOpened atomic.Uint64
+	idleConns                             atomic.Int64
+}
+
+// Stats are the manager's counters since New, and its current sizes.
+type Stats struct {
+	Opens, Closes, Evictions, ConnsOpened uint64
+	// Open is OpenCount; IdleConns is the pooled connections of all databases.
+	Open, IdleConns int
+}
+
+func (m *Manager) Stats() Stats {
+	s := m.Counters()
+	s.Open = m.OpenCount()
+	return s
+}
+
+// Counters is Stats without Open. It reads atomics only and takes no lock.
+func (m *Manager) Counters() Stats {
+	return Stats{
+		Opens:       m.opens.Load(),
+		Closes:      m.closes.Load(),
+		Evictions:   m.evictions.Load(),
+		ConnsOpened: m.connsOpened.Load(),
+		IdleConns:   int(m.idleConns.Load()),
+	}
 }
 
 func New(e engine.Engine, dataDir string, o Options) *Manager {
@@ -355,10 +389,11 @@ func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOption
 // openNew is called with m.mu held and releases it.
 func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
 	e := &entry{
-		id:     id,
-		refs:   1,
-		ready:  make(chan struct{}),
-		closed: make(chan struct{}),
+		id:        id,
+		refs:      1,
+		ready:     make(chan struct{}),
+		closed:    make(chan struct{}),
+		idleConns: &m.idleConns,
 	}
 	m.entries[id] = e
 	evicted := m.evictLocked(len(m.entries) - m.maxOpen)
@@ -366,6 +401,9 @@ func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOption
 	m.finishAll(evicted)
 
 	db, err := m.open(id, opts)
+	if err == nil {
+		m.opens.Add(1)
+	}
 	if err == nil && m.onOpen != nil {
 		// Runs before ready is closed, so concurrent Acquires of this id and
 		// the final release (hence BeforeClose) are ordered after it.
@@ -431,6 +469,7 @@ func (m *Manager) finish(p pendingClose) {
 		if err := p.db.Close(); err != nil {
 			slog.Error("close database", "id", p.e.id, "error", err)
 		}
+		m.closes.Add(1)
 		if m.onClose != nil {
 			m.onClose(p.e.id)
 		}
@@ -476,6 +515,7 @@ func (m *Manager) evictLocked(n int) []pendingClose {
 		}
 		out = append(out, m.detachLocked(back.Value.(*entry)))
 	}
+	m.evictions.Add(uint64(len(out)))
 	return out
 }
 
@@ -550,6 +590,7 @@ func (h *Handle) Connect() (engine.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	h.m.connsOpened.Add(1)
 	return &pooledConn{conn: c, e: h.e}, nil
 }
 

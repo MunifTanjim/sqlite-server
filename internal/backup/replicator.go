@@ -85,6 +85,7 @@ type walReplicator struct {
 	now              func() time.Time
 	snapshotInterval time.Duration
 	retention        time.Duration
+	onSync           func(time.Duration, error)
 
 	// nextMaint is when compaction and retention are next due: an hour
 	// after a successful pass, maintRetry after a failed one. Only the
@@ -153,6 +154,7 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		now:              o.Now,
 		snapshotInterval: o.SnapshotInterval,
 		retention:        o.Retention,
+		onSync:           o.OnSync,
 		st:               meta.BackupState{DatabaseID: id},
 		stopping:         make(chan struct{}),
 	}
@@ -171,7 +173,18 @@ func (r *walReplicator) markStopping() {
 }
 
 func (r *walReplicator) Sync(ctx context.Context) error {
-	return r.syncLocked(ctx)
+	start := time.Now()
+	err := r.syncLocked(ctx)
+	if !errors.Is(err, errClosed) && (err == nil || ctx.Err() == nil) {
+		r.reportSync(start, err)
+	}
+	return err
+}
+
+func (r *walReplicator) reportSync(start time.Time, err error) {
+	if r.onSync != nil {
+		r.onSync(time.Since(start), err)
+	}
 }
 
 func (r *walReplicator) syncLocked(ctx context.Context) (err error) {
@@ -210,13 +223,16 @@ func (r *walReplicator) Close(ctx context.Context) error {
 	}
 	r.closed = true
 	defer r.closeConns()
-	if err := ctx.Err(); err != nil {
-		return err
+	start := time.Now()
+	err := ctx.Err()
+	if err == nil {
+		err = r.init(ctx)
 	}
-	if err := r.init(ctx); err != nil {
-		return err
+	if err == nil {
+		err = r.finalSync(ctx)
 	}
-	return r.finalSync(ctx)
+	r.reportSync(start, err)
+	return err
 }
 
 func (r *walReplicator) closeConns() {

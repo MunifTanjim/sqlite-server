@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -578,4 +580,236 @@ func TestCursorStreamsThroughMetrics(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	<-rest
+}
+
+// series returns the value of the series named exactly s (with its labels,
+// as written in the exposition format), and whether it is present.
+func series(body, s string) (float64, bool) {
+	for _, line := range strings.Split(body, "\n") {
+		if v, ok := strings.CutPrefix(line, s+" "); ok {
+			var f float64
+			if _, err := fmt.Sscan(v, &f); err == nil {
+				return f, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (f *fixture) pipelineSQL(id, tok, baton string, closeStream bool, stmts ...string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	var reqs []string
+	for _, q := range stmts {
+		reqs = append(reqs, fmt.Sprintf(`{"type":"execute","stmt":{"sql":%q}}`, q))
+	}
+	if closeStream {
+		reqs = append(reqs, `{"type":"close"}`)
+	}
+	b := "null"
+	if baton != "" {
+		b = strconv.Quote(baton)
+	}
+	req := httptest.NewRequest("POST", "/db/"+id+"/v3/pipeline", strings.NewReader(`{"baton":`+b+`,"requests":[`+strings.Join(reqs, ",")+`]}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	f.s.ClientHandler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		f.t.Fatalf("%v: status %d: %s", stmts, rec.Code, rec.Body)
+	}
+	return rec
+}
+
+// contendWrite makes one writer wait on the write gate of id behind an open
+// write transaction. A writer that reaches the gate only after the commit
+// does not wait, so it retries until the wait is counted.
+func (f *fixture) contendWrite(id, tok string) {
+	f.t.Helper()
+	const waits = "sqlite_server_write_wait_seconds_count"
+	start, _ := series(f.scrape(), waits)
+	for range 5 {
+		var open struct{ Baton string }
+		if err := json.Unmarshal(f.pipelineSQL(id, tok, "", false, "BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)").Body.Bytes(), &open); err != nil || open.Baton == "" {
+			f.t.Fatalf("no baton: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.pipelineSQL(id, tok, "", true, "INSERT INTO t VALUES (2)")
+		}()
+		time.Sleep(100 * time.Millisecond)
+		f.pipelineSQL(id, tok, open.Baton, true, "COMMIT")
+		<-done
+		if n, _ := series(f.scrape(), waits); n > start {
+			return
+		}
+	}
+	f.t.Fatal("no write waited on the gate")
+}
+
+func TestComponentMetrics(t *testing.T) {
+	f := backupFixture(t)
+	f.createDB("abc")
+	f.createDB("other")
+	tok := f.token("abc")
+	before := f.scrape()
+
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.contendWrite("abc", tok)
+
+	f.s.limiter = newDBLimiter(1)
+	f.s.slotWait = 50 * time.Millisecond
+	release, ok := f.s.limiter.acquire(context.Background(), "abc", time.Second)
+	if !ok {
+		t.Fatal("acquire")
+	}
+	if rec := f.post("/db/abc/v3/pipeline", tok); rec.Code != 503 {
+		t.Fatalf("full limiter: status %d", rec.Code)
+	}
+	release()
+
+	if rec := f.post("/db/abc/v3/pipeline", "garbage"); rec.Code != 401 {
+		t.Fatalf("bad token: status %d", rec.Code)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", ""); rec.Code != 401 {
+		t.Fatalf("no token: status %d", rec.Code)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", f.token("other")); rec.Code != 404 {
+		t.Fatalf("token for another database: status %d", rec.Code)
+	}
+	past := &auth.Issuer{Key: f.issuer.Key, Store: f.s.store, Now: func() time.Time { return time.Now().Add(-2 * time.Hour) }}
+	expired, _, err := past.Issue(context.Background(), auth.Claims{DatabaseID: "abc", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", expired); rec.Code != 401 {
+		t.Fatalf("expired token: status %d", rec.Code)
+	}
+	revoked, jti, err := f.issuer.Issue(context.Background(), auth.Claims{DatabaseID: "abc", Access: "rw"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.store.RevokeToken(context.Background(), jti, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", revoked); rec.Code != 401 {
+		t.Fatalf("revoked token: status %d", rec.Code)
+	}
+
+	if rec := f.admin("PATCH", "/v1/databases/abc", `{"rows_written_quota":1}`); rec.Code != 200 {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+	}
+	if rec := f.pipelineSQL("abc", tok, "", true, "INSERT INTO t VALUES (3)"); !strings.Contains(rec.Body.String(), "QUOTA_EXCEEDED") {
+		t.Fatalf("write over quota not blocked: %s", rec.Body)
+	}
+
+	f.waitSynced("abc")
+	if err := f.s.meter.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.metaBackup.Final(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	open := f.scrape()
+	if err := f.s.manager.Remove("abc"); err != nil {
+		t.Fatal(err)
+	}
+	after := f.scrape()
+
+	type change struct {
+		series string
+		from   string // scrape the change is measured from: before or open
+		atLeast,
+		atMost float64
+	}
+	inf := math.Inf(1)
+	for _, c := range []change{
+		{"sqlite_server_databases_open", "before", 1, 1},
+		{"sqlite_server_database_opens_total", "before", 1, 1},
+		{"sqlite_server_connections_opened_total", "before", 2, inf},
+		{"sqlite_server_connections_idle", "before", 1, inf},
+		{"sqlite_server_write_wait_seconds_count", "before", 1, inf},
+		{"sqlite_server_write_wait_timeouts_total", "before", 0, 0},
+		{`sqlite_server_concurrency_rejections_total{scope="database"}`, "before", 1, 1},
+		{`sqlite_server_concurrency_rejections_total{scope="tenant"}`, "before", 0, 0},
+		{`sqlite_server_auth_failures_total{reason="invalid"}`, "before", 2, 2},
+		{`sqlite_server_auth_failures_total{reason="expired"}`, "before", 1, 1},
+		{`sqlite_server_auth_failures_total{reason="revoked"}`, "before", 1, 1},
+		{`sqlite_server_auth_failures_total{reason="forbidden"}`, "before", 1, 1},
+		{`sqlite_server_quota_rejections_total{kind="write"}`, "before", 1, 1},
+		{`sqlite_server_quota_rejections_total{kind="read"}`, "before", 0, 0},
+		{"sqlite_server_backup_syncs_total", "before", 1, inf},
+		{"sqlite_server_backup_sync_failures_total", "before", 0, 0},
+		{"sqlite_server_backup_sync_duration_seconds_count", "before", 1, inf},
+		{"sqlite_server_backup_states_queued", "before", 0, 0},
+		{"sqlite_server_backup_manifests_pending", "before", 0, 0},
+		{"sqlite_server_usage_flushes_total", "before", 1, 1},
+		{"sqlite_server_usage_flush_failures_total", "before", 0, 0},
+		{"sqlite_server_usage_publish_failures_total", "before", 0, 0},
+		{"sqlite_server_databases_open", "open", -1, -1},
+		{"sqlite_server_database_closes_total", "open", 1, 1},
+		{"sqlite_server_database_evictions_total", "open", 0, 0},
+	} {
+		base := before
+		if c.from == "open" {
+			base = open
+		}
+		end := open
+		if c.from == "open" {
+			end = after
+		}
+		v0, ok0 := series(base, c.series)
+		v1, ok1 := series(end, c.series)
+		if !ok0 || !ok1 {
+			t.Errorf("%s missing", c.series)
+			continue
+		}
+		if d := v1 - v0; d < c.atLeast || d > c.atMost {
+			t.Errorf("%s changed by %v, want [%v, %v]", c.series, d, c.atLeast, c.atMost)
+		}
+	}
+	v0, _ := series(before, "sqlite_server_meta_backup_last_success_timestamp_seconds")
+	v1, _ := series(open, "sqlite_server_meta_backup_last_success_timestamp_seconds")
+	if v0 != 0 || v1 < float64(time.Now().Add(-time.Minute).Unix()) {
+		t.Errorf("meta backup last success %v -> %v", v0, v1)
+	}
+}
+
+func TestBackupMetricsOnlyWithBackups(t *testing.T) {
+	body := newFixture(t).scrape()
+	for _, name := range []string{"sqlite_server_backup_", "sqlite_server_meta_backup_"} {
+		if strings.Contains(body, name) {
+			t.Errorf("%s* exported with backups disabled", name)
+		}
+	}
+	if !strings.Contains(body, "sqlite_server_databases_open ") {
+		t.Error("component metrics missing")
+	}
+}
+
+func TestMetricsStayBoundedAfterChurn(t *testing.T) {
+	f := newFixture(t)
+	churn := func(from, to int) int {
+		t.Helper()
+		for i := from; i < to; i++ {
+			id := fmt.Sprintf("churn%03d", i)
+			f.createDB(id)
+			if rec := f.post("/db/"+id+"/v3/pipeline", f.token(id)); rec.Code != 200 {
+				t.Fatalf("%s: status %d", id, rec.Code)
+			}
+			if err := f.s.manager.Remove(id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n := 0
+		for _, line := range strings.Split(f.scrape(), "\n") {
+			if strings.HasPrefix(line, "sqlite_server_") {
+				n++
+			}
+		}
+		return n
+	}
+	one := churn(0, 1)
+	if all := churn(1, 200); all != one {
+		t.Fatalf("%d sqlite_server_ lines after 200 databases, %d after 1", all, one)
+	}
 }

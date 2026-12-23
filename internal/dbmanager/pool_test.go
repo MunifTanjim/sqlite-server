@@ -478,3 +478,44 @@ func TestPoolShrinkReleasesMemory(t *testing.T) {
 		t.Fatalf("ReleaseMemory calls = %d, want 1", n)
 	}
 }
+
+func TestStats(t *testing.T) {
+	m := newPoolManager(t, Options{IdleTimeout: time.Hour, MaxOpen: 1})
+	acq := func(id string) *Handle {
+		t.Helper()
+		h, err := m.Acquire(context.Background(), id, engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h := acq("a")
+	c1, c2 := connectT(t, h), connectT(t, h)
+	closeT(t, c1)
+	closeT(t, c2)
+	h.Release() // keeps one idle connection
+	if got, want := m.Stats(), (Stats{Opens: 1, ConnsOpened: 2, Open: 1, IdleConns: 1}); got != want {
+		t.Fatalf("after open: %+v, want %+v", got, want)
+	}
+	acq("b").Release() // evicts a at MaxOpen
+	if got, want := m.Stats(), (Stats{Opens: 2, Closes: 1, Evictions: 1, ConnsOpened: 2, Open: 1}); got != want {
+		t.Fatalf("after eviction: %+v, want %+v", got, want)
+	}
+
+	idle := newPoolManager(t, Options{IdleTimeout: 20 * time.Millisecond})
+	h, err := idle.Acquire(context.Background(), "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	deadline := time.Now().Add(5 * time.Second)
+	for idle.Stats().Closes == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("database not closed when idle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, want := idle.Stats(), (Stats{Opens: 1, Closes: 1}); got != want {
+		t.Fatalf("after idle close: %+v, want %+v", got, want)
+	}
+}

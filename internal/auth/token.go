@@ -115,6 +115,33 @@ type Verifier struct {
 
 func unauth(reason string) error { return fmt.Errorf("%w: %s", ErrUnauthenticated, reason) }
 
+var (
+	errExpired = errors.New("token expired")
+	errRevoked = errors.New("token revoked")
+)
+
+func unauthErr(err error) error { return fmt.Errorf("%w: %w", ErrUnauthenticated, err) }
+
+// FailureReason classifies an ErrUnauthenticated error from Verify as
+// "expired", "revoked" or "invalid".
+func FailureReason(err error) string {
+	switch {
+	case errors.Is(err, errExpired):
+		return "expired"
+	case errors.Is(err, errRevoked):
+		return "revoked"
+	}
+	return "invalid"
+}
+
+// claimsError is the error for a token whose claims fail validation.
+func claimsError(err error) error {
+	if errors.Is(err, jwt.ErrTokenExpired) {
+		return unauthErr(errExpired)
+	}
+	return unauth("invalid token")
+}
+
 // Grant is what a verified token allows. Allows checks it against a database.
 type Grant struct {
 	DatabaseID string
@@ -153,8 +180,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Grant, error) {
 	key := sha256.Sum256([]byte(token))
 	c, ok := v.cache.Get(key)
 	if ok {
-		if jwt.NewValidator(jwt.WithTimeFunc(func() time.Time { return now(v.Now) })).Validate(&c) != nil {
-			return Grant{}, unauth("invalid token")
+		if err := jwt.NewValidator(jwt.WithTimeFunc(func() time.Time { return now(v.Now) })).Validate(&c); err != nil {
+			return Grant{}, claimsError(err)
 		}
 	} else {
 		if parseHook != nil {
@@ -164,7 +191,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Grant, error) {
 			jwt.WithValidMethods([]string{"EdDSA"}),
 			jwt.WithTimeFunc(func() time.Time { return now(v.Now) }),
 		); err != nil {
-			return Grant{}, unauth("invalid token")
+			return Grant{}, claimsError(err)
 		}
 		if c.validate() != nil || c.ID == "" {
 			return Grant{}, unauth("invalid claims")
@@ -179,10 +206,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Grant, error) {
 		return Grant{}, fmt.Errorf("auth: look up token: %w", err)
 	}
 	if rec.RevokedAt != nil {
-		return Grant{}, unauth("token revoked")
+		return Grant{}, unauthErr(errRevoked)
 	}
 	if rec.ExpiresAt != nil && !now(v.Now).Before(*rec.ExpiresAt) {
-		return Grant{}, unauth("token expired")
+		return Grant{}, unauthErr(errExpired)
 	}
 	if rec.DatabaseID != c.DatabaseID || rec.TenantID != c.TenantID || rec.Access != c.Access {
 		return Grant{}, unauth("token does not match record")

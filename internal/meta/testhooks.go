@@ -9,12 +9,3 @@ func SetPutStateHookForTesting(fn func(BackupState) error) (restore func()) {
 	putStateHook = fn
 	return func() { putStateHook = prev }
 }
-
-// QueuedBackupStates returns the number of backup states waiting for the
-// writer, not counting the batch being written.
-func (s *Store) QueuedBackupStates() int {
-	q := s.states
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.urgent) + len(q.routine)
-}

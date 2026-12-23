@@ -905,6 +905,66 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("WriteGateWaitCallback", func(t *testing.T) {
+		type wait struct {
+			d        time.Duration
+			timedOut bool
+		}
+		waits := make(chan wait, 4)
+		db, _ := open(t, e, engine.OpenOptions{
+			BusyTimeout: 300 * time.Millisecond,
+			OnWriteWait: func(d time.Duration, timedOut bool) { waits <- wait{d, timedOut} },
+		})
+		a := connect(t, db)
+		b := connect(t, db)
+		exec(t, a, "CREATE TABLE t (v)")
+		exec(t, a, "INSERT INTO t VALUES (0)")
+		select {
+		case w := <-waits:
+			t.Fatalf("callback without contention: %+v", w)
+		default:
+		}
+		exec(t, a, "BEGIN IMMEDIATE")
+		_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (1)"}, nil)
+		wantCode(t, err, "SQLITE_BUSY", "")
+		select {
+		case w := <-waits:
+			if !w.timedOut || w.d < 250*time.Millisecond {
+				t.Errorf("timeout reported as %+v", w)
+			}
+		default:
+			t.Fatal("no callback for the timed-out writer")
+		}
+		exec(t, a, "COMMIT")
+		// A writer that reaches the gate only after the commit does not wait,
+		// so the contention is retried until a wait is reported.
+		b.SetBusyTimeout(5 * time.Second)
+		for attempt := 0; ; attempt++ {
+			exec(t, a, "BEGIN IMMEDIATE")
+			done := make(chan error, 1)
+			go func() {
+				_, err := b.Execute(context.Background(), engine.Stmt{SQL: "INSERT INTO t VALUES (2)"}, nil)
+				done <- err
+			}()
+			time.Sleep(50 * time.Millisecond)
+			exec(t, a, "COMMIT")
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case w := <-waits:
+				if w.timedOut || w.d <= 0 {
+					t.Errorf("wait reported as %+v", w)
+				}
+				return
+			default:
+			}
+			if attempt == 9 {
+				t.Fatal("no callback for a writer that waited")
+			}
+		}
+	})
+
 	t.Run("WriteGateDoesNotBlockReaders", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{BusyTimeout: 300 * time.Millisecond})
 		a := connect(t, db)

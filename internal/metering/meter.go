@@ -149,6 +149,22 @@ type Meter struct {
 	// commitSeq is odd while a commit has a batch in flight.
 	commitSeq uint64
 	closed    bool
+
+	flushes, flushFailures, publishFailures atomic.Uint64
+}
+
+// Stats are the meter's counters: flushes run, flushes whose store commit
+// failed, and failed sink publishes.
+type Stats struct {
+	Flushes, FlushFailures, PublishFailures uint64
+}
+
+func (m *Meter) Stats() Stats {
+	return Stats{
+		Flushes:         m.flushes.Load(),
+		FlushFailures:   m.flushFailures.Load(),
+		PublishFailures: m.publishFailures.Load(),
+	}
 }
 
 // statusLoad is a cache load in progress for one database. done is closed
@@ -378,7 +394,11 @@ func (m *Meter) Flush(ctx context.Context) error {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
 
+	m.flushes.Add(1)
 	deltas, err := m.commit(ctx)
+	if err != nil {
+		m.flushFailures.Add(1)
+	}
 	if err != nil || len(deltas) == 0 || m.sink == nil {
 		return err
 	}
@@ -409,6 +429,7 @@ func (m *Meter) Flush(ctx context.Context) error {
 		return nil
 	}
 	if err := m.sink.Publish(pctx, recs); err != nil {
+		m.publishFailures.Add(1)
 		m.opts.Logger.Error("metering: publish usage", "records", len(recs), "err", err)
 	}
 	return nil

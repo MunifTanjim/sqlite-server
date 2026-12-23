@@ -50,6 +50,10 @@ type Stmt struct {
 // statement can count somewhat more rows than the limit before it stops.
 type RowLimits struct{ Read, Written uint64 }
 
+// QuotaExceededCode is the error code of a statement stopped or rejected by
+// a rows read or rows written quota.
+const QuotaExceededCode = "QUOTA_EXCEEDED"
+
 // Messages of the QUOTA_EXCEEDED errors for rows read and rows written.
 const (
 	ReadQuotaMessage  = "rows read quota exceeded for this month"
@@ -125,6 +129,11 @@ type OpenOptions struct {
 	// the WAL. 0 means no cap.
 	MaxWALFactor   int
 	MinWALCapBytes int64
+	// OnWriteWait, if set, is called with the time waited each time a
+	// statement had to wait for the database's write queue: when it got the
+	// queue (timedOut false) or gave up at the busy timeout (timedOut true).
+	// It runs on the statement's goroutine.
+	OnWriteWait func(wait time.Duration, timedOut bool)
 }
 
 // WALCapConn is implemented by a Conn of an engine that caps the WAL. The

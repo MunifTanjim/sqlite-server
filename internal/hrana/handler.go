@@ -31,6 +31,8 @@ type HandlerOptions struct {
 	// RequestTimeout bounds each pipeline and cursor request as a whole. Zero
 	// means no limit.
 	RequestTimeout time.Duration
+	// OnQuotaRejected is passed to each stream.
+	OnQuotaRejected func(kind string)
 }
 
 type handler struct {
@@ -153,7 +155,7 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter})
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter, OnQuotaRejected: h.opts.OnQuotaRejected})
 	if err != nil {
 		// query_only may be in an unknown state.
 		discardConn(conn)

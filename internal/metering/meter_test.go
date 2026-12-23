@@ -1085,3 +1085,36 @@ func TestStatusRowsLeft(t *testing.T) {
 		t.Fatalf("no quota: %+v, want 0 left", st)
 	}
 }
+
+type failSink struct{}
+
+func (failSink) Publish(context.Context, []Record) error { return errInjected }
+
+func TestMeterStats(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 0, 0)
+	ctx := context.Background()
+	e.m.Record("a", 1, 1)
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.m.Stats(), (Stats{Flushes: 1}); got != want {
+		t.Fatalf("after a flush: %+v, want %+v", got, want)
+	}
+	e.m.Record("a", 1, 1)
+	e.cs.failApply.Store(true)
+	if err := e.m.Flush(ctx); !errors.Is(err, errInjected) {
+		t.Fatalf("want injected error, got %v", err)
+	}
+	e.cs.failApply.Store(false)
+	if got, want := e.m.Stats(), (Stats{Flushes: 2, FlushFailures: 1}); got != want {
+		t.Fatalf("after a failed flush: %+v, want %+v", got, want)
+	}
+	e.m.sink = failSink{}
+	if err := e.m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.m.Stats(), (Stats{Flushes: 3, FlushFailures: 1, PublishFailures: 1}); got != want {
+		t.Fatalf("after a failed publish: %+v, want %+v", got, want)
+	}
+}

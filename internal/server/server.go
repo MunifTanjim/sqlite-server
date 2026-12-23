@@ -155,6 +155,7 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, fmt.Errorf("server: --usage-sink: %w", err)
 	}
+	mx := metrics.New()
 	var backups *backup.Service
 	var backupStore backup.Store
 	var metaBackup *backup.MetaBackup
@@ -178,6 +179,7 @@ func New(cfg config.Config) (*Server, error) {
 			SyncInterval:     cfg.BackupSyncInterval,
 			SnapshotInterval: cfg.BackupSnapshotInterval,
 			Retention:        cfg.BackupRetention,
+			OnSync:           mx.ObserveBackupSync,
 		})
 		metaBackup = &backup.MetaBackup{
 			Store:    backupStore,
@@ -207,7 +209,7 @@ func New(cfg config.Config) (*Server, error) {
 	s = &Server{
 		cfg:      cfg,
 		trimmer:  memtrim.New(trimInterval),
-		metrics:  metrics.New(),
+		metrics:  mx,
 		store:    store,
 		manager:  mgr,
 		registry: reg,
@@ -220,6 +222,7 @@ func New(cfg config.Config) (*Server, error) {
 			WriteTimeout:      2 * cfg.StreamTimeout,
 			StatementTimeout:  cfg.StatementTimeout,
 			RequestTimeout:    cfg.RequestTimeout,
+			OnQuotaRejected:   mx.RejectQuota,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		tenants:  newDBLimiter(cfg.MaxConcurrentPerTenant),
@@ -236,6 +239,7 @@ func New(cfg config.Config) (*Server, error) {
 		backupStore: backupStore,
 		metaBackup:  metaBackup,
 	}
+	s.registerComponentMetrics()
 	adminH := admin.NewHandler(admin.Deps{
 		Store:    store,
 		Issuer:   &auth.Issuer{Key: key, Store: store},
@@ -260,6 +264,48 @@ func New(cfg config.Config) (*Server, error) {
 	}
 	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: s.instrumentAdmin(adminH), ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
+}
+
+// registerComponentMetrics exports the counters of the database manager,
+// the meter and, when backups are enabled, the backup service.
+func (s *Server) registerComponentMetrics() {
+	m := s.metrics
+	mgr := s.manager.Counters
+	m.GaugeFunc("sqlite_server_databases_open", "Databases open or opening.",
+		func() float64 { return float64(s.manager.OpenCount()) })
+	m.CounterFunc("sqlite_server_database_opens_total", "Databases opened.",
+		func() float64 { return float64(mgr().Opens) })
+	m.CounterFunc("sqlite_server_database_closes_total", "Databases closed: idle, evicted, removed or at shutdown.",
+		func() float64 { return float64(mgr().Closes) })
+	m.CounterFunc("sqlite_server_database_evictions_total", "Databases closed to stay within --max-open.",
+		func() float64 { return float64(mgr().Evictions) })
+	m.GaugeFunc("sqlite_server_connections_idle", "Pooled idle connections of open databases.",
+		func() float64 { return float64(mgr().IdleConns) })
+	m.CounterFunc("sqlite_server_connections_opened_total", "Engine connections opened for client requests.",
+		func() float64 { return float64(mgr().ConnsOpened) })
+	meter := s.meter.Stats
+	m.CounterFunc("sqlite_server_usage_flushes_total", "Usage flushes.",
+		func() float64 { return float64(meter().Flushes) })
+	m.CounterFunc("sqlite_server_usage_flush_failures_total", "Usage flushes whose commit to the metadata store failed.",
+		func() float64 { return float64(meter().FlushFailures) })
+	m.CounterFunc("sqlite_server_usage_publish_failures_total", "Usage publishes to the sink that failed.",
+		func() float64 { return float64(meter().PublishFailures) })
+	if s.backups == nil {
+		return
+	}
+	m.RegisterBackups()
+	m.GaugeFunc("sqlite_server_backup_states_queued", "Backup-state saves waiting for the metadata writer.",
+		func() float64 { return float64(s.store.QueuedBackupStates()) })
+	m.GaugeFunc("sqlite_server_backup_manifests_pending", "Manifests the last sweep left pending.",
+		func() float64 { return float64(s.backups.PendingManifests()) })
+	m.GaugeFunc("sqlite_server_meta_backup_last_success_timestamp_seconds", "Unix time of the last meta database upload; 0 before the first.",
+		func() float64 {
+			t := s.metaBackup.LastSuccess()
+			if t.IsZero() {
+				return 0
+			}
+			return float64(t.UnixNano()) / 1e9
+		})
 }
 
 // prepareEngineTempDir checks that dir is a writable directory and points the
@@ -530,6 +576,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, ok := bearerToken(r)
 	if !ok {
+		s.metrics.AuthFailure("invalid")
 		writeErr(w, http.StatusUnauthorized, "missing bearer token")
 		return
 	}
@@ -537,6 +584,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	grant, err := s.verifier.Verify(ctx, tok)
 	switch {
 	case errors.Is(err, auth.ErrUnauthenticated):
+		s.metrics.AuthFailure(auth.FailureReason(err))
 		writeErr(w, http.StatusUnauthorized, "invalid token")
 		return
 	case err != nil:
@@ -555,6 +603,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !grant.Allows(db) {
+		s.metrics.AuthFailure("forbidden")
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
@@ -566,12 +615,14 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	slotDeadline := time.Now().Add(s.slotWait)
 	releaseSlot, ok := s.limiter.acquire(ctx, id, s.slotWait)
 	if !ok {
+		s.metrics.RejectConcurrency("database")
 		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this database")
 		return
 	}
 	defer releaseSlot()
 	releaseTenant, ok := s.tenants.acquire(ctx, tenant, time.Until(slotDeadline))
 	if !ok {
+		s.metrics.RejectConcurrency("tenant")
 		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this tenant")
 		return
 	}
@@ -583,6 +634,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		MaxSQLBytes:      s.cfg.MaxRequestBytes,
 		MaxWALFactor:     s.cfg.MaxWALFactor,
 		MinWALCapBytes:   s.cfg.MinWALCapBytes,
+		OnWriteWait:      s.metrics.ObserveWriteWait,
 	})
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrUnavailable) {

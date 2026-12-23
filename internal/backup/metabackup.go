@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -28,6 +29,17 @@ type MetaBackup struct {
 
 	mu   sync.Mutex // serializes uploads and guards last
 	last fileSig
+
+	lastSuccess atomic.Int64 // Unix nanoseconds; 0 before the first upload
+}
+
+// LastSuccess returns when the last upload finished, or the zero time.
+func (m *MetaBackup) LastSuccess() time.Time {
+	ns := m.lastSuccess.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // fileSig is the size and mtime of meta.db and meta.db-wal.
@@ -96,6 +108,7 @@ func (m *MetaBackup) uploadLocked(ctx context.Context) error {
 		return err
 	}
 	m.last = s
+	m.lastSuccess.Store(time.Now().UnixNano())
 	return nil
 }
 

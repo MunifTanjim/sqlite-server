@@ -834,3 +834,31 @@ func TestStateQueueFlushIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQueuedBackupStates(t *testing.T) {
+	bl := newBlocker()
+	setStateHook(t, bl.hook)
+	s := openTest(t)
+	blockRes := bl.start(t, s)
+	errs := queueRoutine(t, s, 3)
+	ctx, cancel := context.WithCancel(context.Background())
+	res := make(chan error, 1)
+	go func() { res <- s.PutBackupState(ctx, BackupState{DatabaseID: "x"}) }()
+	waitQueued(t, s, 4)
+	if n := s.QueuedBackupStates(); n != 4 {
+		t.Fatalf("queued = %d, want 4", n)
+	}
+	cancel()
+	<-res
+	if n := s.QueuedBackupStates(); n != 3 {
+		t.Fatalf("queued after a cancel = %d, want 3", n)
+	}
+	bl.unblock()
+	if err := <-blockRes; err != nil {
+		t.Fatal(err)
+	}
+	drain(t, errs, 3)
+	if n := s.QueuedBackupStates(); n != 0 {
+		t.Fatalf("queued after the writes = %d, want 0", n)
+	}
+}

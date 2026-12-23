@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -23,6 +24,10 @@ type Options struct {
 	SyncInterval, SnapshotInterval, Retention time.Duration
 	// Now defaults to time.Now.
 	Now func() time.Time
+	// OnSync, if set, is called after each sync with its duration and
+	// result; a routine sync cut short by Stop is not reported. Final syncs
+	// are always reported, including ones whose deadline passed during Stop.
+	OnSync func(d time.Duration, err error)
 }
 
 // Status is the backup status of one database.
@@ -45,6 +50,10 @@ type Service struct {
 
 	// locks serializes manifest writes and Purge per database id.
 	locks idLocks
+
+	// pendingManifests is the number of manifests the last sweep left
+	// pending.
+	pendingManifests atomic.Int64
 
 	// closing is set by Close; no maintenance is queued after it.
 	closing bool

@@ -46,6 +46,9 @@ type StreamOptions struct {
 	// disables both.
 	DBID  string
 	Meter Meter
+	// OnQuotaRejected, if set, is called with "read" or "write" for each
+	// QUOTA_EXCEEDED error returned to the client.
+	OnQuotaRejected func(kind string)
 }
 
 // Stream is the state of one Hrana stream: a connection and its stored SQL.
@@ -105,8 +108,16 @@ const ranToCompletion = ". The statement ran to completion and any changes were 
 
 // fitError charges herr to the budget, or replaces it with the fixed
 // response-too-large error when it does not fit. A response-too-large error
-// is itself such a replacement and is not charged.
+// is itself such a replacement and is not charged. Every error returned to
+// the client passes through it, so it also reports quota rejections.
 func (s *Stream) fitError(herr *Error) *Error {
+	if herr != nil && herr.Code == engine.QuotaExceededCode && s.opts.OnQuotaRejected != nil {
+		kind := "write"
+		if herr.Message == engine.ReadQuotaMessage {
+			kind = "read"
+		}
+		s.opts.OnQuotaRejected(kind)
+	}
 	if herr == nil || herr.Code == codeResponseTooLarge || s.charge(errorSize(herr)) {
 		return herr
 	}
@@ -192,7 +203,7 @@ func (s *Stream) noteChanges(sql string) {
 // gate's *Error is returned to the client.
 var errQuotaGate = errors.New("hrana: quota gate")
 
-func quotaError(msg string) *Error { return &Error{Code: "QUOTA_EXCEEDED", Message: msg} }
+func quotaError(msg string) *Error { return &Error{Code: engine.QuotaExceededCode, Message: msg} }
 
 // writeRejected is the error for engine.ErrWriteRejected. A read-only stream
 // rejects every write, so there it is not a quota error.
