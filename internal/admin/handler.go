@@ -42,13 +42,16 @@ type Deps struct {
 	BackupRetention time.Duration
 	// DeletedRetention is how long after deletion a database can be undeleted.
 	DeletedRetention time.Duration
-	Now              func() time.Time
+	// Metrics, when set, is served at GET /metrics without the admin token.
+	Metrics http.Handler
+	Now     func() time.Time
 }
 
 type handler struct{ d Deps }
 
 // NewHandler returns the admin API. Every request must carry
 // "Authorization: Bearer <adminToken>"; an empty adminToken rejects everything.
+// The exception is GET /metrics, served from d.Metrics when it is set.
 func NewHandler(d Deps, adminToken string) http.Handler {
 	if d.Now == nil {
 		d.Now = time.Now
@@ -71,6 +74,10 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 
 	want := []byte("Bearer " + adminToken)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d.Metrics != nil && r.Method == http.MethodGet && r.URL.Path == "/metrics" {
+			d.Metrics.ServeHTTP(w, r)
+			return
+		}
 		got := []byte(r.Header.Get("Authorization"))
 		if adminToken == "" || subtle.ConstantTimeCompare(got, want) != 1 {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")

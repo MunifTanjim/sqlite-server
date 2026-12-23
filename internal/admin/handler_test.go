@@ -24,6 +24,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
+	"github.com/MunifTanjim/sqlite-server/internal/metrics"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -769,4 +770,23 @@ func TestUndeleteDuringShutdown(t *testing.T) {
 	if got := rec.Header().Get("Retry-After"); got != "1" {
 		t.Fatalf("Retry-After %q, want 1", got)
 	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	m := metrics.New()
+	m.ObserveRequest("pipeline", 200, time.Millisecond)
+	f := newFixWith(t, func(d *Deps) { d.Metrics = m.Handler() })
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	want(t, rec, 200)
+	for _, s := range []string{"sqlite_server_http_requests_total", "go_goroutines", "process_open_fds"} {
+		if !strings.Contains(rec.Body.String(), s) {
+			t.Errorf("/metrics lacks %q", s)
+		}
+	}
+	req = httptest.NewRequest("GET", "/v1/databases", nil)
+	rec = httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	want(t, rec, 401)
 }

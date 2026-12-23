@@ -58,6 +58,19 @@ The client listener serves two unauthenticated endpoints that return no tenant o
 
 Use `/readyz` for load balancer checks so traffic drains before shutdown. Other methods return 405.
 
+## Metrics
+
+The admin listener serves Prometheus metrics at `GET /metrics`, without the
+admin token. Keep the admin listener on a private network. No metric is labelled
+per database or per tenant.
+
+- `sqlite_server_http_requests_total{class,code}`: requests by class and status
+  code. Classes are `pipeline`, `cursor`, `health`, `admin` and `other`.
+  Requests to `/metrics` are not counted.
+- `sqlite_server_http_request_duration_seconds{class}`: request duration
+  histogram, buckets from 1 ms to 60 s.
+- The standard Go runtime (`go_*`) and process (`process_*`) metrics.
+
 ## Known limitations
 
 - Each database admits at most `--max-concurrent-per-db` (default 8) client

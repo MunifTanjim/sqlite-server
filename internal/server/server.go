@@ -33,6 +33,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/memtrim"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
+	"github.com/MunifTanjim/sqlite-server/internal/metrics"
 	"github.com/MunifTanjim/sqlite-server/internal/version"
 )
 
@@ -47,6 +48,7 @@ type Server struct {
 	registry *hrana.Registry
 	verifier *auth.Verifier
 	hrana    http.Handler
+	metrics  *metrics.Metrics
 	client   *http.Server
 	admin    *http.Server
 	limiter  *dbLimiter
@@ -205,6 +207,7 @@ func New(cfg config.Config) (*Server, error) {
 	s = &Server{
 		cfg:      cfg,
 		trimmer:  memtrim.New(trimInterval),
+		metrics:  metrics.New(),
 		store:    store,
 		manager:  mgr,
 		registry: reg,
@@ -239,6 +242,7 @@ func New(cfg config.Config) (*Server, error) {
 		Manager:  mgr,
 		Registry: reg,
 		Meter:    s.meter,
+		Metrics:  s.metrics.Handler(),
 
 		Backups:          backups,
 		BackupRetention:  cfg.BackupRetention,
@@ -249,12 +253,12 @@ func New(cfg config.Config) (*Server, error) {
 	// long cursor streams.
 	s.client = &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           http.HandlerFunc(s.serveClient),
+		Handler:           s.ClientHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.ReadTimeout,
 		IdleTimeout:       cfg.HTTPIdleTimeout,
 	}
-	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: adminH, ReadHeaderTimeout: 10 * time.Second}
+	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: s.instrumentAdmin(adminH), ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
 }
 
@@ -435,8 +439,10 @@ func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
 	return k, nil
 }
 
-func (s *Server) ClientHandler() http.Handler { return http.HandlerFunc(s.serveClient) }
-func (s *Server) AdminHandler() http.Handler  { return s.admin.Handler }
+func (s *Server) ClientHandler() http.Handler {
+	return s.instrumentClient(http.HandlerFunc(s.serveClient))
+}
+func (s *Server) AdminHandler() http.Handler { return s.admin.Handler }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -453,13 +459,62 @@ func bearerToken(r *http.Request) (string, bool) {
 	return tok, true
 }
 
+// Request classes for the HTTP metrics.
+const (
+	classPipeline = "pipeline"
+	classCursor   = "cursor"
+	classHealth   = "health"
+	classAdmin    = "admin"
+	classOther    = "other"
+)
+
+func (s *Server) instrumentClient(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, class: classOther}
+		next.ServeHTTP(sw, r)
+		s.metrics.ObserveRequest(sw.class, sw.code(), time.Since(start))
+	})
+}
+
+// instrumentAdmin counts every admin request except /metrics, which would
+// otherwise dominate the admin class.
+func (s *Server) instrumentAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		s.metrics.ObserveRequest(classAdmin, sw.code(), time.Since(start))
+	})
+}
+
+func classOf(rest string) string {
+	switch rest {
+	case "/v2/pipeline", "/v3/pipeline":
+		return classPipeline
+	case "/v3/cursor":
+		return classCursor
+	}
+	return classOther
+}
+
 func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
+	sw, ok := w.(*statusWriter)
+	if !ok {
+		sw = &statusWriter{ResponseWriter: w}
+	}
 	switch r.URL.Path {
 	case "/healthz":
-		s.serveHealth(w, r, true, "ok", "ok")
+		sw.class = classHealth
+		s.serveHealth(sw, r, true, "ok", "ok")
 		return
 	case "/readyz":
-		s.serveHealth(w, r, s.ready.Load(), "ready", "not ready")
+		sw.class = classHealth
+		s.serveHealth(sw, r, s.ready.Load(), "ready", "not ready")
 		return
 	}
 	id, rest, ok := ResolveDB(r, s.cfg.BaseDomain)
@@ -467,6 +522,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	sw.class = classOf(rest)
 	// Hrana clients probe GET /v2 and /v3 without credentials to pick a protocol version.
 	if r.Method == http.MethodGet && (rest == "/v2" || rest == "/v3") {
 		w.WriteHeader(http.StatusOK)
@@ -544,7 +600,6 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	}
 	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, Tenant: tenant, ReadOnly: grant.ReadOnly, Handle: h, Meter: s.meter}))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
-	sw := &statusWriter{ResponseWriter: w}
 	s.hrana.ServeHTTP(sw, r2)
 	if r.Method == http.MethodPost && sw.ok() && isStreamPath(rest) {
 		s.meter.MarkActive(id)
@@ -569,6 +624,8 @@ func isStreamPath(p string) bool {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	// class is the request class for the HTTP metrics, set by serveClient.
+	class string
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -588,6 +645,14 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 func (w *statusWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// code is the status for metrics; no write means an implicit 200.
+func (w *statusWriter) code() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
 
 // ok reports whether the response status is 200; no write means an implicit 200.
 func (w *statusWriter) ok() bool { return w.status == 0 || w.status == http.StatusOK }

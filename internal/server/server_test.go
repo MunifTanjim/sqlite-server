@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -466,4 +467,115 @@ func TestHealthHead(t *testing.T) {
 	if rec.Code != 200 || rec.Body.Len() != 0 {
 		t.Fatalf("HEAD /healthz: %d %q", rec.Code, rec.Body)
 	}
+}
+
+func (f *fixture) scrape() string {
+	f.t.Helper()
+	rec := httptest.NewRecorder()
+	f.s.AdminHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 {
+		f.t.Fatalf("/metrics: status %d", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+func TestRequestMetrics(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("abc")
+	if rec := f.post("/db/abc/v3/pipeline", f.token("abc")); rec.Code != 200 {
+		t.Fatalf("pipeline status %d", rec.Code)
+	}
+	if rec := f.post("/db/abc/v3/pipeline", ""); rec.Code != 401 {
+		t.Fatalf("unauthenticated pipeline status %d", rec.Code)
+	}
+	if rec := f.get("GET", "/healthz"); rec.Code != 200 {
+		t.Fatalf("healthz status %d", rec.Code)
+	}
+	if rec := f.get("GET", "/nope"); rec.Code != 404 {
+		t.Fatalf("status %d", rec.Code)
+	}
+	areq := httptest.NewRequest("GET", "/v1/databases", nil)
+	areq.Header.Set("Authorization", "Bearer "+f.s.cfg.AdminToken)
+	arec := httptest.NewRecorder()
+	f.s.AdminHandler().ServeHTTP(arec, areq)
+	if arec.Code != 200 {
+		t.Fatalf("admin status %d", arec.Code)
+	}
+	body := f.scrape()
+	for _, want := range []string{
+		`sqlite_server_http_requests_total{class="pipeline",code="200"} 1`,
+		`sqlite_server_http_requests_total{class="pipeline",code="401"} 1`,
+		`sqlite_server_http_requests_total{class="health",code="200"} 1`,
+		`sqlite_server_http_requests_total{class="other",code="404"} 1`,
+		`sqlite_server_http_requests_total{class="admin",code="200"} 1`,
+		`sqlite_server_http_request_duration_seconds_count{class="pipeline"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+func TestMetricsRequestsNotCounted(t *testing.T) {
+	f := newFixture(t)
+	f.scrape()
+	body := f.scrape()
+	if strings.Contains(body, `class="admin"`) || strings.Contains(body, "/metrics") {
+		t.Fatalf("scrapes were counted:\n%s", body)
+	}
+}
+
+func TestMetricsHaveNoDatabaseLabels(t *testing.T) {
+	f := newFixture(t)
+	ids := []string{"dbalpha1", "dbbravo2"}
+	for _, id := range ids {
+		f.createDB(id)
+		if rec := f.post("/db/"+id+"/v3/pipeline", f.token(id)); rec.Code != 200 {
+			t.Fatalf("%s status %d", id, rec.Code)
+		}
+	}
+	body := f.scrape()
+	for _, id := range ids {
+		if strings.Contains(body, id) {
+			t.Fatalf("/metrics mentions %s", id)
+		}
+	}
+}
+
+func TestCursorStreamsThroughMetrics(t *testing.T) {
+	f := newFixture(t)
+	f.createDB("abc")
+	cancel, done, addr := f.startServe()
+	defer func() { cancel(); <-done }()
+	body := `{"baton":null,"batch":{"steps":[{"stmt":{"sql":"SELECT 1"}},{"stmt":{"sql":"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<2000000) SELECT count(*) FROM c"}}]}}`
+	req, _ := http.NewRequest("POST", "http://"+addr+"/db/abc/v3/cursor", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+f.token("abc"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	br := bufio.NewReader(resp.Body)
+	start := time.Now()
+	var line string
+	for range 2 { // the cursor header, then the first entry
+		if line, err = br.ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !strings.Contains(line, "step_begin") {
+		t.Fatalf("first entry %q", line)
+	}
+	first := time.Since(start)
+	rest := make(chan struct{})
+	go func() { io.Copy(io.Discard, br); close(rest) }()
+	select {
+	case <-rest:
+		t.Fatalf("response finished right after the first entry (first entry after %v)", first)
+	case <-time.After(50 * time.Millisecond):
+	}
+	<-rest
 }
