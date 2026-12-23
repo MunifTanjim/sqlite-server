@@ -2,6 +2,7 @@ package hrana
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -279,5 +280,38 @@ func TestValuesCursorEntryNilStep(t *testing.T) {
 		if _, err := json.Marshal(CursorEntry{Type: typ}); err == nil {
 			t.Errorf("%s with nil step: expected error", typ)
 		}
+	}
+}
+
+func TestErrorsClipClientStrings(t *testing.T) {
+	long := strings.Repeat("x", 100000)
+	errs := []error{}
+	_, err := ValueToEngine(Value{Type: "integer", Integer: long})
+	errs = append(errs, err)
+	_, err = ValueToEngine(Value{Type: long})
+	errs = append(errs, err)
+	_, err = StmtToEngine(Stmt{SQL: sp("SELECT 1"), NamedArgs: []NamedArg{{Name: long, Value: Value{Type: long}}}}, "")
+	errs = append(errs, err)
+	var v Value
+	errs = append(errs, json.Unmarshal([]byte(`{"type":"`+long+`"}`), &v))
+	errs = append(errs, json.Unmarshal([]byte(`{"type":"integer","value":"`+long+`"}`), &v))
+	var r StreamRequest
+	errs = append(errs, json.Unmarshal([]byte(`{"type":"`+long+`"}`), &r))
+	var c BatchCond
+	errs = append(errs, json.Unmarshal([]byte(`{"type":"`+long+`"}`), &c))
+	for i, err := range errs {
+		if err == nil || len(err.Error()) > 1000 {
+			t.Errorf("error %d: nil or longer than 1000 bytes", i)
+		}
+	}
+	s := newTestStream(t, StreamOptions{})
+	res := s.Handle(context.Background(), StreamRequest{Type: long})
+	if res.Error == nil || len(res.Error.Message) > 1000 {
+		t.Fatal("unknown request type: no error or a long one")
+	}
+	cond := &BatchCond{Type: long}
+	br := mustOK(t, s.Handle(context.Background(), batchReq(BatchStep{Condition: cond, Stmt: stmt("SELECT 1")}))).Result.(BatchResult)
+	if e := br.StepErrors[0]; e == nil || len(e.Message) > 1000 {
+		t.Fatal("unknown condition type: no error or a long one")
 	}
 }

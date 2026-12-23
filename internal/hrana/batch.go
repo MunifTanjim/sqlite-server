@@ -44,7 +44,7 @@ func (s *Stream) evalCond(c *BatchCond, cur int, results []*StmtResult, errs []*
 	case "is_autocommit":
 		return s.conn.IsAutocommit(), nil
 	}
-	return false, fmt.Errorf("unknown condition type %q", c.Type)
+	return false, fmt.Errorf("unknown condition type %q", engine.ClipIdent(c.Type))
 }
 
 func (s *Stream) execBatch(ctx context.Context, b Batch) BatchResult {

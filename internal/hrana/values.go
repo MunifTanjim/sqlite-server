@@ -46,7 +46,7 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 			return errors.New("integer value must be a string")
 		}
 		if _, err := strconv.ParseInt(v.Integer, 10, 64); err != nil {
-			return fmt.Errorf("invalid integer value %q", v.Integer)
+			return fmt.Errorf("invalid integer value %q", engine.ClipIdent(v.Integer))
 		}
 	case "float":
 		if err := json.Unmarshal(w.Value, &v.Float); err != nil {
@@ -65,7 +65,7 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("invalid base64: %w", err)
 		}
 	default:
-		return fmt.Errorf("unknown value type %q", w.Type)
+		return fmt.Errorf("unknown value type %q", engine.ClipIdent(w.Type))
 	}
 	return nil
 }
@@ -98,7 +98,7 @@ func (v Value) MarshalJSON() ([]byte, error) {
 			Base64 string `json:"base64"`
 		}{"blob", v.Base64})
 	}
-	return nil, fmt.Errorf("unknown value type %q", v.Type)
+	return nil, fmt.Errorf("unknown value type %q", engine.ClipIdent(v.Type))
 }
 
 func decodeBase64(s string) ([]byte, error) {
@@ -113,7 +113,7 @@ func ValueToEngine(v Value) (engine.Value, error) {
 	case "integer":
 		n, err := strconv.ParseInt(v.Integer, 10, 64)
 		if err != nil {
-			return engine.Value{}, fmt.Errorf("invalid integer value %q", v.Integer)
+			return engine.Value{}, fmt.Errorf("invalid integer value %q", engine.ClipIdent(v.Integer))
 		}
 		return engine.Value{Kind: engine.KindInt, Int: n}, nil
 	case "float":
@@ -127,7 +127,7 @@ func ValueToEngine(v Value) (engine.Value, error) {
 		}
 		return engine.Value{Kind: engine.KindBlob, Blob: b}, nil
 	}
-	return engine.Value{}, fmt.Errorf("unknown value type %q", v.Type)
+	return engine.Value{}, fmt.Errorf("unknown value type %q", engine.ClipIdent(v.Type))
 }
 
 func ValueFromEngine(v engine.Value) Value {
@@ -171,7 +171,7 @@ func StmtToEngine(s Stmt, sqlText string) (engine.Stmt, error) {
 		for _, na := range s.NamedArgs {
 			v, err := ValueToEngine(na.Value)
 			if err != nil {
-				return out, fmt.Errorf("named arg %q: %w", na.Name, err)
+				return out, fmt.Errorf("named arg %q: %w", engine.ClipIdent(na.Name), err)
 			}
 			out.NamedArgs[na.Name] = v
 		}

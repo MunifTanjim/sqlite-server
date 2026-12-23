@@ -109,3 +109,12 @@ func isDML(sql string) bool {
 	}
 	return false
 }
+
+// readsJournalMode reports whether sql is `PRAGMA [schema.]journal_mode`.
+func readsJournalMode(sql string) bool {
+	words := sqlWords(sql)
+	if len(words) < 2 || len(words) > 3 || words[0] != "PRAGMA" || words[len(words)-1] != "JOURNAL_MODE" {
+		return false
+	}
+	return !strings.ContainsAny(stripComments(sql), "=(")
+}

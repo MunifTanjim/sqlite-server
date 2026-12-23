@@ -405,6 +405,18 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 	})
 
+	t.Run("NamedArgNotFoundClipped", func(t *testing.T) {
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		_, err := c.Execute(context.Background(), engine.Stmt{
+			SQL: "SELECT 1", NamedArgs: map[string]engine.Value{strings.Repeat("n", 100000): intv(1)},
+		}, &collector{})
+		wantCode(t, err, "SQL_INPUT_ERROR", "")
+		if msg := err.Error(); len(msg) > 400 || !strings.Contains(msg, "…") {
+			t.Errorf("message of %d bytes", len(msg))
+		}
+	})
+
 	t.Run("WantRowsFalse", func(t *testing.T) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
@@ -577,6 +589,13 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT length('" + strings.Repeat("x", 11<<20) + "')", WantRows: true}, &collector{})
 		wantCode(t, err, "SQLITE_TOOBIG", "")
+		for _, v := range []engine.Value{
+			{Kind: engine.KindText, Text: strings.Repeat("x", 32<<20+1)},
+			{Kind: engine.KindBlob, Blob: make([]byte, 32<<20+1)},
+		} {
+			_, err = c.Execute(context.Background(), engine.Stmt{SQL: "SELECT length(?)", Args: []engine.Value{v}, WantRows: true}, &collector{})
+			wantCode(t, err, "SQLITE_TOOBIG", "")
+		}
 	})
 
 	t.Run("SequenceInserts", func(t *testing.T) {

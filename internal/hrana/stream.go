@@ -427,7 +427,7 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		ac := s.conn.IsAutocommit()
 		return &StreamResponse{Type: "get_autocommit", IsAutocommit: &ac}, nil
 	}
-	return nil, inputError("unknown request type %q", req.Type)
+	return nil, inputError("unknown request type %q", engine.ClipIdent(req.Type))
 }
 
 func (s *Stream) record(res engine.ExecResult) {

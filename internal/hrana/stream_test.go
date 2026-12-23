@@ -903,6 +903,31 @@ func TestReadOnlySequenceWriteIsReadonly(t *testing.T) {
 	wantErrCode(t, r.Handle(context.Background(), StreamRequest{Type: "sequence", SQL: sp("SELECT 1; INSERT INTO t VALUES (1)")}), "SQLITE_READONLY")
 }
 
+func journalMode(t *testing.T, s *Stream, sql string) string {
+	t.Helper()
+	r := mustOK(t, s.Handle(context.Background(), execReq(sql))).Result.(*StmtResult)
+	return r.Rows[0][0].Text
+}
+
+// The read form of journal_mode works on a read-only stream, inside a
+// transaction too, without taking the write gate.
+func TestReadOnlyJournalModeRead(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	for _, sql := range []string{"PRAGMA journal_mode", "PRAGMA main.journal_mode", "pragma /* c */ journal_mode;"} {
+		if got := journalMode(t, r, sql); got != "wal" {
+			t.Fatalf("%s = %q, want wal", sql, got)
+		}
+	}
+	mustOK(t, r.Handle(ctx, execReq("BEGIN")))
+	if got := journalMode(t, r, "PRAGMA journal_mode"); got != "wal" {
+		t.Fatalf("in a transaction: %q", got)
+	}
+	wantFastInsert(t, w)
+	mustOK(t, r.Handle(ctx, execReq("COMMIT")))
+	wantErrCode(t, r.Handle(ctx, execReq("PRAGMA journal_mode = delete")), "BLOCKED")
+}
+
 // A read-only stream refuses a write before it waits for the write gate, so a
 // writer holding the gate does not delay the error.
 func TestReadOnlyWriteDoesNotWaitForWriter(t *testing.T) {

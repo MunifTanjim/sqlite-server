@@ -343,3 +343,17 @@ func TestQuotaStopsMidStatement(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaWriteBlockedAllowsJournalModeRead(t *testing.T) {
+	for _, p := range []capi.Profile{capi.ProfileSQLite, capi.ProfileTurso} {
+		t.Run(string(p), func(t *testing.T) {
+			m := &fakeMeter{}
+			s := newQuotaStreamOn(t, m, p)
+			m.set(metering.Status{WriteBlocked: true})
+			r := mustOK(t, s.Handle(context.Background(), execReq("PRAGMA journal_mode"))).Result.(*StmtResult)
+			if got := r.Rows[0][0].Text; got != "wal" {
+				t.Fatalf("journal_mode = %q, want wal", got)
+			}
+		})
+	}
+}

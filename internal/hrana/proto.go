@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/MunifTanjim/sqlite-server/internal/engine"
 )
 
 type Error struct {
@@ -71,7 +73,7 @@ func (r *StreamRequest) UnmarshalJSON(data []byte) error {
 			return errors.New("close_sql request requires sql_id")
 		}
 	default:
-		return fmt.Errorf("unknown request type %q", p.Type)
+		return fmt.Errorf("unknown request type %q", engine.ClipIdent(p.Type))
 	}
 	*r = StreamRequest(p)
 	return nil
@@ -173,7 +175,7 @@ func (c *BatchCond) UnmarshalJSON(data []byte) error {
 		}
 	case "is_autocommit":
 	default:
-		return fmt.Errorf("unknown condition type %q", p.Type)
+		return fmt.Errorf("unknown condition type %q", engine.ClipIdent(p.Type))
 	}
 	*c = BatchCond(p)
 	return nil

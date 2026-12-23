@@ -125,6 +125,8 @@ func onAuthorize(ud uintptr, action int32, a1, a2, a3, a4 uintptr) int32 {
 		return authOK
 	}
 	c := lookupHooks(ud)
+	// c is nil only after Close unregistered the connection, when no client
+	// statement can be prepared on it.
 	if c == nil || c.access == engine.AccessServer {
 		return authOK
 	}

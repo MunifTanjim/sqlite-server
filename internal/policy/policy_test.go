@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -349,5 +350,24 @@ func TestAllowlistHelpers(t *testing.T) {
 	}
 	if PragmaFuncAllowed("database_list") {
 		t.Error(`PragmaFuncAllowed("database_list") = true, want false`)
+	}
+}
+
+func TestBlockedMessageClipsIdentifiers(t *testing.T) {
+	long := strings.Repeat("x", 100000)
+	for _, sql := range []string{
+		"PRAGMA " + long,
+		"PRAGMA " + long + " = 1",
+		"PRAGMA " + long + " foo",
+		"SELECT * FROM pragma_" + long + "()",
+	} {
+		_, err := Check(sql, false)
+		var ee *engine.Error
+		if !errors.As(err, &ee) || ee.Code != "BLOCKED" {
+			t.Fatalf("%.40s: %v", sql, err)
+		}
+		if len(ee.Message) > 400 || !strings.Contains(ee.Message, "…") {
+			t.Fatalf("%.40s: message of %d bytes", sql, len(ee.Message))
+		}
 	}
 }

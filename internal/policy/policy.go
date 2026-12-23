@@ -216,7 +216,7 @@ func scanAll(sql string) ([]string, error) {
 			}
 			if t.isName() && strings.HasPrefix(strings.ToLower(t.text), "pragma_") {
 				if !PragmaFuncAllowed(t.text[len("pragma_"):]) {
-					return nil, blocked("pragma function %q is not allowed", t.text)
+					return nil, blocked("pragma function %q is not allowed", engine.ClipIdent(t.text))
 				}
 			}
 		}
@@ -428,9 +428,10 @@ func checkPragma(l *lexer, readOnly bool) error {
 	if !ok {
 		return blocked("PRAGMA blocked: cannot identify pragma name")
 	}
+	name := engine.ClipIdent(pragma)
 	hasArg := nxt.isEq() || nxt.isPunct("(")
 	if !hasArg && nxt.kind != tokEOF && !nxt.isPunct(";") {
-		return blocked("PRAGMA %s is not allowed in this form", pragma)
+		return blocked("PRAGMA %s is not allowed in this form", name)
 	}
 	// The assignment form of an argPragmas name is read-only too, but only
 	// the call form is accepted from clients.
@@ -439,11 +440,11 @@ func checkPragma(l *lexer, readOnly bool) error {
 	}
 	switch {
 	case !hasArg:
-		return blocked("PRAGMA %s is not allowed", pragma)
+		return blocked("PRAGMA %s is not allowed", name)
 	case readOnly && writePragmas[pragma]:
-		return blocked("PRAGMA %s cannot be changed on a read-only stream", pragma)
+		return blocked("PRAGMA %s cannot be changed on a read-only stream", name)
 	}
-	return blocked("PRAGMA %s cannot be set", pragma)
+	return blocked("PRAGMA %s cannot be set", name)
 }
 
 // PragmaAllowed reports whether a client may run pragma name (any case),

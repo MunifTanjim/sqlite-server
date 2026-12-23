@@ -350,6 +350,12 @@ func (c *conn) SetBusyTimeout(d time.Duration) {
 	c.lib.busyTimeout(c.h, int32(ms))
 }
 
+// writes reports whether st, prepared from sql, may write. SQLite does not
+// mark the read form of journal_mode read-only.
+func (c *conn) writes(st uintptr, sql string) bool {
+	return c.lib.stmtReadonly(st) == 0 && !readsJournalMode(sql)
+}
+
 // isGatedWrite reports whether st must hold the write gate to run. A PRAGMA
 // in autocommit does not: connection setup and the backup's checkpoint on its
 // read connection run them while another connection holds the gate. Inside a
@@ -362,7 +368,7 @@ func (c *conn) isGatedWrite(st uintptr, sql string) bool {
 	if len(words) >= 2 && words[0] == "BEGIN" && (words[1] == "IMMEDIATE" || words[1] == "EXCLUSIVE") {
 		return true
 	}
-	if c.lib.stmtReadonly(st) != 0 {
+	if !c.writes(st, sql) {
 		return false
 	}
 	return len(words) == 0 || words[0] != "PRAGMA" || c.lib.getAutocommit(c.h) == 0
@@ -711,7 +717,7 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 		return engine.ExecResult{}, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains more than one statement"}
 	}
 
-	if s.RejectWrites && c.lib.stmtReadonly(st) == 0 {
+	if s.RejectWrites && c.writes(st, s.SQL) {
 		return engine.ExecResult{}, engine.ErrWriteRejected
 	}
 	if err := c.bindArgs(st, s); err != nil {
@@ -909,7 +915,7 @@ func (c *conn) bindArgs(st uintptr, s engine.Stmt) error {
 	for name, v := range s.NamedArgs {
 		pos := c.namedPosition(st, name)
 		if pos <= 0 {
-			return &engine.Error{Code: "SQL_INPUT_ERROR", Message: fmt.Sprintf("named argument %q not found in statement", name)}
+			return &engine.Error{Code: "SQL_INPUT_ERROR", Message: fmt.Sprintf("named argument %q not found in statement", engine.ClipIdent(name))}
 		}
 		if err := c.bindValue(st, pos, v); err != nil {
 			return err
@@ -953,6 +959,9 @@ func (c *conn) bindValue(st uintptr, pos int, v engine.Value) error {
 	default:
 		rc = c.lib.bindNull(st, i)
 	}
+	if rc == rcTooBig {
+		return &engine.Error{Code: "SQLITE_TOOBIG", Message: fmt.Sprintf("cannot bind parameter %d: string or blob too big", pos)}
+	}
 	if rc != rcOK {
 		return &engine.Error{Code: "SQL_INPUT_ERROR", Message: fmt.Sprintf("cannot bind parameter %d: code %d", pos, rc)}
 	}
@@ -990,7 +999,7 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 			c.release(st)
 			return total, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains a statement boundary the parser does not agree with"}
 		}
-		if ctl.RejectWrites && c.lib.stmtReadonly(st) == 0 {
+		if ctl.RejectWrites && c.writes(st, text) {
 			c.release(st)
 			return total, engine.ErrWriteRejected
 		}
