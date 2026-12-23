@@ -7,20 +7,23 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
 
 const (
-	defaultIdleTimeout         = 15 * time.Second
-	defaultMaxStreamsPerDB     = 128
-	defaultMaxStreams          = 10000
-	defaultMaxStreamsPerTenant = 1000
-	defaultMaxTxnAge           = 30 * time.Second
-	defaultMaxStreamAge        = time.Hour
-	streamIDLen                = 16
-	macLen                     = 16
-	batonLen                   = streamIDLen + 8 + macLen
+	defaultIdleTimeout                      = 15 * time.Second
+	defaultMaxStreamsPerDB                  = 128
+	defaultMaxStreams                       = 10000
+	defaultMaxStreamsPerTenant              = 1000
+	defaultMaxTxnAge                        = 30 * time.Second
+	defaultMaxStreamAge                     = time.Hour
+	defaultMaxStoredSQLBytesPerTenant int64 = 256 << 20
+	defaultMaxStoredSQLBytesTotal     int64 = 1 << 30
+	streamIDLen                             = 16
+	macLen                                  = 16
+	batonLen                                = streamIDLen + 8 + macLen
 )
 
 var (
@@ -43,6 +46,12 @@ type RegistryOptions struct {
 	MaxTxnAge time.Duration
 	// MaxStreamAge bounds the lifetime of a stream (default 1h).
 	MaxStreamAge time.Duration
+	// MaxStoredSQLBytesPerTenant caps the store_sql bytes held by all streams
+	// of one tenant (default 256 MiB).
+	MaxStoredSQLBytesPerTenant int64
+	// MaxStoredSQLBytes caps the store_sql bytes held by all streams (default
+	// 1 GiB).
+	MaxStoredSQLBytes int64
 
 	noJanitor bool // tests: no background expiry
 }
@@ -71,6 +80,10 @@ type Registry struct {
 	closed    bool
 	stop      chan struct{}
 	done      chan struct{}
+
+	sqlMu           sync.Mutex
+	storedSQL       int64
+	storedSQLTenant map[string]int64
 }
 
 // minSecretLen is the minimum HMAC key length.
@@ -100,13 +113,20 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 	if o.MaxStreamAge <= 0 {
 		o.MaxStreamAge = defaultMaxStreamAge
 	}
+	if o.MaxStoredSQLBytesPerTenant <= 0 {
+		o.MaxStoredSQLBytesPerTenant = defaultMaxStoredSQLBytesPerTenant
+	}
+	if o.MaxStoredSQLBytes <= 0 {
+		o.MaxStoredSQLBytes = defaultMaxStoredSQLBytesTotal
+	}
 	r := &Registry{
-		opts:      o,
-		streams:   map[[streamIDLen]byte]*entry{},
-		perDB:     map[string]int{},
-		perTenant: map[string]int{},
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
+		opts:            o,
+		streams:         map[[streamIDLen]byte]*entry{},
+		perDB:           map[string]int{},
+		perTenant:       map[string]int{},
+		storedSQLTenant: map[string]int64{},
+		stop:            make(chan struct{}),
+		done:            make(chan struct{}),
 	}
 	if o.noJanitor {
 		close(r.done)
@@ -233,6 +253,7 @@ func (r *Registry) Begin(dbID, tenant string, s *Stream, release func()) (*Lease
 	if _, err := rand.Read(e.id[:]); err != nil {
 		panic(err)
 	}
+	s.sqlBudget = &tenantSQLBudget{r: r, tenant: tenant}
 	r.mu.Lock()
 	switch {
 	case r.closed:
@@ -372,4 +393,43 @@ func (r *Registry) Close() {
 	r.mu.Unlock()
 	<-r.done
 	closeEntries(victims)
+}
+
+// tenantSQLBudget charges a stream's stored SQL to its tenant's and the
+// server's budgets.
+type tenantSQLBudget struct {
+	r      *Registry
+	tenant string
+}
+
+func (b *tenantSQLBudget) reserve(n int) *Error {
+	r := b.r
+	r.sqlMu.Lock()
+	defer r.sqlMu.Unlock()
+	if int64(n) > r.opts.MaxStoredSQLBytesPerTenant-r.storedSQLTenant[b.tenant] {
+		return storedSQLLimit(fmt.Sprintf("at most %d bytes per tenant", r.opts.MaxStoredSQLBytesPerTenant))
+	}
+	if int64(n) > r.opts.MaxStoredSQLBytes-r.storedSQL {
+		return storedSQLLimit(fmt.Sprintf("at most %d bytes on this server", r.opts.MaxStoredSQLBytes))
+	}
+	r.storedSQLTenant[b.tenant] += int64(n)
+	r.storedSQL += int64(n)
+	return nil
+}
+
+func (b *tenantSQLBudget) release(n int) {
+	r := b.r
+	r.sqlMu.Lock()
+	defer r.sqlMu.Unlock()
+	r.storedSQL -= int64(n)
+	if r.storedSQLTenant[b.tenant] -= int64(n); r.storedSQLTenant[b.tenant] <= 0 {
+		delete(r.storedSQLTenant, b.tenant)
+	}
+}
+
+// storedSQLUsage returns the stored SQL bytes of all streams and of tenant.
+func (r *Registry) storedSQLUsage(tenant string) (total, ofTenant int64) {
+	r.sqlMu.Lock()
+	defer r.sqlMu.Unlock()
+	return r.storedSQL, r.storedSQLTenant[tenant]
 }

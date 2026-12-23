@@ -120,6 +120,9 @@ func New(cfg config.Config) (*Server, error) {
 		MaxStreams:          cfg.MaxStreams,
 		MaxTxnAge:           cfg.MaxTxnAge,
 		MaxStreamAge:        cfg.MaxStreamAge,
+
+		MaxStoredSQLBytesPerTenant: cfg.MaxStoredSQLBytesPerTenant,
+		MaxStoredSQLBytes:          cfg.MaxStoredSQLBytes,
 	})
 	if err != nil {
 		store.Close()
@@ -335,6 +338,12 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.MaxStoredSQLBytesPerStream <= 0 {
 		cfg.MaxStoredSQLBytesPerStream = config.DefaultMaxStoredSQLBytesPerStream
+	}
+	if cfg.MaxStoredSQLBytesPerTenant <= 0 {
+		cfg.MaxStoredSQLBytesPerTenant = config.DefaultMaxStoredSQLBytesPerTenant
+	}
+	if cfg.MaxStoredSQLBytes <= 0 {
+		cfg.MaxStoredSQLBytes = config.DefaultMaxStoredSQLBytes
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = config.DefaultReadTimeout

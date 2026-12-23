@@ -33,7 +33,8 @@ func TestDefaults(t *testing.T) {
 	if c.MaxTxnAge != 30*time.Second || c.MaxStreamAge != time.Hour {
 		t.Fatalf("MaxTxnAge = %v, MaxStreamAge = %v", c.MaxTxnAge, c.MaxStreamAge)
 	}
-	if c.MaxStoredSQLPerStream != 1000 || c.MaxStoredSQLBytesPerStream != 4<<20 {
+	if c.MaxStoredSQLPerStream != 1000 || c.MaxStoredSQLBytesPerStream != 4<<20 ||
+		c.MaxStoredSQLBytesPerTenant != 256<<20 || c.MaxStoredSQLBytes != 1<<30 {
 		t.Fatalf("unexpected stored SQL defaults: %+v", c)
 	}
 	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second ||
@@ -135,7 +136,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	}
 	for _, flag := range []string{
 		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
-		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream", "--max-value-bytes",
+		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream", "--max-stored-sql-bytes-per-tenant", "--max-stored-sql-bytes", "--max-value-bytes",
 		"--max-wal-factor", "--min-wal-cap",
 	} {
 		for _, v := range []string{"0", "-1"} {

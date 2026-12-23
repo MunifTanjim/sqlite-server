@@ -46,6 +46,10 @@ type Config struct {
 	// stream keeps with store_sql.
 	MaxStoredSQLPerStream      int
 	MaxStoredSQLBytesPerStream int
+	// MaxStoredSQLBytesPerTenant and MaxStoredSQLBytes cap the store_sql bytes
+	// held by all streams of one tenant and of the server.
+	MaxStoredSQLBytesPerTenant int64
+	MaxStoredSQLBytes          int64
 	// ReadTimeout bounds reading a client request, body included.
 	ReadTimeout time.Duration
 	// HTTPIdleTimeout bounds how long an idle keep-alive client connection stays open.
@@ -106,6 +110,8 @@ const (
 	DefaultMaxStreamAge               = time.Hour
 	DefaultMaxStoredSQLPerStream      = 1000
 	DefaultMaxStoredSQLBytesPerStream = 4 << 20
+	DefaultMaxStoredSQLBytesPerTenant = 256 << 20
+	DefaultMaxStoredSQLBytes          = 1 << 30
 	DefaultReadTimeout                = 30 * time.Second
 	DefaultHTTPIdleTimeout            = 120 * time.Second
 	DefaultEngine                     = "sqlite"
@@ -154,6 +160,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 
 		MaxStoredSQLPerStream:      DefaultMaxStoredSQLPerStream,
 		MaxStoredSQLBytesPerStream: DefaultMaxStoredSQLBytesPerStream,
+		MaxStoredSQLBytesPerTenant: DefaultMaxStoredSQLBytesPerTenant,
+		MaxStoredSQLBytes:          DefaultMaxStoredSQLBytes,
 
 		HTTPIdleTimeout:  DefaultHTTPIdleTimeout,
 		Engine:           DefaultEngine,
@@ -196,6 +204,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.MaxStreamAge, "max-stream-age", c.MaxStreamAge, "maximum lifetime of a stream")
 	fs.IntVar(&c.MaxStoredSQLPerStream, "max-stored-sql-per-stream", c.MaxStoredSQLPerStream, "maximum store_sql statements per stream")
 	fs.IntVar(&c.MaxStoredSQLBytesPerStream, "max-stored-sql-bytes-per-stream", c.MaxStoredSQLBytesPerStream, "maximum total size of store_sql statements per stream")
+	fs.Int64Var(&c.MaxStoredSQLBytesPerTenant, "max-stored-sql-bytes-per-tenant", c.MaxStoredSQLBytesPerTenant, "maximum total size of store_sql statements of all streams of a tenant")
+	fs.Int64Var(&c.MaxStoredSQLBytes, "max-stored-sql-bytes", c.MaxStoredSQLBytes, "maximum total size of store_sql statements of all streams")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
 	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
 	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
@@ -296,6 +306,8 @@ func (c Config) validateLimits() error {
 		{"max-streams", int64(c.MaxStreams)},
 		{"max-stored-sql-per-stream", int64(c.MaxStoredSQLPerStream)},
 		{"max-stored-sql-bytes-per-stream", int64(c.MaxStoredSQLBytesPerStream)},
+		{"max-stored-sql-bytes-per-tenant", c.MaxStoredSQLBytesPerTenant},
+		{"max-stored-sql-bytes", c.MaxStoredSQLBytes},
 		{"max-value-bytes", c.MaxValueBytes},
 		{"max-open", int64(c.MaxOpen)},
 		{"max-wal-factor", int64(c.MaxWALFactor)},

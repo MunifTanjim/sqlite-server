@@ -164,6 +164,15 @@ and checks that the library links only system libraries. It needs `cc`,
   `SQLITE_SERVER_MAX_STORED_SQL_BYTES_PER_STREAM`): the most total SQL text a
   stream can hold with `store_sql`. Beyond it `store_sql` fails with
   `PROTOCOL_ERROR` until a `close_sql` frees space.
+- `--max-stored-sql-bytes-per-tenant BYTES` (default `268435456`, env
+  `SQLITE_SERVER_MAX_STORED_SQL_BYTES_PER_TENANT`): the most total SQL text all
+  streams of one tenant can hold with `store_sql` (a database with no tenant
+  id counts as its own tenant).
+- `--max-stored-sql-bytes BYTES` (default `1073741824`, env
+  `SQLITE_SERVER_MAX_STORED_SQL_BYTES`): the most total SQL text all streams on
+  the server can hold with `store_sql`. Beyond either budget `store_sql` fails
+  with `PROTOCOL_ERROR` and a message naming the budget, until a `close_sql`
+  or a closed or expired stream frees space.
 - `--shutdown-timeout DURATION` (default `30s`, env
   `SQLITE_SERVER_SHUTDOWN_TIMEOUT`): the time allowed to drain requests, close
   databases and flush usage and metadata. The orchestrator's stop grace period

@@ -596,3 +596,105 @@ func TestRegistryEndClosesAged(t *testing.T) {
 		t.Fatalf("release count %d", atomic.LoadInt32(n))
 	}
 }
+
+func storedSQLReg(t *testing.T, o RegistryOptions) *Registry {
+	t.Helper()
+	o.Secret = testSecret
+	if o.IdleTimeout == 0 {
+		o.IdleTimeout = time.Minute
+	}
+	r, err := NewRegistry(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	return r
+}
+
+func wantStoredSQLRefused(t *testing.T, res StreamResult, budget string) {
+	t.Helper()
+	wantErrCode(t, res, "PROTOCOL_ERROR")
+	if !strings.Contains(res.Error.Message, budget) {
+		t.Fatalf("message %q does not name %q", res.Error.Message, budget)
+	}
+}
+
+func TestRegistryStoredSQLTenantBudget(t *testing.T) {
+	r := storedSQLReg(t, RegistryOptions{MaxStoredSQLBytesPerTenant: 10, MaxStoredSQLBytes: 100})
+	a1 := newTestStream(t, StreamOptions{})
+	a2 := newTestStream(t, StreamOptions{})
+	b1 := newTestStream(t, StreamOptions{})
+	l1 := mustBeginTenant(t, r, "a1", "t:a", a1)
+	l2 := mustBeginTenant(t, r, "a2", "t:a", a2)
+	mustBeginTenant(t, r, "b1", "t:b", b1)
+
+	mustOK(t, storeSQL(a1, 1, "12345"))
+	mustOK(t, storeSQL(a2, 1, "12345"))
+	wantStoredSQLRefused(t, storeSQL(a1, 2, "x"), "per tenant")
+	mustOK(t, storeSQL(b1, 1, "1234567890"))
+
+	closeSQL(t, a1, 1)
+	mustOK(t, storeSQL(a1, 2, "12345"))
+	wantStoredSQLRefused(t, storeSQL(a1, 3, "x"), "per tenant")
+
+	l2.End(false)
+	mustOK(t, storeSQL(a1, 3, "12345"))
+	wantStoredSQLRefused(t, storeSQL(a1, 4, "x"), "per tenant")
+	l1.End(true)
+}
+
+func TestRegistryStoredSQLServerBudget(t *testing.T) {
+	r := storedSQLReg(t, RegistryOptions{MaxStoredSQLBytesPerTenant: 100, MaxStoredSQLBytes: 10})
+	a := newTestStream(t, StreamOptions{})
+	b := newTestStream(t, StreamOptions{})
+	mustBeginTenant(t, r, "a1", "t:a", a)
+	lb := mustBeginTenant(t, r, "b1", "d:b1", b)
+	mustOK(t, storeSQL(a, 1, "123456"))
+	wantStoredSQLRefused(t, storeSQL(b, 1, "12345"), "server")
+	mustOK(t, storeSQL(b, 1, "1234"))
+	lb.End(false)
+	mustOK(t, storeSQL(a, 2, "1234"))
+}
+
+func TestRegistryStoredSQLReleasedOnExpiry(t *testing.T) {
+	r := storedSQLReg(t, RegistryOptions{MaxStoredSQLBytesPerTenant: 10, MaxStoredSQLBytes: 10, MaxStreamAge: 100 * time.Millisecond})
+	n, rel := counter()
+	s := newTestStream(t, StreamOptions{})
+	l, err := r.Begin("a1", "t:a", s, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, storeSQL(s, 1, "1234567890"))
+	l.End(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(n) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("janitor did not close the aged stream")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s2 := newTestStream(t, StreamOptions{})
+	mustBeginTenant(t, r, "a1", "t:a", s2)
+	mustOK(t, storeSQL(s2, 1, "1234567890"))
+}
+
+func TestRegistryStoredSQLReleasedOnClose(t *testing.T) {
+	r := storedSQLReg(t, RegistryOptions{MaxStoredSQLBytesPerTenant: 10, MaxStoredSQLBytes: 10})
+	s := newTestStream(t, StreamOptions{})
+	l := mustBeginTenant(t, r, "a1", "t:a", s)
+	mustOK(t, storeSQL(s, 1, "1234567890"))
+	l.End(true)
+	r.Close()
+	if total, tenant := r.storedSQLUsage("t:a"); total != 0 || tenant != 0 {
+		t.Fatalf("after Close: %d bytes stored, %d for the tenant", total, tenant)
+	}
+}
+
+func mustBeginTenant(t *testing.T, r *Registry, dbID, tenant string, s *Stream) *Lease {
+	t.Helper()
+	l, err := r.Begin(dbID, tenant, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}

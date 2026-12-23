@@ -56,11 +56,22 @@ type Stream struct {
 	storedSQL map[int32]string
 	// storedBytes is the total length of storedSQL.
 	storedBytes int
-	budget      int
+	// sqlBudget, set by Registry.Begin, bounds stored SQL across streams.
+	sqlBudget sqlBudget
+	budget    int
 	// changed is set once a statement that leaves per-connection state
 	// behind (policy.ChangesConnection) may have been prepared, so Close
 	// discards the connection instead of returning it to a pool.
 	changed bool
+}
+
+type sqlBudget interface {
+	reserve(n int) *Error
+	release(n int)
+}
+
+func storedSQLLimit(detail string) *Error {
+	return &Error{Code: "PROTOCOL_ERROR", Message: "stored SQL limit reached: " + detail}
 }
 
 // ResetBudget restores the response budget to MaxResponseBytes.
@@ -141,6 +152,10 @@ func (s *Stream) HasState() bool {
 // Close closes the connection. A pooled connection is reset to the state a
 // new stream expects, or discarded when that cannot be done.
 func (s *Stream) Close() error {
+	if s.sqlBudget != nil {
+		s.sqlBudget.release(s.storedBytes)
+		s.sqlBudget = nil
+	}
 	setAccess(s.conn, engine.AccessServer)
 	if !s.changed && s.opts.ReadOnly && s.conn.IsAutocommit() {
 		_, err := s.conn.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA query_only = 0"}, discardSink{})
@@ -387,16 +402,25 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 			return nil, inputError("sql_id %d is already stored", *req.SQLID)
 		}
 		if len(s.storedSQL) >= s.opts.MaxStoredSQL {
-			return nil, &Error{Code: "PROTOCOL_ERROR", Message: fmt.Sprintf("stored SQL limit reached: at most %d statements per stream", s.opts.MaxStoredSQL)}
+			return nil, storedSQLLimit(fmt.Sprintf("at most %d statements per stream", s.opts.MaxStoredSQL))
 		}
 		if len(*req.SQL) > s.opts.MaxStoredSQLBytes-s.storedBytes {
-			return nil, &Error{Code: "PROTOCOL_ERROR", Message: fmt.Sprintf("stored SQL limit reached: at most %d bytes per stream", s.opts.MaxStoredSQLBytes)}
+			return nil, storedSQLLimit(fmt.Sprintf("at most %d bytes per stream", s.opts.MaxStoredSQLBytes))
+		}
+		if s.sqlBudget != nil {
+			if herr := s.sqlBudget.reserve(len(*req.SQL)); herr != nil {
+				return nil, herr
+			}
 		}
 		s.storedSQL[*req.SQLID] = *req.SQL
 		s.storedBytes += len(*req.SQL)
 		return &StreamResponse{Type: "store_sql"}, nil
 	case "close_sql":
-		s.storedBytes -= len(s.storedSQL[*req.SQLID])
+		n := len(s.storedSQL[*req.SQLID])
+		s.storedBytes -= n
+		if s.sqlBudget != nil {
+			s.sqlBudget.release(n)
+		}
 		delete(s.storedSQL, *req.SQLID)
 		return &StreamResponse{Type: "close_sql"}, nil
 	case "get_autocommit":
