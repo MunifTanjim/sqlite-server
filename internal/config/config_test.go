@@ -27,6 +27,9 @@ func TestDefaults(t *testing.T) {
 		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected limit defaults: %+v", c)
 	}
+	if c.MaxConcurrentPerTenant != 64 || c.MaxStreamsPerTenant != 1000 {
+		t.Fatalf("MaxConcurrentPerTenant = %d, MaxStreamsPerTenant = %d", c.MaxConcurrentPerTenant, c.MaxStreamsPerTenant)
+	}
 	if c.MaxTxnAge != 30*time.Second || c.MaxStreamAge != time.Hour {
 		t.Fatalf("MaxTxnAge = %v, MaxStreamAge = %v", c.MaxTxnAge, c.MaxStreamAge)
 	}

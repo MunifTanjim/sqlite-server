@@ -48,6 +48,7 @@ type Server struct {
 	client   *http.Server
 	admin    *http.Server
 	limiter  *dbLimiter
+	tenants  *dbLimiter
 	slotWait time.Duration
 	meter    *metering.Meter
 	sampler  *metering.Sampler
@@ -112,12 +113,13 @@ func New(cfg config.Config) (*Server, error) {
 		return nil, fmt.Errorf("server: generate baton secret: %w", err)
 	}
 	reg, err := hrana.NewRegistry(hrana.RegistryOptions{
-		Secret:          secret,
-		IdleTimeout:     cfg.StreamTimeout,
-		MaxStreamsPerDB: cfg.MaxStreamsPerDB,
-		MaxStreams:      cfg.MaxStreams,
-		MaxTxnAge:       cfg.MaxTxnAge,
-		MaxStreamAge:    cfg.MaxStreamAge,
+		Secret:              secret,
+		IdleTimeout:         cfg.StreamTimeout,
+		MaxStreamsPerDB:     cfg.MaxStreamsPerDB,
+		MaxStreamsPerTenant: cfg.MaxStreamsPerTenant,
+		MaxStreams:          cfg.MaxStreams,
+		MaxTxnAge:           cfg.MaxTxnAge,
+		MaxStreamAge:        cfg.MaxStreamAge,
 	})
 	if err != nil {
 		store.Close()
@@ -201,6 +203,7 @@ func New(cfg config.Config) (*Server, error) {
 			StatementTimeout:  cfg.StatementTimeout,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
+		tenants:  newDBLimiter(cfg.MaxConcurrentPerTenant),
 		slotWait: defaultSlotWait,
 		meter:    meter,
 		sampler: &metering.Sampler{
@@ -307,6 +310,12 @@ func newEngine(cfg config.Config) (engine.Engine, error) {
 func withDefaults(cfg config.Config) config.Config {
 	if cfg.MaxConcurrentPerDB <= 0 {
 		cfg.MaxConcurrentPerDB = config.DefaultMaxConcurrentPerDB
+	}
+	if cfg.MaxConcurrentPerTenant <= 0 {
+		cfg.MaxConcurrentPerTenant = config.DefaultMaxConcurrentPerTenant
+	}
+	if cfg.MaxStreamsPerTenant <= 0 {
+		cfg.MaxStreamsPerTenant = config.DefaultMaxStreamsPerTenant
 	}
 	if cfg.MaxStreamsPerDB <= 0 {
 		cfg.MaxStreamsPerDB = config.DefaultMaxStreamsPerDB
@@ -459,14 +468,24 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	// The slot is held until the hrana handler returns, so it covers the
-	// whole response, including a streamed cursor.
+	// The slots are held until the hrana handler returns, so they cover the
+	// whole response, including a streamed cursor. The database slot comes
+	// first, so requests queued on a busy database hold no tenant slot.
+	// Every request takes them in this order.
+	tenant := tenantKey(db)
+	slotDeadline := time.Now().Add(s.slotWait)
 	releaseSlot, ok := s.limiter.acquire(ctx, id, s.slotWait)
 	if !ok {
 		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this database")
 		return
 	}
 	defer releaseSlot()
+	releaseTenant, ok := s.tenants.acquire(ctx, tenant, time.Until(slotDeadline))
+	if !ok {
+		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this tenant")
+		return
+	}
+	defer releaseTenant()
 	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{
 		MaxPageCount:     maxPageCount(db.MaxSizeBytes),
 		ManualCheckpoint: s.backups != nil,
@@ -489,13 +508,22 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, ReadOnly: readOnly, Handle: h, Meter: s.meter}))
+	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, Tenant: tenant, ReadOnly: readOnly, Handle: h, Meter: s.meter}))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
 	sw := &statusWriter{ResponseWriter: w}
 	s.hrana.ServeHTTP(sw, r2)
 	if r.Method == http.MethodPost && sw.ok() && isStreamPath(rest) {
 		s.meter.MarkActive(id)
 	}
+}
+
+// tenantKey identifies the tenant of db for the per-tenant caps. A database
+// with no tenant id is its own tenant.
+func tenantKey(db meta.Database) string {
+	if db.TenantID == "" {
+		return "d:" + db.ID
+	}
+	return "t:" + db.TenantID
 }
 
 func isStreamPath(p string) bool {

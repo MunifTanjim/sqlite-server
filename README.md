@@ -42,6 +42,17 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
 - Each database admits at most `--max-concurrent-per-db` (default 8) client
   requests at once; a request that waits more than 5 seconds for a slot gets
   HTTP 503 `{"error":"too many concurrent requests for this database"}`.
+- Each tenant admits at most `--max-concurrent-per-tenant` (default 64, env
+  `SQLITE_SERVER_MAX_CONCURRENT_PER_TENANT`) client requests at once across
+  its databases; a request that cannot get a tenant slot within the same
+  5-second wait gets HTTP 503
+  `{"error":"too many concurrent requests for this tenant"}`.
+- Each tenant can hold at most `--max-streams-per-tenant` (default 1000, env
+  `SQLITE_SERVER_MAX_STREAMS_PER_TENANT`) open streams across its databases,
+  alongside `--max-streams-per-db` (128) and `--max-streams` (10000); a
+  request that would open one more gets HTTP 503
+  `{"error":"too many open streams"}`. A database with no tenant id counts
+  as its own tenant for both limits.
 - The `temp` schema is not available: `CREATE TEMP ...` and `temp.`-qualified
   names are rejected with `BLOCKED`, because TEMP storage is not bounded by the
   database size limit. This also rejects a table alias or CTE named `temp` used

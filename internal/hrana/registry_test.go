@@ -283,7 +283,7 @@ func TestLeaseRotateKeepsTakenAndEndReturnsSameBaton(t *testing.T) {
 
 func mustBegin(t *testing.T, r *Registry, dbID string, s *Stream, release func()) *Lease {
 	t.Helper()
-	l, err := r.Begin(dbID, s, release)
+	l, err := r.Begin(dbID, "d:"+dbID, s, release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestRegistryStreamLimits(t *testing.T) {
 	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
 
 	over := newTestStream(t, StreamOptions{})
-	if _, err := r.Begin("db1", over, rel); err != ErrTooManyStreams {
+	if _, err := r.Begin("db1", "d:db1", over, rel); err != ErrTooManyStreams {
 		t.Fatalf("per-db limit: %v", err)
 	}
 	if got := atomic.LoadInt32(n); got != 1 {
@@ -312,7 +312,7 @@ func TestRegistryStreamLimits(t *testing.T) {
 	}
 
 	mustBegin(t, r, "db2", newTestStream(t, StreamOptions{}), rel).End(true)
-	if _, err := r.Begin("db3", newTestStream(t, StreamOptions{}), rel); err != ErrTooManyStreams {
+	if _, err := r.Begin("db3", "d:db3", newTestStream(t, StreamOptions{}), rel); err != ErrTooManyStreams {
 		t.Fatalf("global limit: %v", err)
 	}
 	if got := atomic.LoadInt32(n); got != 2 {
@@ -328,6 +328,50 @@ func TestRegistryStreamLimits(t *testing.T) {
 	r.CloseDB("db1")
 	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
 	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+}
+
+func TestRegistryTenantLimit(t *testing.T) {
+	r, err := NewRegistry(RegistryOptions{Secret: testSecret, IdleTimeout: time.Minute, MaxStreamsPerDB: 10, MaxStreamsPerTenant: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	begin := func(db, tenant string) (*Lease, error) {
+		return r.Begin(db, tenant, newTestStream(t, StreamOptions{}), nil)
+	}
+	var batons []string
+	for _, db := range []string{"a1", "a2", "a2"} {
+		l, err := begin(db, "t:a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		batons = append(batons, *l.End(true))
+	}
+	if _, err := begin("a1", "t:a"); err != ErrTooManyStreams {
+		t.Fatalf("tenant limit: %v", err)
+	}
+	if _, err := begin("b1", "t:b"); err != nil {
+		t.Fatalf("other tenant: %v", err)
+	}
+	l, err := r.Take("a2", batons[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.End(false)
+	l, err = begin("a1", "t:a")
+	if err != nil {
+		t.Fatalf("after close: %v", err)
+	}
+	l.End(true)
+	r.CloseDB("a1")
+	for i := range 2 {
+		if _, err := begin("a1", "t:a"); err != nil {
+			t.Fatalf("after CloseDB, stream %d: %v", i, err)
+		}
+	}
+	if _, err := begin("a1", "t:a"); err != ErrTooManyStreams {
+		t.Fatalf("after CloseDB, over the cap: %v", err)
+	}
 }
 
 func newAgeReg(t *testing.T, o RegistryOptions) *Registry {

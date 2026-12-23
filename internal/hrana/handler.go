@@ -149,7 +149,7 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot create stream")
 		return nil, nil, false
 	}
-	lease, err := h.reg.Begin(t.DBID, stream, release)
+	lease, err := h.reg.Begin(t.DBID, t.Tenant, stream, release)
 	if err != nil {
 		// Begin closed the stream and released the handle.
 		writeErr(w, http.StatusServiceUnavailable, err.Error())

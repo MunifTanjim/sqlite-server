@@ -31,9 +31,13 @@ type Config struct {
 	MaxResponseBytes int
 	// MaxConcurrentPerDB caps the client requests in flight per database.
 	MaxConcurrentPerDB int
-	// MaxStreamsPerDB and MaxStreams cap the open Hrana streams.
-	MaxStreamsPerDB int
-	MaxStreams      int
+	// MaxConcurrentPerTenant caps the client requests in flight per tenant.
+	MaxConcurrentPerTenant int
+	// MaxStreamsPerDB, MaxStreamsPerTenant and MaxStreams cap the open Hrana
+	// streams.
+	MaxStreamsPerDB     int
+	MaxStreamsPerTenant int
+	MaxStreams          int
 	// MaxTxnAge bounds how long a transaction stays open between requests.
 	MaxTxnAge time.Duration
 	// MaxStreamAge bounds the lifetime of a stream.
@@ -92,7 +96,9 @@ const defaultMaxBytes = 10 << 20
 // Defaults for limits that callers constructing Config directly may leave zero.
 const (
 	DefaultMaxConcurrentPerDB         = 8
+	DefaultMaxConcurrentPerTenant     = 64
 	DefaultMaxStreamsPerDB            = 128
+	DefaultMaxStreamsPerTenant        = 1000
 	DefaultMaxStreams                 = 10000
 	DefaultMaxTxnAge                  = 30 * time.Second
 	DefaultMaxStreamAge               = time.Hour
@@ -134,12 +140,14 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxRequestBytes:  defaultMaxBytes,
 		MaxResponseBytes: defaultMaxBytes,
 
-		MaxConcurrentPerDB: DefaultMaxConcurrentPerDB,
-		MaxStreamsPerDB:    DefaultMaxStreamsPerDB,
-		MaxStreams:         DefaultMaxStreams,
-		MaxTxnAge:          DefaultMaxTxnAge,
-		MaxStreamAge:       DefaultMaxStreamAge,
-		ReadTimeout:        DefaultReadTimeout,
+		MaxConcurrentPerDB:     DefaultMaxConcurrentPerDB,
+		MaxConcurrentPerTenant: DefaultMaxConcurrentPerTenant,
+		MaxStreamsPerDB:        DefaultMaxStreamsPerDB,
+		MaxStreamsPerTenant:    DefaultMaxStreamsPerTenant,
+		MaxStreams:             DefaultMaxStreams,
+		MaxTxnAge:              DefaultMaxTxnAge,
+		MaxStreamAge:           DefaultMaxStreamAge,
+		ReadTimeout:            DefaultReadTimeout,
 
 		MaxStoredSQLPerStream:      DefaultMaxStoredSQLPerStream,
 		MaxStoredSQLBytesPerStream: DefaultMaxStoredSQLBytesPerStream,
@@ -176,7 +184,9 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.Int64Var(&c.MaxRequestBytes, "max-request-bytes", c.MaxRequestBytes, "maximum request body size")
 	fs.IntVar(&c.MaxResponseBytes, "max-response-bytes", c.MaxResponseBytes, "maximum pipeline response size")
 	fs.IntVar(&c.MaxConcurrentPerDB, "max-concurrent-per-db", c.MaxConcurrentPerDB, "maximum client requests in flight per database")
+	fs.IntVar(&c.MaxConcurrentPerTenant, "max-concurrent-per-tenant", c.MaxConcurrentPerTenant, "maximum client requests in flight per tenant")
 	fs.IntVar(&c.MaxStreamsPerDB, "max-streams-per-db", c.MaxStreamsPerDB, "maximum open streams per database")
+	fs.IntVar(&c.MaxStreamsPerTenant, "max-streams-per-tenant", c.MaxStreamsPerTenant, "maximum open streams per tenant")
 	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
 	fs.DurationVar(&c.MaxTxnAge, "max-txn-age", c.MaxTxnAge, "time a transaction may stay open between requests")
 	fs.DurationVar(&c.MaxStreamAge, "max-stream-age", c.MaxStreamAge, "maximum lifetime of a stream")
@@ -274,7 +284,9 @@ func (c Config) validateLimits() error {
 		{"max-request-bytes", c.MaxRequestBytes},
 		{"max-response-bytes", int64(c.MaxResponseBytes)},
 		{"max-concurrent-per-db", int64(c.MaxConcurrentPerDB)},
+		{"max-concurrent-per-tenant", int64(c.MaxConcurrentPerTenant)},
 		{"max-streams-per-db", int64(c.MaxStreamsPerDB)},
+		{"max-streams-per-tenant", int64(c.MaxStreamsPerTenant)},
 		{"max-streams", int64(c.MaxStreams)},
 		{"max-stored-sql-per-stream", int64(c.MaxStoredSQLPerStream)},
 		{"max-stored-sql-bytes-per-stream", int64(c.MaxStoredSQLBytesPerStream)},

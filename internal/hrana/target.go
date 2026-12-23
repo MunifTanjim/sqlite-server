@@ -16,7 +16,9 @@ type Meter interface {
 // Target is the database a request addresses. Handle is owned by the
 // handler for the duration of the request.
 type Target struct {
-	DBID     string
+	DBID string
+	// Tenant groups databases for the per-tenant stream cap.
+	Tenant   string
 	ReadOnly bool
 	Handle   *dbmanager.Handle
 	// Meter records usage and enforces quotas. Nil disables both.

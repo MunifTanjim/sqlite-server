@@ -399,7 +399,7 @@ func TestRestoreClosesStreamOpenedAfterBlock(t *testing.T) {
 		hh.Release()
 		time.Sleep(time.Millisecond)
 	}
-	lease, err := f.s.registry.Begin("abc", stream, h.Release)
+	lease, err := f.s.registry.Begin("abc", "t:t1", stream, h.Release)
 	if err != nil {
 		t.Fatal(err)
 	}

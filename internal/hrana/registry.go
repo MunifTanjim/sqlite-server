@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	defaultIdleTimeout     = 15 * time.Second
-	defaultMaxStreamsPerDB = 128
-	defaultMaxStreams      = 10000
-	defaultMaxTxnAge       = 30 * time.Second
-	defaultMaxStreamAge    = time.Hour
-	streamIDLen            = 16
-	macLen                 = 16
-	batonLen               = streamIDLen + 8 + macLen
+	defaultIdleTimeout         = 15 * time.Second
+	defaultMaxStreamsPerDB     = 128
+	defaultMaxStreams          = 10000
+	defaultMaxStreamsPerTenant = 1000
+	defaultMaxTxnAge           = 30 * time.Second
+	defaultMaxStreamAge        = time.Hour
+	streamIDLen                = 16
+	macLen                     = 16
+	batonLen                   = streamIDLen + 8 + macLen
 )
 
 var (
@@ -35,6 +36,8 @@ type RegistryOptions struct {
 	MaxStreamsPerDB int
 	// MaxStreams caps the open streams of all databases (default 10000).
 	MaxStreams int
+	// MaxStreamsPerTenant caps the open streams of one tenant (default 1000).
+	MaxStreamsPerTenant int
 	// MaxTxnAge bounds how long a stream may sit between requests with a
 	// transaction open (default 30s).
 	MaxTxnAge time.Duration
@@ -47,6 +50,7 @@ type RegistryOptions struct {
 type entry struct {
 	id       [streamIDLen]byte
 	dbID     string
+	tenant   string
 	stream   *Stream
 	release  func()
 	seq      uint64
@@ -59,13 +63,14 @@ type entry struct {
 
 // Registry tracks streams that outlive a single HTTP request.
 type Registry struct {
-	opts    RegistryOptions
-	mu      sync.Mutex
-	streams map[[streamIDLen]byte]*entry
-	perDB   map[string]int
-	closed  bool
-	stop    chan struct{}
-	done    chan struct{}
+	opts      RegistryOptions
+	mu        sync.Mutex
+	streams   map[[streamIDLen]byte]*entry
+	perDB     map[string]int
+	perTenant map[string]int
+	closed    bool
+	stop      chan struct{}
+	done      chan struct{}
 }
 
 // minSecretLen is the minimum HMAC key length.
@@ -86,6 +91,9 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 	if o.MaxStreams <= 0 {
 		o.MaxStreams = defaultMaxStreams
 	}
+	if o.MaxStreamsPerTenant <= 0 {
+		o.MaxStreamsPerTenant = defaultMaxStreamsPerTenant
+	}
 	if o.MaxTxnAge <= 0 {
 		o.MaxTxnAge = defaultMaxTxnAge
 	}
@@ -93,11 +101,12 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 		o.MaxStreamAge = defaultMaxStreamAge
 	}
 	r := &Registry{
-		opts:    o,
-		streams: map[[streamIDLen]byte]*entry{},
-		perDB:   map[string]int{},
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		opts:      o,
+		streams:   map[[streamIDLen]byte]*entry{},
+		perDB:     map[string]int{},
+		perTenant: map[string]int{},
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	if o.noJanitor {
 		close(r.done)
@@ -206,17 +215,21 @@ func (r *Registry) removeLocked(id [streamIDLen]byte) {
 	if r.perDB[e.dbID]--; r.perDB[e.dbID] <= 0 {
 		delete(r.perDB, e.dbID)
 	}
+	if r.perTenant[e.tenant]--; r.perTenant[e.tenant] <= 0 {
+		delete(r.perTenant, e.tenant)
+	}
 }
 
-// Begin registers a new stream and returns a lease on it. release is called
-// exactly once, when the stream is closed. If the stream limits are reached,
-// Begin closes s, calls release and returns ErrTooManyStreams.
-func (r *Registry) Begin(dbID string, s *Stream, release func()) (*Lease, error) {
+// Begin registers a new stream of database dbID, owned by tenant, and returns
+// a lease on it. release is called exactly once, when the stream is closed.
+// If the stream limits are reached, Begin closes s, calls release and returns
+// ErrTooManyStreams.
+func (r *Registry) Begin(dbID, tenant string, s *Stream, release func()) (*Lease, error) {
 	if release == nil {
 		release = func() {}
 	}
 	now := time.Now()
-	e := &entry{dbID: dbID, stream: s, release: release, taken: true, lastUsed: now, created: now}
+	e := &entry{dbID: dbID, tenant: tenant, stream: s, release: release, taken: true, lastUsed: now, created: now}
 	if _, err := rand.Read(e.id[:]); err != nil {
 		panic(err)
 	}
@@ -224,13 +237,15 @@ func (r *Registry) Begin(dbID string, s *Stream, release func()) (*Lease, error)
 	switch {
 	case r.closed:
 		e.doomed = true
-	case len(r.streams) >= r.opts.MaxStreams || r.perDB[dbID] >= r.opts.MaxStreamsPerDB:
+	case len(r.streams) >= r.opts.MaxStreams || r.perDB[dbID] >= r.opts.MaxStreamsPerDB ||
+		r.perTenant[tenant] >= r.opts.MaxStreamsPerTenant:
 		r.mu.Unlock()
 		closeEntries([]*entry{e})
 		return nil, ErrTooManyStreams
 	default:
 		r.streams[e.id] = e
 		r.perDB[dbID]++
+		r.perTenant[tenant]++
 	}
 	r.mu.Unlock()
 	return &Lease{r: r, e: e}, nil
