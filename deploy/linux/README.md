@@ -1,0 +1,101 @@
+# Deploying on a Linux host
+
+Runs sqlite-server under systemd on one Debian 12 or Ubuntu host, with Caddy in
+front for HTTPS. The files here do not depend on any cloud provider.
+
+| File | Purpose |
+| --- | --- |
+| `setup.sh` | One-time host setup: disks, user, directories, Caddy, unit |
+| `install.sh` | Installs or upgrades a release tarball |
+| `sqlite-server.service` | systemd unit |
+| `env.example` | Template for `/etc/sqlite-server/env` |
+| `Caddyfile` | Reverse proxy for `{$DOMAIN}` |
+
+## Host requirements
+
+- Debian 12 or a recent Ubuntu, x86_64 or arm64 (the release must contain that architecture).
+- A data disk. Database files, the meta store and the token signing key live in `/var/lib/sqlite-server`.
+- A temp disk of about 10 GiB for `/var/lib/sqlite-server-tmp`, sized from the largest sort or index build you expect. It keeps a large query from filling the data disk.
+- Ports 80 and 443 open to the internet (Caddy needs 80 for certificate issuance), and a DNS record for the domain pointing at the host.
+- Nothing else is exposed: the server listens on `127.0.0.1:8080` and the admin listener on `127.0.0.1:8081`.
+
+## First deploy
+
+Build the release on a build machine (`make release`, see the root README) and copy the tarball and this directory to the host.
+
+```sh
+sudo ./setup.sh --data-device /dev/DATA --tmp-device /dev/TMP --domain db.example.com
+```
+
+`--data-device` and `--tmp-device` are optional. A device is formatted with ext4 only when `blkid` exits 2 with no output and no error and `wipefs -n` also finds no signature; any other result aborts. A device that already holds an ext4 filesystem is kept; any other filesystem, or a partition table (pass the partition or wipe the disk), aborts. Devices are mounted by UUID with `noatime,nofail,x-systemd.device-timeout=30s`: a missing disk does not drop the VM into emergency mode, and the unit's `RequiresMountsFor` keeps the server from starting on the root disk without it. Re-running with a device already mounted at its target skips it; mounted elsewhere aborts. Without them the directories are used as they are (already mounted, or on the root disk). `setup.sh` also creates the `sqlite-server` user, installs Caddy from its apt repository, and installs the unit, the Caddyfile and `/etc/sqlite-server/env` (from `env.example`, kept if it exists). It is safe to run again.
+
+Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`) and `SQLITE_SERVER_BACKUP_URL`. Then:
+
+```sh
+sudo ./install.sh sqlite-server-<version>-linux-amd64.tar.gz
+curl https://db.example.com/readyz
+```
+
+`--domain` makes `setup.sh` write the literal domain into `/etc/caddy/Caddyfile`. Without it, an existing Caddyfile is kept (only Debian's package default is replaced), and the new one keeps the `{$DOMAIN}` placeholder; then set `DOMAIN` for Caddy with a drop-in (`sudo systemctl edit caddy`) containing `[Service]` and `Environment=DOMAIN=db.example.com`, and restart Caddy.
+
+Databases are addressed by path: `https://db.example.com/db/<id>/`.
+
+## Upgrade
+
+```sh
+sudo ./install.sh sqlite-server-<new-version>-linux-amd64.tar.gz
+```
+
+`install.sh` refuses a tarball without `lib/linux_<arch>` for the host architecture, and after the restart waits up to 30 s for `http://127.0.0.1:8080/readyz` (set `READYZ_TIMEOUT=<seconds>` or `READYZ_URL=<url>`; an empty `READYZ_URL` disables the wait, and it is skipped when `curl` is missing); if that never succeeds it exits non-zero with a rollback hint. The tarball is unpacked to a temporary directory and renamed to `/opt/sqlite-server/releases/<version>` only after it unpacks completely. `/opt/sqlite-server/current` is then re-pointed atomically and the unit restarts: systemd stops the old process (SIGTERM, up to 45 s) before starting the new one. Requests during the restart fail; clients should retry. A failed or corrupt tarball changes nothing.
+
+## Rollback
+
+Previous releases stay in `/opt/sqlite-server/releases/`. Run `install.sh` with the old tarball (the unpacked release is reused and `current` is re-pointed), or by hand:
+
+```sh
+sudo ln -sfn releases/<old-version> /opt/sqlite-server/current.new
+sudo mv -T /opt/sqlite-server/current.new /opt/sqlite-server/current
+sudo systemctl restart sqlite-server
+```
+
+Remove old releases with `rm -r /opt/sqlite-server/releases/<version>` (not the current one).
+
+## Shutdown timeout
+
+`SQLITE_SERVER_SHUTDOWN_TIMEOUT=30s` in the env file and `TimeoutStopSec=45s` in the unit are coupled: the unit's timeout must stay longer than the server's, or systemd kills a server that is still draining. Change them together. If you edit the unit, copy it to `/etc/systemd/system/` and run `systemctl daemon-reload`.
+
+## Backups and bucket access
+
+Set `SQLITE_SERVER_BACKUP_URL` to an `s3://`, `gs://` or `azblob://` URL (`env.example` has examples, including S3-compatible endpoints). Prefer the identity of the machine (an instance role or service account attached to the VM) over stored keys: then no credentials appear in the env file. If you must use keys, put them in the env file (mode 0640, `root:sqlite-server`) and restrict them to the one bucket. A `GOOGLE_APPLICATION_CREDENTIALS` key file must be readable by the server: mode 0640, `root:sqlite-server`. The identity needs permission to read, write, list and delete objects under the URL.
+
+## Metrics
+
+The admin listener serves Prometheus text format at `http://127.0.0.1:8081/metrics`, with no token. Scrape it with any Prometheus-compatible collector running on the host. The listener must stay private: never bind it to a public address or proxy it through Caddy. No metric is labelled per database or tenant.
+
+## Logs
+
+Logs go to the journal as one JSON object per line (`severity`, `message`, `time`, attributes):
+
+```sh
+journalctl -u sqlite-server -f
+journalctl -u sqlite-server -o cat | jq 'select(.severity == "ERROR")'
+```
+
+Any log agent that reads the journal can collect them. `/healthz` and `/readyz` are public through Caddy and suit uptime checks.
+
+## Admin API
+
+The admin API is on `127.0.0.1:8081` only. Reach it over an SSH tunnel:
+
+```sh
+ssh -L 8081:127.0.0.1:8081 user@db.example.com
+curl -H "Authorization: Bearer $ADMIN_TOKEN" localhost:8081/v1/databases
+```
+
+## Disk durability
+
+The data disk is the only copy of the live databases. A single-zone or single-machine disk is lost with its zone or machine, and `synchronous=NORMAL` can lose the last transactions of a power loss. Backups to the bucket are the recovery path: see "Backups and restore" in the root README (`sqlite-server recover`). Check that backups are syncing (the `sqlite_server_backup_*` metrics) and test a restore before relying on them.
+
+## Tests
+
+`bash deploy/linux/test/deploy_test.sh` runs both scripts unprivileged in a temporary tree with stubbed `systemctl`, `mkfs` and `blkid`. It needs no root and touches no real device, `/etc` or systemd. The scripts honour `ROOT=<dir>` (path prefix; the steps that change the real system are skipped), `SYSTEMCTL`, `MKFS` and `BLKID` for this purpose.

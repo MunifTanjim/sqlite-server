@@ -1,0 +1,8 @@
+# {$DOMAIN} is replaced by setup.sh --domain, or set DOMAIN in Caddy's
+# environment. Caddy obtains and renews the certificate automatically.
+{$DOMAIN} {
+	reverse_proxy 127.0.0.1:8080 {
+		# Flush immediately so cursor streams are not buffered.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,28 @@
+[Unit]
+Description=sqlite-server (libSQL/Hrana server)
+Documentation=https://github.com/MunifTanjim/sqlite-server
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/sqlite-server /var/lib/sqlite-server-tmp
+
+[Service]
+Type=simple
+User=sqlite-server
+Group=sqlite-server
+EnvironmentFile=/etc/sqlite-server/env
+ExecStart=/opt/sqlite-server/current/bin/sqlite-server serve
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+# Must stay longer than SQLITE_SERVER_SHUTDOWN_TIMEOUT (30s) in the env file.
+TimeoutStopSec=45s
+LimitNOFILE=1048576
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sqlite-server /var/lib/sqlite-server-tmp
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

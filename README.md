@@ -495,6 +495,10 @@ library (`libturso_sqlite3`) is not included.
 
 `go test -tags release ./test/release/` builds a release and checks its contents.
 
+## Deployment
+
+`deploy/linux/` has a systemd unit, a Caddyfile and install scripts for one Linux host. See [deploy/linux/README.md](deploy/linux/README.md).
+
 ## Development
 
 Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
