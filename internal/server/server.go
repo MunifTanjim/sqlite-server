@@ -121,6 +121,11 @@ func New(cfg config.Config) (*Server, error) {
 		store.Close()
 		return nil, fmt.Errorf("server: create registry: %w", err)
 	}
+	if err := prepareEngineTempDir(cfg.EngineTempDir, cfg.Engine); err != nil {
+		reg.Close()
+		store.Close()
+		return nil, err
+	}
 	eng, err := newEngine(cfg)
 	if err != nil {
 		reg.Close()
@@ -230,6 +235,44 @@ func New(cfg config.Config) (*Server, error) {
 	}
 	s.admin = &http.Server{Addr: cfg.AdminListen, Handler: adminH, ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
+}
+
+// prepareEngineTempDir checks that dir is a writable directory and points the
+// engine at it. SQLite reads SQLITE_TMPDIR once, at the first open, so this
+// must run before the engine library is loaded. The turso library ignores
+// SQLITE_TMPDIR and uses TMPDIR.
+func prepareEngineTempDir(dir, engine string) error {
+	if dir == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("server: --engine-temp-dir %s: %w", dir, err)
+	}
+	dir = abs
+	fi, err := os.Stat(dir)
+	if err == nil && !fi.IsDir() {
+		err = fmt.Errorf("not a directory")
+	}
+	if err != nil {
+		return fmt.Errorf("server: --engine-temp-dir %s: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return fmt.Errorf("server: --engine-temp-dir %s: %w", dir, err)
+	}
+	f.Close()
+	os.Remove(f.Name())
+	vars := []string{"SQLITE_TMPDIR"}
+	if engine == "turso" {
+		vars = append(vars, "TMPDIR")
+	}
+	for _, v := range vars {
+		if err := os.Setenv(v, dir); err != nil {
+			return fmt.Errorf("server: --engine-temp-dir %s: %w", dir, err)
+		}
+	}
+	return nil
 }
 
 func newEngine(cfg config.Config) (engine.Engine, error) {

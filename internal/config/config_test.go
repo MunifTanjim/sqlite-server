@@ -242,3 +242,14 @@ func TestEngineMemoryLimits(t *testing.T) {
 		t.Fatal("--engine-heap-limit -1 accepted")
 	}
 }
+
+func TestEngineTempDir(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil || c.EngineTempDir != "" {
+		t.Fatalf("default: dir = %q, err = %v", c.EngineTempDir, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_ENGINE_TEMP_DIR": "/var/tmp/x"}))
+	if err != nil || c.EngineTempDir != "/var/tmp/x" {
+		t.Fatalf("env: dir = %q, err = %v", c.EngineTempDir, err)
+	}
+}

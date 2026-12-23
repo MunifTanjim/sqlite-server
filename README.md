@@ -91,6 +91,15 @@ and checks that the library links only system libraries. It needs `cc`,
   `SQLITE_SERVER_ENGINE_HEAP_LIMIT`): a hard limit on the memory the engine
   library allocates, across all databases. An allocation over it fails, and
   so does the statement that made it, usually with code `SQLITE_NOMEM`.
+- `--engine-temp-dir DIR` (default empty, the system default; env
+  `SQLITE_SERVER_ENGINE_TEMP_DIR`): where the engine puts its temporary files.
+  Sorts, `DISTINCT`, `GROUP BY`, materialized CTEs and `CREATE INDEX` spill to
+  them, and they are not bounded by the database size limit. Point this at its
+  own size-capped volume (the deploy default is 10 GiB at
+  `/var/lib/sqlite-server-tmp`). When it is full, statements that need temp
+  space fail with `SQLITE_FULL` until space is freed. The directory must exist
+  and be writable at startup. With `--engine turso` it is applied through
+  `TMPDIR`, which also redirects the process's other temporary files.
 - `--max-stored-sql-per-stream N` (default `1000`, env
   `SQLITE_SERVER_MAX_STORED_SQL_PER_STREAM`): the most statements a stream can
   hold with `store_sql`. Beyond it `store_sql` fails with `PROTOCOL_ERROR`
@@ -120,6 +129,9 @@ These protections apply only to the sqlite engine. With `--engine turso`:
   statements are under-counted.
 - Quotas are checked only before each statement, so one statement can
   overshoot a quota without bound.
+- The turso library spills sorts and `DISTINCT` to a `tursodb_temp_file` on
+  disk and ignores `SQLITE_TMPDIR`, so `--engine-temp-dir` is applied to it
+  through `TMPDIR`, which also redirects other temporary files of the process.
 
 ## Usage metering and quotas
 

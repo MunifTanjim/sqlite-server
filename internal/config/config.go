@@ -53,6 +53,9 @@ type Config struct {
 	// EngineHeapLimit is the engine library's hard heap limit in bytes; 0
 	// disables it.
 	EngineHeapLimit int64
+	// EngineTempDir is where the engine library puts its temporary files;
+	// empty uses the system default.
+	EngineTempDir string
 	// UsageSink selects where usage records are published: "none", "stdout",
 	// "file:<path>" or "webhook:<url>".
 	UsageSink string
@@ -168,6 +171,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
 	fs.Int64Var(&c.MaxValueBytes, "max-value-bytes", c.MaxValueBytes, "maximum size of a string or blob value (sqlite engine)")
 	fs.Int64Var(&c.EngineHeapLimit, "engine-heap-limit", c.EngineHeapLimit, "hard heap limit of the engine library in bytes; 0 disables it (sqlite engine)")
+	fs.StringVar(&c.EngineTempDir, "engine-temp-dir", c.EngineTempDir, "directory for the engine's temporary files; empty uses the system default")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
