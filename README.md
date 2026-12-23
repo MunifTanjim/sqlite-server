@@ -49,6 +49,15 @@ unless set at build time with
 `-ldflags "-X github.com/MunifTanjim/sqlite-server/internal/version.Version=<v>"`.
 The `sqlite-server started` log line includes it.
 
+## Health checks
+
+The client listener serves two unauthenticated endpoints that return no tenant or database information:
+
+- `GET` and `HEAD /healthz` return `200 ok` whenever the process is serving requests.
+- `GET` and `HEAD /readyz` return `200 ready` while the server is serving, and `503 not ready` before it starts serving and once shutdown begins.
+
+Use `/readyz` for load balancer checks so traffic drains before shutdown. Other methods return 405.
+
 ## Known limitations
 
 - Each database admits at most `--max-concurrent-per-db` (default 8) client

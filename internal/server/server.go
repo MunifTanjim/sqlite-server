@@ -74,6 +74,8 @@ type Server struct {
 	// batch of databases closed together (dbmanager closes closeConcurrency
 	// at a time). Unix nanoseconds; 0 until set.
 	shutdownDeadline atomic.Int64
+	// ready is true from when Serve starts serving until shutdown begins.
+	ready atomic.Bool
 }
 
 // wrapBackupStore lets tests substitute the object store.
@@ -452,6 +454,14 @@ func bearerToken(r *http.Request) (string, bool) {
 }
 
 func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/healthz":
+		s.serveHealth(w, r, true, "ok", "ok")
+		return
+	case "/readyz":
+		s.serveHealth(w, r, s.ready.Load(), "ready", "not ready")
+		return
+	}
 	id, rest, ok := ResolveDB(r, s.cfg.BaseDomain)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not found")
@@ -611,6 +621,23 @@ func (s *Server) Run(ctx context.Context) error {
 	return s.Serve(ctx, cl, al)
 }
 
+func (s *Server) serveHealth(w http.ResponseWriter, r *http.Request, ok bool, okBody, failBody string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	body := okBody
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		body = failBody
+	}
+	if r.Method != http.MethodHead {
+		io.WriteString(w, body)
+	}
+}
+
 // Serve serves the client and admin APIs on the given listeners until ctx is
 // canceled or one fails. It takes ownership of the listeners and of the
 // server's resources.
@@ -639,6 +666,7 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()
 	go func() { errc <- s.admin.Serve(al) }()
+	s.ready.Store(true)
 
 	var runErr error
 	select {
@@ -651,6 +679,7 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 
 	// One deadline bounds the whole shutdown. The HTTP drain may use half
 	// of it; the final syncs, usage flush and final meta upload share the rest.
+	s.ready.Store(false)
 	start := time.Now()
 	deadline := start.Add(s.cfg.ShutdownTimeout)
 	s.shutdownDeadline.Store(deadline.UnixNano())

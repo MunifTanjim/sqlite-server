@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -325,5 +327,143 @@ func TestDatabaseCloseRequestsTrim(t *testing.T) {
 	}
 	if !f.s.trimmer.Pending() {
 		t.Fatal("closing a database did not request a trim")
+	}
+}
+
+func (f *fixture) get(method, path string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	rec := httptest.NewRecorder()
+	f.s.ClientHandler().ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	return rec
+}
+
+func checkPlain(t *testing.T, rec *httptest.ResponseRecorder, code int, body string) {
+	t.Helper()
+	if rec.Code != code || rec.Body.String() != body {
+		t.Fatalf("got %d %q, want %d %q", rec.Code, rec.Body, code, body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type %q", ct)
+	}
+}
+
+func (f *fixture) startServe() (cancel func(), done chan error, addr string) {
+	f.t.Helper()
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	al, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done = make(chan error, 1)
+	go func() { done <- f.s.Serve(ctx, cl, al) }()
+	return cancel, done, cl.Addr().String()
+}
+
+func waitReady(t *testing.T, s *Server, want bool, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for s.ready.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("ready did not become %v", want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	f := newFixture(t)
+	checkPlain(t, f.get("GET", "/healthz"), 200, "ok")
+	cancel, done, _ := f.startServe()
+	waitReady(t, f.s, true, 5*time.Second)
+	checkPlain(t, f.get("GET", "/healthz"), 200, "ok")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkPlain(t, f.get("GET", "/healthz"), 200, "ok")
+}
+
+func TestReadyz(t *testing.T) {
+	f := newFixtureWith(t, func(c *config.Config) { c.ShutdownTimeout = 4 * time.Second })
+	checkPlain(t, f.get("GET", "/readyz"), 503, "not ready")
+	f.createDB("abc")
+	inFlight := make(chan struct{})
+	next := f.s.client.Handler
+	f.s.client.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pipeline") {
+			close(inFlight)
+		}
+		next.ServeHTTP(w, r)
+	})
+	cancel, done, addr := f.startServe()
+	waitReady(t, f.s, true, 5*time.Second)
+	checkPlain(t, f.get("GET", "/readyz"), 200, "ready")
+
+	// An in-flight request with an unfinished body keeps the drain waiting.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, err := http.NewRequest("POST", "http://"+addr+"/db/abc/v3/pipeline", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.token("abc"))
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	go pw.Write([]byte(`{"baton":`))
+	select {
+	case <-inFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not reach the handler")
+	}
+
+	cancel()
+	// The drain lasts ShutdownTimeout/2 (2s) while the request stays open.
+	waitReady(t, f.s, false, 1500*time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned during drain: %v", err)
+	default:
+	}
+	checkPlain(t, f.get("GET", "/readyz"), 503, "not ready")
+
+	pw.CloseWithError(io.ErrUnexpectedEOF)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-reqDone
+	checkPlain(t, f.get("GET", "/readyz"), 503, "not ready")
+}
+
+func TestHealthNeedsNoDatabase(t *testing.T) {
+	f := newFixture(t)
+	checkPlain(t, f.get("GET", "/healthz"), 200, "ok")
+	if rec := f.get("GET", "/db/x/healthz"); rec.Code != 401 {
+		t.Fatalf("/db/x/healthz: status %d, want 401", rec.Code)
+	}
+	for _, p := range []string{"/healthz", "/readyz"} {
+		rec := f.get("POST", p)
+		if rec.Code != 405 {
+			t.Fatalf("POST %s: status %d, want 405", p, rec.Code)
+		}
+		if a := rec.Header().Get("Allow"); a != "GET, HEAD" {
+			t.Fatalf("POST %s: Allow %q", p, a)
+		}
+	}
+}
+
+func TestHealthHead(t *testing.T) {
+	f := newFixture(t)
+	rec := f.get("HEAD", "/healthz")
+	if rec.Code != 200 || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD /healthz: %d %q", rec.Code, rec.Body)
 	}
 }
