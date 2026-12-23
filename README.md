@@ -109,6 +109,15 @@ and checks that the library links only system libraries. It needs `cc`,
   or with backups on, the backup replicator truncates it on its next sync.
   Writes resume once that succeeds; a long-running read transaction can
   delay it.
+- `--max-txn-age DURATION` (default `30s`, env `SQLITE_SERVER_MAX_TXN_AGE`):
+  a transaction left open across requests is rolled back this long after the
+  first request that left it open ended (checked while no request is using
+  the stream), and the next request on its stream gets `stream not found`. A
+  transaction inside one request is bounded by `--request-timeout` instead.
+- `--max-stream-age DURATION` (default `1h`, env
+  `SQLITE_SERVER_MAX_STREAM_AGE`): a stream older than this is closed (any
+  open transaction rolled back) when it is next idle between requests, even
+  if it is in regular use; the next request on it gets `stream not found`.
 - `--max-stored-sql-per-stream N` (default `1000`, env
   `SQLITE_SERVER_MAX_STORED_SQL_PER_STREAM`): the most statements a stream can
   hold with `store_sql`. Beyond it `store_sql` fails with `PROTOCOL_ERROR`

@@ -2,6 +2,7 @@ package hrana
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -327,4 +328,226 @@ func TestRegistryStreamLimits(t *testing.T) {
 	r.CloseDB("db1")
 	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
 	mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel).End(true)
+}
+
+func newAgeReg(t *testing.T, o RegistryOptions) *Registry {
+	t.Helper()
+	o.Secret = testSecret
+	o.IdleTimeout = 10 * time.Second
+	r, err := NewRegistry(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	return r
+}
+
+func TestRegistryMaxTxnAge(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.db")
+	db, err := enginetest.Engine(t).Open(path, engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	connect := func(o StreamOptions) *Stream {
+		c, err := db.Connect()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewStream(c, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	ctx := context.Background()
+	rw := connect(StreamOptions{})
+	defer rw.Close()
+	mustOK(t, rw.Handle(ctx, execReq("CREATE TABLE t(x)")))
+
+	r := newAgeReg(t, RegistryOptions{MaxTxnAge: 100 * time.Millisecond})
+	n, rel := counter()
+	ro := connect(StreamOptions{ReadOnly: true})
+	l := mustBegin(t, r, "db1", ro, rel)
+	mustOK(t, ro.Handle(ctx, execReq("BEGIN")))
+	count(t, ro, "SELECT count(*) FROM t")
+	b := l.End(true)
+	if b == nil {
+		t.Fatal("want baton")
+	}
+	for i := 0; i < 100; i++ {
+		mustOK(t, rw.Handle(ctx, execReq("INSERT INTO t VALUES (?)", intV("1"))))
+	}
+
+	time.Sleep(400 * time.Millisecond)
+	if _, err := r.Take("db1", *b); err != ErrStreamNotFound {
+		t.Fatalf("Take: %v", err)
+	}
+	if got := atomic.LoadInt32(n); got != 1 {
+		t.Fatalf("release count %d", got)
+	}
+	var cp rowsSink
+	if _, err := rw.conn.Execute(ctx, engine.Stmt{SQL: "PRAGMA wal_checkpoint(TRUNCATE)", WantRows: true}, &cp); err != nil {
+		t.Fatal(err)
+	}
+	if busy := cp.rows[0][0].Int; busy != 0 {
+		t.Fatalf("checkpoint busy = %d", busy)
+	}
+	fi, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 0 {
+		t.Fatalf("WAL size %d after checkpoint", fi.Size())
+	}
+}
+
+func TestRegistryTxnAgeNotWithinRequest(t *testing.T) {
+	r := newAgeReg(t, RegistryOptions{MaxTxnAge: 100 * time.Millisecond})
+	n, rel := counter()
+	s := newTestStream(t, StreamOptions{})
+	l := mustBegin(t, r, "db1", s, rel)
+	mustOK(t, s.Handle(context.Background(), execReq("BEGIN")))
+	time.Sleep(300 * time.Millisecond)
+	b := l.End(true)
+	if b == nil {
+		t.Fatal("want baton")
+	}
+	l2, err := r.Take("db1", *b)
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if !l2.Stream().InTransaction() || atomic.LoadInt32(n) != 0 {
+		t.Fatal("transaction lost")
+	}
+	l2.End(false)
+}
+
+func TestRegistryTxnAgeResetsOnCommit(t *testing.T) {
+	r := newAgeReg(t, RegistryOptions{MaxTxnAge: 100 * time.Millisecond})
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	l := mustBegin(t, r, "db1", s, nil)
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	b := l.End(true)
+	l, err := r.Take("db1", *b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, s.Handle(ctx, execReq("COMMIT")))
+	b = l.End(true)
+	time.Sleep(300 * time.Millisecond)
+	l, err = r.Take("db1", *b)
+	if err != nil {
+		t.Fatalf("Take after commit: %v", err)
+	}
+	l.End(false)
+}
+
+func TestRegistryMaxStreamAge(t *testing.T) {
+	r := newAgeReg(t, RegistryOptions{MaxStreamAge: 200 * time.Millisecond})
+
+	start := time.Now()
+	n1, rel1 := counter()
+	s1 := newTestStream(t, StreamOptions{})
+	l := mustBegin(t, r, "db1", s1, rel1)
+	mustOK(t, storeSQL(s1, 1, "SELECT 1"))
+	b := l.End(true)
+
+	n2, rel2 := counter()
+	held := mustBegin(t, r, "db1", newTestStream(t, StreamOptions{}), rel2)
+
+	for {
+		time.Sleep(50 * time.Millisecond)
+		l, err := r.Take("db1", *b)
+		if err == ErrStreamNotFound {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("stream outlived its maximum age")
+		}
+		b = l.End(true)
+	}
+	if el := time.Since(start); el < 200*time.Millisecond {
+		t.Fatalf("closed after %v", el)
+	}
+	if atomic.LoadInt32(n1) != 1 {
+		t.Fatalf("release count %d", atomic.LoadInt32(n1))
+	}
+
+	if atomic.LoadInt32(n2) != 0 {
+		t.Fatal("taken stream closed for age")
+	}
+	if held.End(true) != nil {
+		t.Fatal("End past the maximum age returned a baton")
+	}
+	if atomic.LoadInt32(n2) != 1 {
+		t.Fatalf("release count %d", atomic.LoadInt32(n2))
+	}
+}
+
+type rowsSink struct{ rows [][]engine.Value }
+
+func (s *rowsSink) Begin([]engine.Col) error { return nil }
+func (s *rowsSink) Row(row []engine.Value) error {
+	s.rows = append(s.rows, append([]engine.Value(nil), row...))
+	return nil
+}
+
+func TestRegistryTakeClosesAged(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		o    RegistryOptions
+		sql  string
+	}{
+		{"stream", RegistryOptions{MaxStreamAge: 100 * time.Millisecond}, "SELECT 1"},
+		{"txn", RegistryOptions{MaxTxnAge: 100 * time.Millisecond}, "BEGIN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.o.noJanitor = true
+			r := newAgeReg(t, tc.o)
+			n, rel := counter()
+			s := newTestStream(t, StreamOptions{})
+			l := mustBegin(t, r, "db1", s, rel)
+			mustOK(t, s.Handle(context.Background(), execReq(tc.sql)))
+			b := l.End(true)
+			if b == nil {
+				t.Fatal("want baton")
+			}
+			time.Sleep(150 * time.Millisecond)
+			if atomic.LoadInt32(n) != 0 {
+				t.Fatal("closed without a janitor")
+			}
+			if _, err := r.Take("db1", *b); err != ErrStreamNotFound {
+				t.Fatalf("Take: %v", err)
+			}
+			if atomic.LoadInt32(n) != 1 {
+				t.Fatalf("release count %d", atomic.LoadInt32(n))
+			}
+		})
+	}
+}
+
+func TestRegistryEndClosesAged(t *testing.T) {
+	r := newAgeReg(t, RegistryOptions{MaxTxnAge: 100 * time.Millisecond, noJanitor: true})
+	n, rel := counter()
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	l := mustBegin(t, r, "db1", s, rel)
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	b := l.End(true)
+	l, err := r.Take("db1", *b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if l.End(true) != nil {
+		t.Fatal("End past the transaction age returned a baton")
+	}
+	if atomic.LoadInt32(n) != 1 {
+		t.Fatalf("release count %d", atomic.LoadInt32(n))
+	}
 }

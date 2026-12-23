@@ -34,6 +34,10 @@ type Config struct {
 	// MaxStreamsPerDB and MaxStreams cap the open Hrana streams.
 	MaxStreamsPerDB int
 	MaxStreams      int
+	// MaxTxnAge bounds how long a transaction stays open between requests.
+	MaxTxnAge time.Duration
+	// MaxStreamAge bounds the lifetime of a stream.
+	MaxStreamAge time.Duration
 	// MaxStoredSQLPerStream and MaxStoredSQLBytesPerStream cap the SQL a
 	// stream keeps with store_sql.
 	MaxStoredSQLPerStream      int
@@ -90,6 +94,8 @@ const (
 	DefaultMaxConcurrentPerDB         = 8
 	DefaultMaxStreamsPerDB            = 128
 	DefaultMaxStreams                 = 10000
+	DefaultMaxTxnAge                  = 30 * time.Second
+	DefaultMaxStreamAge               = time.Hour
 	DefaultMaxStoredSQLPerStream      = 1000
 	DefaultMaxStoredSQLBytesPerStream = 4 << 20
 	DefaultReadTimeout                = 30 * time.Second
@@ -131,6 +137,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxConcurrentPerDB: DefaultMaxConcurrentPerDB,
 		MaxStreamsPerDB:    DefaultMaxStreamsPerDB,
 		MaxStreams:         DefaultMaxStreams,
+		MaxTxnAge:          DefaultMaxTxnAge,
+		MaxStreamAge:       DefaultMaxStreamAge,
 		ReadTimeout:        DefaultReadTimeout,
 
 		MaxStoredSQLPerStream:      DefaultMaxStoredSQLPerStream,
@@ -170,6 +178,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.IntVar(&c.MaxConcurrentPerDB, "max-concurrent-per-db", c.MaxConcurrentPerDB, "maximum client requests in flight per database")
 	fs.IntVar(&c.MaxStreamsPerDB, "max-streams-per-db", c.MaxStreamsPerDB, "maximum open streams per database")
 	fs.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "maximum open streams")
+	fs.DurationVar(&c.MaxTxnAge, "max-txn-age", c.MaxTxnAge, "time a transaction may stay open between requests")
+	fs.DurationVar(&c.MaxStreamAge, "max-stream-age", c.MaxStreamAge, "maximum lifetime of a stream")
 	fs.IntVar(&c.MaxStoredSQLPerStream, "max-stored-sql-per-stream", c.MaxStoredSQLPerStream, "maximum store_sql statements per stream")
 	fs.IntVar(&c.MaxStoredSQLBytesPerStream, "max-stored-sql-bytes-per-stream", c.MaxStoredSQLBytesPerStream, "maximum total size of store_sql statements per stream")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
@@ -237,6 +247,8 @@ func (c Config) validateLimits() error {
 	}{
 		{"idle-timeout", c.IdleTimeout},
 		{"stream-timeout", c.StreamTimeout},
+		{"max-txn-age", c.MaxTxnAge},
+		{"max-stream-age", c.MaxStreamAge},
 		{"shutdown-timeout", c.ShutdownTimeout},
 		{"read-timeout", c.ReadTimeout},
 		{"http-idle-timeout", c.HTTPIdleTimeout},

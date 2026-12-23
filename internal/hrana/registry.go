@@ -15,6 +15,8 @@ const (
 	defaultIdleTimeout     = 15 * time.Second
 	defaultMaxStreamsPerDB = 128
 	defaultMaxStreams      = 10000
+	defaultMaxTxnAge       = 30 * time.Second
+	defaultMaxStreamAge    = time.Hour
 	streamIDLen            = 16
 	macLen                 = 16
 	batonLen               = streamIDLen + 8 + macLen
@@ -33,6 +35,13 @@ type RegistryOptions struct {
 	MaxStreamsPerDB int
 	// MaxStreams caps the open streams of all databases (default 10000).
 	MaxStreams int
+	// MaxTxnAge bounds how long a stream may sit between requests with a
+	// transaction open (default 30s).
+	MaxTxnAge time.Duration
+	// MaxStreamAge bounds the lifetime of a stream (default 1h).
+	MaxStreamAge time.Duration
+
+	noJanitor bool // tests: no background expiry
 }
 
 type entry struct {
@@ -44,6 +53,8 @@ type entry struct {
 	taken    bool
 	doomed   bool // closed by CloseDB/Close while taken: End closes it
 	lastUsed time.Time
+	created  time.Time
+	txnSince time.Time // first End that left the current transaction open
 }
 
 // Registry tracks streams that outlive a single HTTP request.
@@ -75,6 +86,12 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 	if o.MaxStreams <= 0 {
 		o.MaxStreams = defaultMaxStreams
 	}
+	if o.MaxTxnAge <= 0 {
+		o.MaxTxnAge = defaultMaxTxnAge
+	}
+	if o.MaxStreamAge <= 0 {
+		o.MaxStreamAge = defaultMaxStreamAge
+	}
 	r := &Registry{
 		opts:    o,
 		streams: map[[streamIDLen]byte]*entry{},
@@ -82,13 +99,17 @@ func NewRegistry(o RegistryOptions) (*Registry, error) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
-	go r.janitor()
+	if o.noJanitor {
+		close(r.done)
+	} else {
+		go r.janitor()
+	}
 	return r, nil
 }
 
 func (r *Registry) janitor() {
 	defer close(r.done)
-	interval := r.opts.IdleTimeout / 4
+	interval := min(r.opts.IdleTimeout, r.opts.MaxTxnAge, r.opts.MaxStreamAge) / 4
 	if interval < time.Millisecond {
 		interval = time.Millisecond
 	}
@@ -109,13 +130,20 @@ func (r *Registry) expire() {
 	var victims []*entry
 	r.mu.Lock()
 	for id, e := range r.streams {
-		if !e.taken && now.Sub(e.lastUsed) > r.opts.IdleTimeout {
+		if !e.taken && (now.Sub(e.lastUsed) > r.opts.IdleTimeout || r.agedLocked(e, now)) {
 			r.removeLocked(id)
 			victims = append(victims, e)
 		}
 	}
 	r.mu.Unlock()
 	closeEntries(victims)
+}
+
+// agedLocked reports whether e has held a transaction across requests for
+// longer than MaxTxnAge or has existed for longer than MaxStreamAge.
+func (r *Registry) agedLocked(e *entry, now time.Time) bool {
+	return (!e.txnSince.IsZero() && now.Sub(e.txnSince) > r.opts.MaxTxnAge) ||
+		now.Sub(e.created) > r.opts.MaxStreamAge
 }
 
 func closeEntries(es []*entry) {
@@ -187,7 +215,8 @@ func (r *Registry) Begin(dbID string, s *Stream, release func()) (*Lease, error)
 	if release == nil {
 		release = func() {}
 	}
-	e := &entry{dbID: dbID, stream: s, release: release, taken: true, lastUsed: time.Now()}
+	now := time.Now()
+	e := &entry{dbID: dbID, stream: s, release: release, taken: true, lastUsed: now, created: now}
 	if _, err := rand.Read(e.id[:]); err != nil {
 		panic(err)
 	}
@@ -221,31 +250,46 @@ func (r *Registry) Take(dbID, baton string) (*Lease, error) {
 		return nil, ErrStreamNotFound
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	e, ok := r.streams[id]
 	if !ok || e.dbID != dbID || e.seq != seq || e.doomed {
+		r.mu.Unlock()
 		return nil, ErrStreamNotFound
 	}
 	if e.taken {
+		r.mu.Unlock()
 		return nil, ErrStreamBusy
 	}
+	if r.agedLocked(e, time.Now()) {
+		r.removeLocked(id)
+		r.mu.Unlock()
+		closeEntries([]*entry{e})
+		return nil, ErrStreamNotFound
+	}
 	e.taken = true
+	r.mu.Unlock()
 	return &Lease{r: r, e: e}, nil
 }
 
 // End gives up the lease. keep=false closes the stream and returns nil.
 // keep=true retains the stream and returns a fresh baton, unless the stream
-// was closed meanwhile by CloseDB or Registry.Close, in which case it is
-// closed here and nil is returned.
+// was closed meanwhile by CloseDB or Registry.Close or is past its maximum
+// age, in which case it is closed here and nil is returned.
 func (l *Lease) End(keep bool) *string {
 	r, e := l.r, l.e
+	inTxn := keep && e.stream.InTransaction()
 	r.mu.Lock()
-	if keep && !e.doomed && !r.closed {
+	now := time.Now()
+	if !inTxn {
+		e.txnSince = time.Time{}
+	} else if e.txnSince.IsZero() {
+		e.txnSince = now
+	}
+	if keep && !e.doomed && !r.closed && !r.agedLocked(e, now) {
 		if l.rotated == nil {
 			e.seq++
 		}
 		e.taken = false
-		e.lastUsed = time.Now()
+		e.lastUsed = now
 		b := r.baton(e)
 		r.mu.Unlock()
 		return &b

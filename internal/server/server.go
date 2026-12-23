@@ -116,6 +116,8 @@ func New(cfg config.Config) (*Server, error) {
 		IdleTimeout:     cfg.StreamTimeout,
 		MaxStreamsPerDB: cfg.MaxStreamsPerDB,
 		MaxStreams:      cfg.MaxStreams,
+		MaxTxnAge:       cfg.MaxTxnAge,
+		MaxStreamAge:    cfg.MaxStreamAge,
 	})
 	if err != nil {
 		store.Close()
@@ -311,6 +313,12 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.MaxStreams <= 0 {
 		cfg.MaxStreams = config.DefaultMaxStreams
+	}
+	if cfg.MaxTxnAge <= 0 {
+		cfg.MaxTxnAge = config.DefaultMaxTxnAge
+	}
+	if cfg.MaxStreamAge <= 0 {
+		cfg.MaxStreamAge = config.DefaultMaxStreamAge
 	}
 	if cfg.MaxStoredSQLPerStream <= 0 {
 		cfg.MaxStoredSQLPerStream = config.DefaultMaxStoredSQLPerStream

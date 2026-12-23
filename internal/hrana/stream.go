@@ -122,6 +122,8 @@ func NewStream(conn engine.Conn, o StreamOptions) (*Stream, error) {
 	return &Stream{conn: conn, opts: o, storedSQL: map[int32]string{}, budget: o.MaxResponseBytes}, nil
 }
 
+func (s *Stream) InTransaction() bool { return !s.conn.IsAutocommit() }
+
 func (s *Stream) HasState() bool {
 	return !s.conn.IsAutocommit() || len(s.storedSQL) > 0
 }

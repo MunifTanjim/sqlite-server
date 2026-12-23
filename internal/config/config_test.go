@@ -27,6 +27,9 @@ func TestDefaults(t *testing.T) {
 		c.ReadTimeout != 30*time.Second || c.HTTPIdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected limit defaults: %+v", c)
 	}
+	if c.MaxTxnAge != 30*time.Second || c.MaxStreamAge != time.Hour {
+		t.Fatalf("MaxTxnAge = %v, MaxStreamAge = %v", c.MaxTxnAge, c.MaxStreamAge)
+	}
 	if c.MaxStoredSQLPerStream != 1000 || c.MaxStoredSQLBytesPerStream != 4<<20 {
 		t.Fatalf("unexpected stored SQL defaults: %+v", c)
 	}
@@ -116,7 +119,7 @@ func TestLimitFlags(t *testing.T) {
 
 func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
-		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
+		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--max-txn-age", "--max-stream-age", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
 		"--usage-flush-interval", "--storage-sample-interval",
 		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention",
 	} {
