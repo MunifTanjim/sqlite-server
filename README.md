@@ -471,6 +471,30 @@ add the upload memory (see `--backup-upload-concurrency` under Backups): the
 concurrency times the per-upload figure for your backend, up to 4 GiB on S3 at
 the default. The file descriptor limit also scales with `--max-open`.
 
+## Releases
+
+`make release` writes `dist/sqlite-server-<version>-linux-<arch>.tar.gz` for
+linux/amd64, and for linux/arm64 when `lib/linux_arm64/libsqlite_server_sqlite3.so`
+exists (run `make engine` for each first). `<version>` is
+`git describe --tags --always --dirty` and is what `sqlite-server version`
+prints. The build fails when the engine library needs a glibc newer than 2.36. It needs
+`objdump` (binutils) for that check.
+
+The tarball unpacks to `sqlite-server-<version>/`:
+
+```
+bin/sqlite-server
+lib/linux_<arch>/libsqlite_server_sqlite3.so
+LICENSE
+THIRD_PARTY_LICENSES
+```
+
+`bin/sqlite-server` finds the library at `../lib/linux_<arch>/` relative to
+itself, so the unpacked directory runs from any location. The Turso profile
+library (`libturso_sqlite3`) is not included.
+
+`go test -tags release ./test/release/` builds a release and checks its contents.
+
 ## Development
 
 Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.

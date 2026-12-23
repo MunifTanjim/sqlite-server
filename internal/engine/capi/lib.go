@@ -93,26 +93,30 @@ func (p Profile) libName() string {
 	return name + ".so"
 }
 
-// DefaultLibPath returns the path of the library for p next to the running
-// executable. When it is absent there and present in lib/<goos>_<goarch>/
-// under the working directory, it returns that path instead.
+// DefaultLibPath returns the first existing path of the library for p among:
+// next to the running executable, ../lib/<goos>_<goarch>/ relative to the
+// executable (the release layout), and lib/<goos>_<goarch>/ under the working
+// directory. When none exists it returns the path next to the executable.
 func DefaultLibPath(p Profile) string {
 	name := p.libName()
-	exePath := name
+	platform := runtime.GOOS + "_" + runtime.GOARCH
+	first := name
+	var candidates []string
 	if exe, err := os.Executable(); err == nil {
-		exePath = filepath.Join(filepath.Dir(exe), name)
-		if _, err := os.Stat(exePath); err == nil {
-			return exePath
+		dir := filepath.Dir(exe)
+		first = filepath.Join(dir, name)
+		candidates = append(candidates, first, filepath.Join(dir, "..", "lib", platform, name))
+	}
+	candidates = append(candidates, filepath.Join("lib", platform, name))
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs
+			}
+			return c
 		}
 	}
-	local := filepath.Join("lib", runtime.GOOS+"_"+runtime.GOARCH, name)
-	if _, err := os.Stat(local); err == nil {
-		if abs, err := filepath.Abs(local); err == nil {
-			return abs
-		}
-		return local
-	}
-	return exePath
+	return first
 }
 
 // tursoMarkerSymbol is exported by libturso_sqlite3 and not by SQLite. The

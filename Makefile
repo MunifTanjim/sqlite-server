@@ -18,4 +18,7 @@ lint:
 e2e: engine
 	E2E_NODE=1 go test -tags e2e ./test/e2e/ -v -count=1
 
-.PHONY: build engine test lint e2e
+release:
+	./scripts/release.sh
+
+.PHONY: build engine test lint e2e release
