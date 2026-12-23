@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Release smoke test: builds the release, unpacks it, runs the server from the
 # unpacked tree and exercises health, admin, pipeline, metrics, logs and
-# shutdown. Needs curl and jq. Validates the Caddyfile when caddy is installed.
+# shutdown. Needs curl, jq, tar and objdump (the release build checks glibc
+# symbols). Validates the Caddyfile when caddy is installed.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 
-for tool in curl jq tar; do
+for tool in curl jq tar objdump; do
   command -v "$tool" >/dev/null || { echo "smoke: $tool is required" >&2; exit 1; }
 done
 
@@ -40,7 +41,7 @@ fail() {
 free_port() {
   local p
   while :; do
-    p=$((20000 + RANDOM % 30000))
+    p=$((20000 + RANDOM % 12768))
     if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
       echo "$p"
       return
@@ -51,7 +52,7 @@ free_port() {
 mkdir -p "$work/dist" "$work/unpack" "$work/data" "$work/tmp"
 
 echo "smoke: building release"
-DIST="$work/dist" ./scripts/release.sh >"$work/release.out" 2>&1 || { cat "$work/release.out" >&2; fail "release build failed"; }
+ALLOW_DIRTY=1 DIST="$work/dist" ./scripts/release.sh >"$work/release.out" 2>&1 || { cat "$work/release.out" >&2; fail "release build failed"; }
 tarball="$(ls "$work"/dist/sqlite-server-*-linux-"$arch".tar.gz)"
 tar -xzf "$tarball" -C "$work/unpack"
 bin="$(echo "$work"/unpack/sqlite-server-*/bin/sqlite-server)"
@@ -96,27 +97,31 @@ resp="$(curl -fsS -X POST "http://$client/db/smoke/v2/pipeline" \
   -d '{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}},{"type":"close"}]}')" || fail "pipeline request"
 jq -e '.results[0].type == "ok"' >/dev/null <<<"$resp" || fail "pipeline response not ok: $resp"
 
-metrics="$(curl -fsS "http://$admin/metrics")" || fail "GET /metrics"
-count="$(grep -E '^sqlite_server_http_requests_total\{(class="pipeline",code="200"|code="200",class="pipeline")\} ' <<<"$metrics" | awk '{print $2}' | head -n 1 || true)"
-if [ -z "$count" ] || ! awk -v c="$count" 'BEGIN { exit !(c >= 1) }'; then
+count=
+for _ in $(seq 1 10); do
+  metrics="$(curl -fsS "http://$admin/metrics")" || fail "GET /metrics"
+  count="$(grep -E '^sqlite_server_http_requests_total\{(class="pipeline",code="200"|code="200",class="pipeline")\} ' <<<"$metrics" | awk '{print $2}' | head -n 1 || true)"
+  if [ -n "$count" ] && awk -v c="$count" 'BEGIN { exit !(c >= 1) }'; then break; fi
+  count=
+  sleep 0.1
+done
+if [ -z "$count" ]; then
   fail 'sqlite_server_http_requests_total{class="pipeline",code="200"} is missing or below 1'
 fi
-
-[ -s "$work/server.log" ] || fail "server wrote no log lines"
-bad="$(jq -R 'fromjson | select((.severity | type) != "string" or (.message | type) != "string")' <"$work/server.log")" ||
-  fail "a log line is not valid JSON"
-[ -z "$bad" ] || fail "a log line lacks severity or message: $bad"
 
 echo "smoke: sending SIGTERM"
 kill -TERM "$pid"
 saw503=
+down=
 ok200=
 deadline=$((SECONDS + 40))
 while kill -0 "$pid" 2>/dev/null; do
   [ "$SECONDS" -lt "$deadline" ] || fail "server did not exit within 40s of SIGTERM"
   code="$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://$client/readyz" || true)"
   [ "$code" = 503 ] && saw503=1
-  [ "$code" = 200 ] && ok200=1
+  # /readyz may still answer 200 until the shutdown handler runs; once it has
+  # stopped answering 200 (503 or refused), a 200 is a failure.
+  if [ "$code" != 200 ]; then down=1; elif [ -n "$down" ]; then ok200=1; fi
   sleep 0.05
 done
 rc=0
@@ -126,8 +131,13 @@ pid=
 [ -z "$ok200" ] || fail "/readyz returned 200 after SIGTERM"
 echo "smoke: server exited 0 after SIGTERM (503 observed during drain: ${saw503:-no})"
 
+[ -s "$work/server.log" ] || fail "server wrote no log lines"
+bad="$(jq -R 'fromjson | select((.severity | type) != "string" or (.message | type) != "string")' <"$work/server.log")" ||
+  fail "a log line is not valid JSON"
+[ -z "$bad" ] || fail "a log line lacks severity or message: $bad"
+
 if command -v caddy >/dev/null; then
-  DOMAIN=example.com caddy validate --config deploy/linux/Caddyfile
+  DOMAIN=example.com caddy validate --config deploy/linux/Caddyfile || fail "caddy validate"
 else
   echo "smoke: caddy not installed, skipping caddy validate"
 fi

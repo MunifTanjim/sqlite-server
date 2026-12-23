@@ -14,8 +14,9 @@ ExecStart=/opt/sqlite-server/current/bin/sqlite-server serve
 Restart=on-failure
 RestartSec=2s
 KillSignal=SIGTERM
-# Must stay longer than SQLITE_SERVER_SHUTDOWN_TIMEOUT (30s) in the env file.
-TimeoutStopSec=45s
+# Must exceed SQLITE_SERVER_SHUTDOWN_TIMEOUT (30s) plus the post-drain work
+# (see the README, "Shutdown timeout").
+TimeoutStopSec=60s
 LimitNOFILE=1048576
 
 NoNewPrivileges=true

@@ -94,7 +94,7 @@ func TestReleaseTarball(t *testing.T) {
 	dist := t.TempDir()
 	cmd := exec.Command(filepath.Join(root, "scripts", "release.sh"))
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "DIST="+dist)
+	cmd.Env = append(os.Environ(), "DIST="+dist, "ALLOW_DIRTY=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("release.sh: %v\n%s", err, out)
 	}
@@ -125,7 +125,13 @@ func TestReleaseTarball(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(notices)
-	want := []string{"May you do good and not evil."}
+	want := []string{"May you do good and not evil.", "\nGo standard library\n"}
+	goroot := strings.TrimSpace(run(t, root, "go", "env", "GOROOT"))
+	goLicense, err := os.ReadFile(filepath.Join(goroot, "LICENSE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, strings.TrimSpace(string(goLicense)))
 	for _, f := range []string{"LICENSE", "LICENSE-libsql"} {
 		b, err := os.ReadFile(filepath.Join(root, "third_party", "sqlite-row-counts", f))
 		if err != nil {
@@ -141,6 +147,15 @@ func TestReleaseTarball(t *testing.T) {
 			}
 			t.Errorf("THIRD_PARTY_LICENSES lacks %q...", head)
 		}
+	}
+
+	promDir := strings.TrimSpace(run(t, root, "go", "list", "-m", "-f", "{{.Dir}}", "github.com/prometheus/client_golang"))
+	notice, err := os.ReadFile(filepath.Join(promDir, "NOTICE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, strings.TrimSpace(string(notice))) {
+		t.Error("THIRD_PARTY_LICENSES lacks the prometheus/client_golang NOTICE")
 	}
 
 	mainModule := strings.TrimSpace(run(t, root, "go", "list", "-m"))
@@ -163,5 +178,81 @@ func TestReleaseTarball(t *testing.T) {
 		if !strings.Contains(text, "\n"+m+" ") {
 			t.Errorf("THIRD_PARTY_LICENSES has no section for %s", m)
 		}
+	}
+}
+
+func TestReleaseRejectsNewGlibc(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(root, "lib", "linux_"+runtime.GOARCH, "libsqlite_server_sqlite3.so")
+	if _, err := os.Stat(lib); err != nil {
+		if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
+			t.Fatalf("engine library missing: %v", err)
+		}
+		t.Skipf("engine library missing: %v", err)
+	}
+	bin := t.TempDir()
+	fake := "#!/bin/sh\necho '0000 g DF .text 0000 (GLIBC_2.40) memcpy'\n"
+	if err := os.WriteFile(filepath.Join(bin, "objdump"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(root, "scripts", "release.sh"))
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "DIST="+t.TempDir(), "ALLOW_DIRTY=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("release.sh succeeded with GLIBC_2.40:\n%s", out)
+	}
+	for _, w := range []string{"GLIBC_2.40", "above the supported 2.36"} {
+		if !strings.Contains(string(out), w) {
+			t.Errorf("output lacks %q:\n%s", w, out)
+		}
+	}
+}
+
+func TestLicensesNamesModuleWithoutLicense(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fix := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(fix, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyFile := func(rel string) {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(rel, string(b))
+	}
+	copyFile("scripts/third-party-licenses.sh")
+	copyFile("third_party/sqlite-row-counts/LICENSE")
+	copyFile("third_party/sqlite-row-counts/LICENSE-libsql")
+	write("go.mod", "module example.com/fixture\n\ngo 1.21\n\nrequire example.com/nolicense v0.0.0\n\nreplace example.com/nolicense => ./nolicense\n")
+	write("cmd/sqlite-server/main.go", "package main\n\nimport _ \"example.com/nolicense\"\n\nfunc main() {}\n")
+	write("nolicense/go.mod", "module example.com/nolicense\n\ngo 1.21\n")
+	write("nolicense/x.go", "package nolicense\n")
+
+	cmd := exec.Command(filepath.Join(fix, "scripts", "third-party-licenses.sh"))
+	cmd.Dir = fix
+	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("third-party-licenses.sh succeeded for a module without a license")
+	}
+	if !strings.Contains(stderr.String(), "example.com/nolicense") {
+		t.Errorf("stderr does not name the module:\n%s", stderr.String())
 	}
 }

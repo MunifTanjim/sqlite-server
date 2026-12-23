@@ -4,8 +4,7 @@
 # A device is formatted with ext4 only when blkid reports nothing on it.
 # ROOT=<dir> prefixes every path; then the steps that change the real system
 # (user, ownership, mounting, apt) are skipped. SYSTEMCTL, MKFS, BLKID, WIPEFS
-# and FINDMNT
-# replace the commands of those names, for tests.
+# and FINDMNT replace the commands of those names, for tests.
 set -euo pipefail
 
 ROOT="${ROOT:-}"
@@ -48,7 +47,7 @@ fi
 # prepare_device DEV MOUNTPOINT: format DEV if it is provably empty, then add
 # it to fstab by UUID (once) and mount it. Aborts on anything unexpected.
 prepare_device() {
-  local dev="$1" mnt="$2" mounted_here=false realdev targets probe rc errf err uuid entry
+  local dev="$1" mnt="$2" mounted_here=false had_ext4=false realdev targets probe rc errf err uuid entry
   if ! realdev="$(readlink -f "$dev")" || [ -z "$realdev" ]; then
     echo "setup.sh: cannot resolve device path $dev" >&2
     exit 1
@@ -87,6 +86,7 @@ prepare_device() {
       echo "setup.sh: $dev holds a filesystem or signature that is not ext4; not touching it" >&2
       exit 1
     fi
+    had_ext4=true
     echo "$dev already has an ext4 filesystem; not formatting"
   elif ! $mounted_here && [ "$rc" -eq 2 ] && [ -z "$probe" ] && [ -z "$err" ]; then
     # blkid found no signature. Ask wipefs too before destroying anything.
@@ -120,9 +120,11 @@ prepare_device() {
   if [ -z "$entry" ]; then
     printf 'UUID=%s %s ext4 defaults,noatime,nofail,x-systemd.device-timeout=30s 0 2\n' "$uuid" "$mnt" >>"$ROOT/etc/fstab"
   fi
-  if $real && ! $mounted_here; then
-    mount "$mnt"
-    chown -R sqlite-server:sqlite-server "$mnt"
+  if $real; then
+    $mounted_here || mount "$mnt"
+    if $had_ext4 || ! $mounted_here; then
+      chown -R sqlite-server:sqlite-server "$mnt"
+    fi
   fi
 }
 

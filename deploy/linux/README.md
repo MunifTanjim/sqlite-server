@@ -47,7 +47,7 @@ Databases are addressed by path: `https://db.example.com/db/<id>/`.
 sudo ./install.sh sqlite-server-<new-version>-linux-amd64.tar.gz
 ```
 
-`install.sh` refuses a tarball without `lib/linux_<arch>` for the host architecture, and after the restart waits up to 30 s for `http://127.0.0.1:8080/readyz` (set `READYZ_TIMEOUT=<seconds>` or `READYZ_URL=<url>`; an empty `READYZ_URL` disables the wait, and it is skipped when `curl` is missing); if that never succeeds it exits non-zero with a rollback hint. The tarball is unpacked to a temporary directory and renamed to `/opt/sqlite-server/releases/<version>` only after it unpacks completely. `/opt/sqlite-server/current` is then re-pointed atomically and the unit restarts: systemd stops the old process (SIGTERM, up to 45 s) before starting the new one. Requests during the restart fail; clients should retry. A failed or corrupt tarball changes nothing.
+`install.sh` refuses a tarball without `lib/linux_<arch>` for the host architecture, and after the restart waits up to 30 s for `http://127.0.0.1:8080/readyz` (set `READYZ_TIMEOUT=<seconds>` or `READYZ_URL=<url>`; an empty `READYZ_URL` disables the wait, and it is skipped when `curl` is missing); if that never succeeds it exits non-zero with a rollback hint. The tarball is unpacked to a temporary directory and renamed to `/opt/sqlite-server/releases/<version>` only after it unpacks completely. `/opt/sqlite-server/current` is then re-pointed atomically and the unit restarts: systemd stops the old process (SIGTERM, up to 60 s) before starting the new one. Requests during the restart fail; clients should retry. A failed or corrupt tarball changes nothing.
 
 ## Rollback
 
@@ -63,7 +63,7 @@ Remove old releases with `rm -r /opt/sqlite-server/releases/<version>` (not the 
 
 ## Shutdown timeout
 
-`SQLITE_SERVER_SHUTDOWN_TIMEOUT=30s` in the env file and `TimeoutStopSec=45s` in the unit are coupled: the unit's timeout must stay longer than the server's, or systemd kills a server that is still draining. Change them together. If you edit the unit, copy it to `/etc/systemd/system/` and run `systemctl daemon-reload`.
+`SQLITE_SERVER_SHUTDOWN_TIMEOUT=30s` in the env file and `TimeoutStopSec=60s` in the unit are coupled. The server's shutdown takes up to `shutdown-timeout` plus about 19 s (state flush 2 s, final meta backup 10 s, usage sample flush up to 5 s, usage commit to the meta store 2 s) plus up to 5 s per batch of 32 open databases closed. `TimeoutStopSec` must exceed that, or systemd kills a server that is still shutting down; with many open databases, raise it. Change them together. If you edit the unit, copy it to `/etc/systemd/system/` and run `systemctl daemon-reload`.
 
 ## Backups and bucket access
 
@@ -79,7 +79,7 @@ Logs go to the journal as one JSON object per line (`severity`, `message`, `time
 
 ```sh
 journalctl -u sqlite-server -f
-journalctl -u sqlite-server -o cat | jq 'select(.severity == "ERROR")'
+journalctl -u sqlite-server -o cat | jq -R 'fromjson? | select(.severity == "ERROR")'
 ```
 
 Any log agent that reads the journal can collect them. `/healthz` and `/readyz` are public through Caddy and suit uptime checks.
@@ -97,10 +97,27 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" localhost:8081/v1/databases
 
 The data disk is the only copy of the live databases. A single-zone or single-machine disk is lost with its zone or machine, and `synchronous=NORMAL` can lose the last transactions of a power loss. Backups to the bucket are the recovery path: see "Backups and restore" in the root README (`sqlite-server recover`). Check that backups are syncing (the `sqlite_server_backup_*` metrics) and test a restore before relying on them.
 
+## Recover on this host
+
+If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL`, so the command below passes it from the env file. systemd loads the env file; do not `source` it in a shell.
+
+Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). Keep `token-key.pem` if it is intact, since it is not in the backups. See "Recovering a node" in the root README for what is restored.
+
+```sh
+sudo systemctl stop sqlite-server
+sudo systemd-run --wait --pty -p User=sqlite-server -p EnvironmentFile=/etc/sqlite-server/env \
+  -p RequiresMountsFor=/var/lib/sqlite-server \
+  -p ReadWritePaths="/var/lib/sqlite-server /var/lib/sqlite-server-tmp" -p ProtectSystem=strict \
+  /bin/sh -c 'exec /opt/sqlite-server/current/bin/sqlite-server recover --backup-url "$SQLITE_SERVER_BACKUP_URL" --data-dir /var/lib/sqlite-server'
+sudo systemctl start sqlite-server
+```
+
+`/var/lib/sqlite-server/token-key.pem` is not in the backups. Copy it to a secret store at first deploy and restore it (owner `sqlite-server`, mode 0600) before starting the unit. Without it the server generates a new key and every client token must be reissued.
+
 ## Tests
 
-`bash deploy/linux/test/deploy_test.sh` runs both scripts unprivileged in a temporary tree with stubbed `systemctl`, `mkfs` and `blkid`. It needs no root and touches no real device, `/etc` or systemd. The scripts honour `ROOT=<dir>` (path prefix; the steps that change the real system are skipped), `SYSTEMCTL`, `MKFS` and `BLKID` for this purpose.
+`bash deploy/linux/test/deploy_test.sh` runs both scripts unprivileged in a temporary tree with stubbed `systemctl`, `mkfs`, `blkid`, `wipefs` and `findmnt`. It needs no root and touches no real device, `/etc` or systemd. The scripts honour `ROOT=<dir>` (path prefix; the steps that change the real system are skipped), `SYSTEMCTL`, `MKFS`, `BLKID`, `WIPEFS` and `FINDMNT` for this purpose.
 
 ## Smoke test
 
-`make smoke` (run from the repository root) builds the release, unpacks it into a temporary directory, starts the server from the unpacked tree on free local ports with JSON logs, and checks `/readyz`, an admin-created database and token, a `SELECT 1` pipeline request, the request counter in `/metrics`, the JSON log format, and a clean exit on SIGTERM with `/readyz` no longer answering 200. It also runs `caddy validate` on the Caddyfile when `caddy` is installed and otherwise prints that it was skipped. It needs `curl`, `jq` and `objdump`, and removes its temporary files on exit.
+`make smoke` (run from the repository root) builds the release, unpacks it into a temporary directory, starts the server from the unpacked tree on free local ports with JSON logs, and checks `/readyz`, an admin-created database and token, a `SELECT 1` pipeline request, the request counter in `/metrics`, the JSON log format, and a clean exit on SIGTERM with `/readyz` no longer answering 200. It also runs `caddy validate` on the Caddyfile when `caddy` is installed and otherwise prints that it was skipped. It needs `curl`, `jq`, `tar` and `objdump`, and removes its temporary files on exit. When the root disk is small, export `GOCACHE`, `GOTMPDIR` and `TMPDIR` to a larger disk first: the build uses all three.

@@ -218,7 +218,7 @@ mx="$work/mounted-xfs-dev"
 printf 'TYPE=xfs\nUUID=6666-ffff\n' >"$mx"
 check "setup: pre-mounted non-ext4 device aborts" fails_with env FINDMNT_OUT=/var/lib/sqlite-server-tmp ROOT="$work/root-mounted-xfs" "$here/setup.sh" --tmp-device "$mx"
 check "setup: device mounted elsewhere aborts" fails_with env FINDMNT_OUT=/mnt/other "$here/setup.sh" --tmp-device "$mounted"
-check "setup: unresolvable device fails" fails_with "$here/setup.sh" --tmp-device "$work/no-such-dev"
+check "setup: unresolvable device fails" fails_with "$here/setup.sh" --tmp-device "$work/no-such-dir/dev"
 
 # the mountpoint belongs to another UUID already
 other="$work/other-dev"

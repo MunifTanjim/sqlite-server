@@ -56,64 +56,37 @@ The client listener serves two unauthenticated endpoints that return no tenant o
 - `GET` and `HEAD /healthz` return `200 ok` whenever the process is serving requests.
 - `GET` and `HEAD /readyz` return `200 ready` while the server is serving, and `503 not ready` before it starts serving and once shutdown begins.
 
-Use `/readyz` for load balancer checks so traffic drains before shutdown. Other methods return 405.
+`/readyz` reports 503 as soon as shutdown begins; there is no delay before the listener stops accepting, and load balancers are out of scope. Other methods return 405.
 
 ## Metrics
 
-The admin listener serves Prometheus metrics at `GET /metrics`, without the
-admin token. Keep the admin listener on a private network. No metric is labelled
-per database or per tenant.
+The admin listener serves Prometheus metrics at `GET /metrics`, without the admin token. Keep the admin listener on a private network. No metric is labelled per database or per tenant.
 
-- `sqlite_server_http_requests_total{class,code}`: requests by class and status
-  code. Classes are `pipeline`, `cursor`, `health`, `admin` and `other`.
-  Requests to `/metrics` are not counted.
-- `sqlite_server_http_request_duration_seconds{class}`: request duration
-  histogram, buckets from 1 ms to 60 s.
+- `sqlite_server_http_requests_total{class,code}`: requests by class and status code. Classes are `pipeline`, `cursor`, `health`, `admin` and `other`. `GET /metrics` requests are not counted.
+- `sqlite_server_http_request_duration_seconds{class}`: request duration histogram, buckets from 1 ms to 60 s.
 - `sqlite_server_databases_open`: databases open or opening.
-- `sqlite_server_database_opens_total`, `sqlite_server_database_closes_total`:
-  databases opened and closed (idle, evicted, removed or at shutdown).
-- `sqlite_server_database_evictions_total`: databases closed to stay within
-  `--max-open`.
-- `sqlite_server_connections_idle`: pooled idle connections across open
-  databases.
-- `sqlite_server_connections_opened_total`: engine connections opened for
-  client requests (pooled reuse is not counted).
-- `sqlite_server_write_wait_seconds`: time statements waited for a database's
-  write queue, histogram, buckets from 1 ms to 10 s. Only waits are observed,
-  including those that timed out.
-- `sqlite_server_write_wait_timeouts_total`: waits for the write queue that
-  hit the busy timeout (`SQLITE_BUSY`).
-- `sqlite_server_concurrency_rejections_total{scope}`: requests rejected with
-  HTTP 503 by `--max-concurrent-per-db` (`scope="database"`) or
-  `--max-concurrent-per-tenant` (`scope="tenant"`).
-- `sqlite_server_quota_rejections_total{kind}`: statements rejected with
-  `QUOTA_EXCEEDED` by the rows read (`kind="read"`) or rows written
-  (`kind="write"`) quota.
-- `sqlite_server_auth_failures_total{reason}`: client requests rejected for
-  their token: `invalid` (missing, malformed, unknown or untrusted),
-  `expired`, `revoked`, or `forbidden` (a valid token for another database,
-  answered with 404).
-- `sqlite_server_usage_flushes_total`, `sqlite_server_usage_flush_failures_total`:
-  usage flushes, and those whose commit to the metadata store failed.
-- `sqlite_server_usage_publish_failures_total`: usage publishes to the sink
-  that failed.
+- `sqlite_server_database_opens_total`, `sqlite_server_database_closes_total`: databases opened and closed (idle, evicted, removed or at shutdown).
+- `sqlite_server_database_evictions_total`: databases closed to stay within `--max-open`.
+- `sqlite_server_connections_idle`: pooled idle connections across open databases.
+- `sqlite_server_connections_opened_total`: engine connections opened for client requests (pooled reuse is not counted).
+- `sqlite_server_write_wait_seconds`: time statements waited for a database's write queue, histogram, buckets from 1 ms to 10 s. Only waits are observed, including those that timed out.
+- `sqlite_server_write_wait_timeouts_total`: waits for the write queue that hit the busy timeout (`SQLITE_BUSY`).
+- `sqlite_server_concurrency_rejections_total{scope}`: requests rejected with HTTP 503 by `--max-concurrent-per-db` (`scope="database"`) or `--max-concurrent-per-tenant` (`scope="tenant"`).
+- `sqlite_server_quota_rejections_total{kind}`: statements rejected with `QUOTA_EXCEEDED` by the rows read (`kind="read"`) or rows written (`kind="write"`) quota.
+- `sqlite_server_auth_failures_total{reason}`: client requests rejected for their token: `invalid` (missing, malformed, unknown or untrusted), `expired`, `revoked`, or `forbidden` (a valid token for another database, answered with 404).
+- `sqlite_server_usage_flushes_total`, `sqlite_server_usage_flush_failures_total`: usage flushes, and those whose commit to the metadata store failed.
+- `sqlite_server_usage_publish_failures_total`: usage publishes to the sink that failed.
 - The standard Go runtime (`go_*`) and process (`process_*`) metrics.
 
 With backups enabled:
 
-- `sqlite_server_backup_syncs_total`, `sqlite_server_backup_sync_failures_total`:
-  backup syncs, including final syncs at close, and those that failed.
-- `sqlite_server_backup_sync_duration_seconds`: backup sync duration
-  histogram, buckets from 10 ms to 30 s.
+- `sqlite_server_backup_syncs_total`, `sqlite_server_backup_sync_failures_total`: backup syncs, including final syncs at close, and those that failed.
+- `sqlite_server_backup_sync_duration_seconds`: backup sync duration histogram, buckets from 10 ms to 30 s.
 
-  Both include the idle syncs that find nothing to ship: each open database
-  syncs every `--backup-sync-interval`.
-- `sqlite_server_backup_states_queued`: backup-state saves waiting for the
-  metadata writer.
-- `sqlite_server_backup_manifests_pending`: manifests the last sweep (every
-  minute) left pending.
-- `sqlite_server_meta_backup_last_success_timestamp_seconds`: Unix time of the
-  last meta database upload; 0 before the first.
+  Both include the idle syncs that find nothing to ship: each open database syncs every `--backup-sync-interval`.
+- `sqlite_server_backup_states_queued`: backup-state saves waiting for the metadata writer.
+- `sqlite_server_backup_manifests_pending`: manifests the last sweep (every minute) left pending.
+- `sqlite_server_meta_backup_last_success_timestamp_seconds`: Unix time of the last meta database upload; 0 before the first.
 
 ## Known limitations
 
@@ -259,7 +232,9 @@ and checks that the library links only system libraries. It needs `cc`,
   `SQLITE_SERVER_SHUTDOWN_TIMEOUT`): the time allowed to drain requests, close
   databases and flush usage and metadata. The orchestrator's stop grace period
   (Docker `--stop-timeout`, Kubernetes `terminationGracePeriodSeconds`) must
-  exceed it, or the process is killed mid-shutdown.
+  exceed it by the post-drain work (about 19 seconds, plus up to 5 seconds per
+  batch of 32 open databases closed), or the process is killed mid-shutdown.
+  Under systemd this is `TimeoutStopSec` (60s in the shipped unit).
 - `--idle-timeout DURATION` (default `1m`, env `SQLITE_SERVER_IDLE_TIMEOUT`):
   how long a database with no activity stays open before it is closed. Closing
   frees its memory and file descriptors; the next request reopens it.
@@ -478,7 +453,9 @@ linux/amd64, and for linux/arm64 when `lib/linux_arm64/libsqlite_server_sqlite3.
 exists (run `make engine` for each first). `<version>` is
 `git describe --tags --always --dirty` and is what `sqlite-server version`
 prints. The build fails when the engine library needs a glibc newer than 2.36. It needs
-`objdump` (binutils) for that check.
+`objdump` (binutils) for that check. The script refuses to build from a dirty
+working tree; set `ALLOW_DIRTY=1` for a build that will not be shipped (the
+smoke and release tests do).
 
 The tarball unpacks to `sqlite-server-<version>/`:
 

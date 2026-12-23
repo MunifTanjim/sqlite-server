@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds dist/sqlite-server-<version>-linux-<arch>.tar.gz for linux/amd64, and
 # for linux/arm64 when lib/linux_arm64/libsqlite_server_sqlite3.so exists.
-# DIST overrides the output directory.
+# DIST overrides the output directory. Refuses a dirty tree unless ALLOW_DIRTY=1.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,12 +15,20 @@ if ! command -v objdump >/dev/null; then
   exit 1
 fi
 
+if [ "${ALLOW_DIRTY:-}" != 1 ] && [ -n "$(git status --porcelain)" ]; then
+  echo "release: the working tree is dirty; commit or stash, or set ALLOW_DIRTY=1" >&2
+  exit 1
+fi
+
 version="$(git describe --tags --always --dirty)"
+case "$version" in
+  */*) echo "release: version $version contains '/'; check out a tag or a commit" >&2; exit 1 ;;
+esac
 mtime="$(git log -1 --format=%cI)"
 dist="${DIST:-$root/dist}"
 mkdir -p "$dist"
 
-work="$(mktemp -d)"
+work="$(mktemp -d "$dist/.release.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 check_glibc() {
@@ -40,8 +48,6 @@ check_glibc() {
 archs=(amd64)
 [ -f "lib/linux_arm64/$LIB" ] && archs+=(arm64)
 
-./scripts/third-party-licenses.sh > "$work/notices"
-
 for arch in "${archs[@]}"; do
   lib="lib/linux_$arch/$LIB"
   if [ ! -f "$lib" ]; then
@@ -49,6 +55,7 @@ for arch in "${archs[@]}"; do
     exit 1
   fi
   check_glibc "$lib"
+  ./scripts/third-party-licenses.sh "$arch" > "$work/notices-$arch"
 
   name="sqlite-server-$version-linux-$arch"
   stage="$work/stage-$arch"
@@ -59,8 +66,8 @@ for arch in "${archs[@]}"; do
     -o "$top/bin/sqlite-server" ./cmd/sqlite-server
   cp "$lib" "$top/lib/linux_$arch/$LIB"
   cp LICENSE "$top/LICENSE"
-  cp "$work/notices" "$top/THIRD_PARTY_LICENSES"
-  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="$mtime" \
+  cp "$work/notices-$arch" "$top/THIRD_PARTY_LICENSES"
+  tar --sort=name --mode='u+rwX,go+rX,go-w' --owner=0 --group=0 --numeric-owner --mtime="$mtime" \
     -C "$stage" -czf "$work/$name.tar.gz" "sqlite-server-$version"
   mv "$work/$name.tar.gz" "$dist/$name.tar.gz"
   echo "$dist/$name.tar.gz"
