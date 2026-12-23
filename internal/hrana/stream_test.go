@@ -1077,3 +1077,173 @@ func TestCloseUnknownSQLID(t *testing.T) {
 	}
 	wantErrCode(t, storeSQL(s, 10, "SELECT 1"), "PROTOCOL_ERROR")
 }
+
+// slowSQLite takes about 100 ms on the sqlite profile.
+const slowSQLite = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 300000) SELECT count(*) FROM c"
+
+const requestTimeoutMsg = "request timed out after 500ms"
+
+func isRequestTimeoutMsg(e *Error) bool {
+	return e != nil && e.Code == "SQLITE_INTERRUPT" && e.Message == requestTimeoutMsg
+}
+
+func TestRequestTimeoutStopsBatch(t *testing.T) {
+	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	// Steps of about 50 ms rather than slowSQLite, so a load spike on one step
+	// stays under the statement timeout.
+	const short = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 150000) SELECT count(*) FROM c"
+	steps := make([]BatchStep, 20)
+	for i := range steps {
+		steps[i] = step(short, nil)
+	}
+	start := time.Now()
+	br := mustOK(t, s.Handle(ctx, batchReq(steps...))).Result.(BatchResult)
+	if d := time.Since(start); d >= 800*time.Millisecond {
+		t.Errorf("took %s, want under 800ms", d)
+	}
+	first := -1
+	for i := range steps {
+		if br.StepErrors[i] != nil {
+			first = i
+			break
+		}
+		if br.StepResults[i] == nil {
+			t.Fatalf("step %d: no result and no error", i)
+		}
+	}
+	if first < 1 {
+		t.Fatalf("want some steps to succeed before the timeout, first error at %d: %+v", first, br.StepErrors[max(first, 0)])
+	}
+	for i := first; i < len(steps); i++ {
+		if br.StepResults[i] != nil || !isRequestTimeoutMsg(br.StepErrors[i]) {
+			t.Errorf("step %d: want request timeout, got %+v", i, br.StepErrors[i])
+		}
+	}
+	if got := count(t, s, "SELECT 1"); got != "1" {
+		t.Errorf("next statement = %s", got)
+	}
+}
+
+func TestStatementTimeoutInsideRequest(t *testing.T) {
+	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	// About 2 s on the sqlite profile.
+	const long = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 6000000) SELECT count(*) FROM c"
+	start := time.Now()
+	br := mustOK(t, s.Handle(ctx, batchReq(step(long, nil)))).Result.(BatchResult)
+	if d := time.Since(start); d >= 400*time.Millisecond {
+		t.Errorf("took %s, want about 200ms", d)
+	}
+	wantTimeout(t, br.StepErrors[0])
+}
+
+func TestRequestTimeoutStopsLaterRequests(t *testing.T) {
+	s := newTestStream(t, StreamOptions{RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	sql := "SELECT 1"
+	id := int32(1)
+	for _, req := range []StreamRequest{
+		execReq("SELECT 1"),
+		{Type: "sequence", SQL: &sql},
+		{Type: "describe", SQL: &sql},
+	} {
+		r := s.Handle(ctx, req)
+		if r.Type != "error" || !isRequestTimeoutMsg(r.Error) {
+			t.Errorf("%s: want request timeout, got %+v", req.Type, r.Error)
+		}
+	}
+	br := mustOK(t, s.Handle(ctx, batchReq(step("SELECT 1", nil)))).Result.(BatchResult)
+	if !isRequestTimeoutMsg(br.StepErrors[0]) {
+		t.Errorf("batch step: want request timeout, got %+v", br.StepErrors[0])
+	}
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "store_sql", SQL: &sql, SQLID: &id}))
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "close_sql", SQLID: &id}))
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "get_autocommit"}))
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "close"}))
+
+	var entries []CursorEntry
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("SELECT 1", nil), step("SELECT 2", nil)}}, func(e CursorEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err == nil {
+		t.Error("cursor: want an error so no replication_index follows")
+	}
+	if len(entries) != 1 || entries[0].Type != "step_error" || !isRequestTimeoutMsg(entries[0].Error) {
+		t.Errorf("cursor entries: %+v", entries)
+	}
+}
+
+func TestClientCancelIsNotRequestTimeout(t *testing.T) {
+	s := newTestStream(t, StreamOptions{RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := s.Handle(ctx, execReq("SELECT 1"))
+	if r.Type != "error" || r.Error == nil {
+		t.Fatalf("want error, got %+v", r)
+	}
+	if strings.HasPrefix(r.Error.Message, "request timed out") {
+		t.Errorf("client cancel reported as request timeout: %+v", r.Error)
+	}
+}
+
+func TestRequestTimeoutAllowsRollback(t *testing.T) {
+	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	const short = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 150000) SELECT count(*) FROM c"
+	steps := []BatchStep{step("BEGIN", nil)}
+	for range 20 {
+		steps = append(steps, step(short, nil))
+	}
+	n := uint32(len(steps))
+	steps = append(steps,
+		step("COMMIT", okC(n-1)),
+		step("ROLLBACK", &BatchCond{Type: "not", Cond: okC(n)}),
+	)
+	br := mustOK(t, s.Handle(ctx, batchReq(steps...))).Result.(BatchResult)
+	if !isRequestTimeoutMsg(br.StepErrors[n-1]) {
+		t.Fatalf("last slow step: want request timeout, got %+v", br.StepErrors[n-1])
+	}
+	if br.StepResults[n] != nil || br.StepErrors[n] != nil {
+		t.Errorf("COMMIT should be skipped: %+v %+v", br.StepResults[n], br.StepErrors[n])
+	}
+	if br.StepResults[n+1] == nil {
+		t.Fatalf("ROLLBACK did not run: %+v", br.StepErrors[n+1])
+	}
+	if s.InTransaction() {
+		t.Error("stream still in a transaction after ROLLBACK")
+	}
+}
+
+func TestRequestTimeoutBlocksCommitAndSavepointRollback(t *testing.T) {
+	s := newTestStream(t, StreamOptions{RequestTimeout: 500 * time.Millisecond})
+	mustOK(t, s.Handle(context.Background(), execReq("BEGIN")))
+	mustOK(t, s.Handle(context.Background(), execReq("SAVEPOINT sp")))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, sql := range []string{"COMMIT", "END", "ROLLBACK TO sp"} {
+		r := s.Handle(ctx, execReq(sql))
+		if r.Type != "error" || !isRequestTimeoutMsg(r.Error) {
+			t.Errorf("%s: want request timeout, got %+v", sql, r)
+		}
+	}
+	mustOK(t, s.Handle(ctx, execReq("rollback transaction")))
+	if s.InTransaction() {
+		t.Error("still in a transaction")
+	}
+
+	mustOK(t, s.Handle(context.Background(), execReq("BEGIN")))
+	var entries []CursorEntry
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("ROLLBACK", nil)}}, func(e CursorEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil || s.InTransaction() {
+		t.Errorf("cursor ROLLBACK: err=%v inTxn=%v entries=%+v", err, s.InTransaction(), entries)
+	}
+}

@@ -36,7 +36,8 @@ func TestDefaults(t *testing.T) {
 	if c.MaxStoredSQLPerStream != 1000 || c.MaxStoredSQLBytesPerStream != 4<<20 {
 		t.Fatalf("unexpected stored SQL defaults: %+v", c)
 	}
-	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second {
+	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second ||
+		c.RequestTimeout != 60*time.Second {
 		t.Fatalf("unexpected engine defaults: %+v", c)
 	}
 	if c.UsageSink != "none" || c.UsageWebhookToken != "" || c.UsageFlushInterval != 30*time.Second || c.StorageSampleInterval != 5*time.Minute {
@@ -122,7 +123,7 @@ func TestLimitFlags(t *testing.T) {
 
 func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
-		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--max-txn-age", "--max-stream-age", "--read-timeout", "--http-idle-timeout", "--statement-timeout",
+		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--max-txn-age", "--max-stream-age", "--read-timeout", "--http-idle-timeout", "--statement-timeout", "--request-timeout",
 		"--usage-flush-interval", "--storage-sample-interval",
 		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention",
 	} {

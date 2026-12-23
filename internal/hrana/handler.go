@@ -1,6 +1,7 @@
 package hrana
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,6 +28,9 @@ type HandlerOptions struct {
 	WriteTimeout time.Duration
 	// StatementTimeout is passed to each stream. Zero means no limit.
 	StatementTimeout time.Duration
+	// RequestTimeout bounds each pipeline and cursor request as a whole. Zero
+	// means no limit.
+	RequestTimeout time.Duration
 }
 
 type handler struct {
@@ -51,6 +55,14 @@ func NewHandler(r *Registry, o HandlerOptions) http.Handler {
 // (such as test recorders) are left as they are.
 func (h *handler) setWriteDeadline(rc *http.ResponseController) {
 	_ = rc.SetWriteDeadline(time.Now().Add(h.opts.WriteTimeout))
+}
+
+// requestContext bounds the engine work of one pipeline or cursor request.
+func (h *handler) requestContext(r *http.Request) (context.Context, context.CancelFunc) {
+	if h.opts.RequestTimeout <= 0 {
+		return r.Context(), func() {}
+	}
+	return context.WithTimeout(r.Context(), h.opts.RequestTimeout)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -141,7 +153,7 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, DBID: t.DBID, Meter: t.Meter})
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter})
 	if err != nil {
 		// query_only may be in an unknown state.
 		discardConn(conn)
@@ -183,12 +195,14 @@ func (h *handler) pipeline(w http.ResponseWriter, r *http.Request, t Target) {
 		done()
 	}()
 
+	ctx, cancel := h.requestContext(r)
+	defer cancel()
 	stream := lease.Stream()
 	stream.ResetBudget()
 	results := make([]StreamResult, 0, len(body.Requests))
 	closed := false
 	for _, req := range body.Requests {
-		results = append(results, stream.Handle(r.Context(), req))
+		results = append(results, stream.Handle(ctx, req))
 		if req.Type == "close" {
 			closed = true
 		}
@@ -243,10 +257,11 @@ func (h *handler) cursor(w http.ResponseWriter, r *http.Request, t Target) {
 		return
 	}
 
-	ctx := r.Context()
+	ctx, cancel := h.requestContext(r)
+	defer cancel()
 	lease.Stream().ResetBudget()
 	err := lease.Stream().Cursor(ctx, body.Batch, func(e CursorEntry) error {
-		if err := ctx.Err(); err != nil {
+		if err := r.Context().Err(); err != nil {
 			return err
 		}
 		return write(e)

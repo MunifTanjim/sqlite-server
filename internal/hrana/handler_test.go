@@ -534,3 +534,125 @@ func TestStoredAliasAmplificationBounded(t *testing.T) {
 		}
 	}
 }
+
+var timeoutOpts = HandlerOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond}
+
+func TestRequestTimeoutKeepsClose(t *testing.T) {
+	f := newHFix(t, timeoutOpts, 30*time.Millisecond)
+	reqs := make([]string, 0, 11)
+	for range 10 {
+		reqs = append(reqs, exec(slowSQLite))
+	}
+	reqs = append(reqs, `{"type":"close"}`)
+	start := time.Now()
+	rec := f.do("POST", "/v3/pipeline", pipeBody("", reqs...))
+	if d := time.Since(start); d >= 800*time.Millisecond {
+		t.Errorf("took %s, want under 800ms", d)
+	}
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var r struct {
+		Baton   *string `json:"baton"`
+		Results []struct {
+			Type     string `json:"type"`
+			Error    *Error `json:"error"`
+			Response struct {
+				Type string `json:"type"`
+			} `json:"response"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Baton != nil {
+		t.Errorf("baton %q after close", *r.Baton)
+	}
+	if len(r.Results) != 11 {
+		t.Fatalf("%d results", len(r.Results))
+	}
+	last := r.Results[10]
+	if last.Type != "ok" || last.Response.Type != "close" {
+		t.Errorf("close result: %+v", last)
+	}
+	if e := r.Results[9].Error; e == nil || e.Code != "SQLITE_INTERRUPT" || e.Message != "request timed out after 500ms" {
+		t.Errorf("last execute: want request timeout, got %+v", e)
+	}
+	eventuallyIdle(t, f)
+}
+
+func TestRequestTimeoutStopsCursor(t *testing.T) {
+	f := newHFix(t, timeoutOpts, 30*time.Millisecond)
+	steps := make([]string, 10)
+	for i := range steps {
+		b, _ := json.Marshal(slowSQLite)
+		steps[i] = `{"stmt":{"sql":` + string(b) + `}}`
+	}
+	rec := f.do("POST", "/v3/cursor", `{"baton":null,"batch":{"steps":[`+strings.Join(steps, ",")+`]}}`)
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	var lines []CursorEntry
+	sc := bufio.NewScanner(rec.Body)
+	sc.Scan() // header
+	for sc.Scan() {
+		var e CursorEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, e)
+	}
+	if len(lines) == 0 {
+		t.Fatal("no entries")
+	}
+	last := lines[len(lines)-1]
+	if last.Type != "step_error" || last.Error == nil || last.Error.Code != "SQLITE_INTERRUPT" || last.Error.Message != "request timed out after 500ms" {
+		t.Errorf("want a request-timeout step_error last, got %+v", last)
+	}
+	for _, e := range lines {
+		if e.Type == "replication_index" {
+			t.Error("replication_index after request timeout")
+		}
+	}
+}
+
+func TestRequestTimeoutInTransactionKeepsBaton(t *testing.T) {
+	f := newHFix(t, timeoutOpts, 30*time.Millisecond)
+	r := decodePipe(t, f.do("POST", "/v3/pipeline", pipeBody("", exec("BEGIN"))))
+	if r.Baton == nil {
+		t.Fatal("no baton after BEGIN")
+	}
+	reqs := make([]string, 10)
+	for i := range reqs {
+		reqs[i] = exec(slowSQLite)
+	}
+	rec := f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, reqs...))
+	if !strings.Contains(rec.Body.String(), "request timed out after 500ms") {
+		t.Fatalf("no request timeout: %s", rec.Body)
+	}
+	r = decodePipe(t, rec)
+	if r.Baton == nil {
+		t.Fatal("no baton after a timed-out request inside a transaction")
+	}
+	rec = f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, exec("ROLLBACK"), `{"type":"get_autocommit"}`, `{"type":"close"}`))
+	var out struct {
+		Baton   *string `json:"baton"`
+		Results []struct {
+			Type     string `json:"type"`
+			Error    *Error `json:"error"`
+			Response struct {
+				IsAutocommit *bool `json:"is_autocommit"`
+			} `json:"response"`
+		} `json:"results"`
+	}
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 3 || out.Results[0].Type != "ok" || out.Results[1].Response.IsAutocommit == nil || !*out.Results[1].Response.IsAutocommit {
+		t.Fatalf("ROLLBACK on the baton: %s", rec.Body)
+	}
+	eventuallyIdle(t, f)
+}

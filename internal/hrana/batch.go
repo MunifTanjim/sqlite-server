@@ -2,6 +2,7 @@ package hrana
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -125,11 +126,16 @@ func (c *cursorSink) Row(row []engine.Value) error {
 	return nil
 }
 
+// errRequestTimedOut ends a cursor whose request deadline has passed, after
+// the step_error that reports it.
+var errRequestTimedOut = errors.New("hrana: request timed out")
+
 // Cursor executes the batch, emitting step_begin, row, step_end and
 // step_error entries. It does not emit the final replication_index entry.
-// It returns an error only when emit fails. A row larger than
-// MaxResponseBytes ends its step with a RESPONSE_TOO_LARGE step_error after
-// the statement runs to completion; the stream stays usable.
+// It returns an error when emit fails, and errRequestTimedOut after the
+// step_error of the first step stopped by the request deadline. A row larger
+// than MaxResponseBytes ends its step with a RESPONSE_TOO_LARGE step_error
+// after the statement runs to completion; the stream stays usable.
 func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) error) error {
 	n := len(b.Steps)
 	results := make([]*StmtResult, n)
@@ -138,7 +144,13 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 		herr = s.fitError(herr)
 		errs[i] = herr
 		step := uint32(i)
-		return emit(CursorEntry{Type: "step_error", Step: &step, Error: herr})
+		if err := emit(CursorEntry{Type: "step_error", Step: &step, Error: herr}); err != nil {
+			return err
+		}
+		if isRequestTimeout(herr) {
+			return errRequestTimedOut
+		}
+		return nil
 	}
 	for i, step := range b.Steps {
 		ok, err := s.evalCond(step.Condition, i, results, errs)
@@ -151,7 +163,11 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 		if !ok {
 			continue
 		}
-		es, herr := s.prepare(ctx, step.Stmt)
+		stepCtx, herr := s.stepContext(ctx, step.Stmt)
+		var es engine.Stmt
+		if herr == nil {
+			es, herr = s.prepare(stepCtx, step.Stmt)
+		}
 		if herr != nil {
 			if e := stepErr(i, herr); e != nil {
 				return e
@@ -159,7 +175,7 @@ func (s *Stream) Cursor(ctx context.Context, b Batch, emit func(CursorEntry) err
 			continue
 		}
 		sink := &cursorSink{s: s, step: uint32(i), emit: emit, maxRow: s.opts.MaxResponseBytes}
-		sctx, cancel, convert := s.stmtContext(ctx)
+		sctx, cancel, convert := s.stmtContext(stepCtx)
 		res, err := s.conn.Execute(sctx, es, sink)
 		cancel()
 		s.record(res)

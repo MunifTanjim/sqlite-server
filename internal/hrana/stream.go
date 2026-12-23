@@ -37,6 +37,11 @@ type StreamOptions struct {
 	// StatementTimeout bounds one statement: an execute request, each batch
 	// or cursor step, and a whole sequence. Zero means no limit.
 	StatementTimeout time.Duration
+	// RequestTimeout is the time budget of one pipeline or cursor request. The
+	// caller applies it as the deadline of the context passed to Handle and
+	// Cursor; the stream uses it to recognize that deadline and name it in
+	// the error. Zero means none.
+	RequestTimeout time.Duration
 	// DBID and Meter enable usage recording and quota checks. A nil Meter
 	// disables both.
 	DBID  string
@@ -187,23 +192,46 @@ func toError(err error) *Error {
 }
 
 // stmtContext derives the context for one statement. The returned function
-// converts an error from that statement: when the statement deadline expired
-// while the parent was still live, it becomes the in-band timeout error.
+// converts an error from that statement: an interrupt becomes the in-band
+// statement-timeout error when the statement deadline expired while the
+// parent was still live, or the request-timeout error when the request
+// deadline has passed.
 func (s *Stream) stmtContext(ctx context.Context) (context.Context, context.CancelFunc, func(error) *Error) {
-	if s.opts.StatementTimeout <= 0 {
-		return ctx, func() {}, s.toError
+	sctx, cancel := ctx, context.CancelFunc(func() {})
+	if s.opts.StatementTimeout > 0 {
+		sctx, cancel = context.WithTimeout(ctx, s.opts.StatementTimeout)
 	}
-	sctx, cancel := context.WithTimeout(ctx, s.opts.StatementTimeout)
 	convert := func(err error) *Error {
-		if isInterrupt(err) && errors.Is(sctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return &Error{
-				Code:    "SQLITE_INTERRUPT",
-				Message: fmt.Sprintf("statement timed out after %s", s.opts.StatementTimeout),
+		if isInterrupt(err) {
+			if s.opts.StatementTimeout > 0 && errors.Is(sctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return &Error{
+					Code:    "SQLITE_INTERRUPT",
+					Message: fmt.Sprintf("statement timed out after %s", s.opts.StatementTimeout),
+				}
+			}
+			if herr := s.requestTimedOut(ctx); herr != nil {
+				return herr
 			}
 		}
 		return s.toError(err)
 	}
 	return sctx, cancel, convert
+}
+
+// requestTimedOut returns the request-timeout error once the request
+// deadline in ctx has passed, and nil otherwise, including when the client
+// cancelled the request.
+func (s *Stream) requestTimedOut(ctx context.Context) *Error {
+	if s.opts.RequestTimeout <= 0 || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	return &Error{Code: "SQLITE_INTERRUPT", Message: requestTimeoutPrefix + s.opts.RequestTimeout.String()}
+}
+
+const requestTimeoutPrefix = "request timed out after "
+
+func isRequestTimeout(e *Error) bool {
+	return e != nil && e.Code == "SQLITE_INTERRUPT" && strings.HasPrefix(e.Message, requestTimeoutPrefix)
 }
 
 // isInterrupt reports whether err is a statement interrupt: a context
@@ -270,6 +298,9 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 	case "batch":
 		return &StreamResponse{Type: "batch", Result: s.execBatch(ctx, *req.Batch)}, nil
 	case "sequence":
+		if herr := s.requestTimedOut(ctx); herr != nil {
+			return nil, herr
+		}
 		sql, herr := s.resolveSQL(req.SQL, req.SQLID)
 		if herr != nil {
 			return nil, herr
@@ -307,6 +338,9 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		}
 		return &StreamResponse{Type: "sequence"}, nil
 	case "describe":
+		if herr := s.requestTimedOut(ctx); herr != nil {
+			return nil, herr
+		}
 		sql, herr := s.resolveSQL(req.SQL, req.SQLID)
 		if herr != nil {
 			return nil, herr
@@ -318,6 +352,9 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		s.noteChanges(sql)
 		d, err := s.conn.Describe(ctx, sql)
 		if err != nil {
+			if herr := s.requestTimedOut(ctx); herr != nil && isInterrupt(err) {
+				return nil, herr
+			}
 			return nil, toError(err)
 		}
 		out := DescribeResult{IsExplain: d.IsExplain, IsReadonly: d.IsReadonly}
@@ -373,6 +410,9 @@ func (s *Stream) quotaGate(ctx context.Context, sql string) (engine.StmtControl,
 	}
 	st, err := s.opts.Meter.Status(ctx, s.opts.DBID)
 	if err != nil {
+		if herr := s.requestTimedOut(ctx); herr != nil {
+			return engine.StmtControl{}, herr
+		}
 		// The detail may describe the metadata store; clients get a fixed message.
 		slog.Error("hrana: quota status", "db", s.opts.DBID, "err", err)
 		return engine.StmtControl{}, &Error{Code: "INTERNAL_ERROR", Message: "internal error"}
@@ -617,7 +657,26 @@ func (c *collectSink) Row(row []engine.Value) error {
 	return nil
 }
 
+// stepContext applies the request deadline before a statement runs. After
+// the deadline only a ROLLBACK that ends the transaction still runs, detached
+// from the deadline, so a client can clean up; every other statement gets the
+// request-timeout error.
+func (s *Stream) stepContext(ctx context.Context, st Stmt) (context.Context, *Error) {
+	herr := s.requestTimedOut(ctx)
+	if herr == nil {
+		return ctx, nil
+	}
+	if sql, lerr := s.lookupSQL(st.SQL, st.SQLID); lerr == nil && policy.IsRollback(sql) {
+		return context.WithoutCancel(ctx), nil
+	}
+	return nil, herr
+}
+
 func (s *Stream) execStmt(ctx context.Context, st Stmt) (*StmtResult, *Error) {
+	ctx, herr := s.stepContext(ctx, st)
+	if herr != nil {
+		return nil, herr
+	}
 	es, herr := s.prepare(ctx, st)
 	if herr != nil {
 		return nil, herr

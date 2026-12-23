@@ -56,6 +56,8 @@ type Config struct {
 	EngineLib string
 	// StatementTimeout interrupts a statement that runs longer.
 	StatementTimeout time.Duration
+	// RequestTimeout bounds all statements of one pipeline or cursor request.
+	RequestTimeout time.Duration
 	// MaxValueBytes caps the length of a string or blob value in the engine.
 	MaxValueBytes int64
 	// EngineHeapLimit is the engine library's hard heap limit in bytes; 0
@@ -108,6 +110,7 @@ const (
 	DefaultHTTPIdleTimeout            = 120 * time.Second
 	DefaultEngine                     = "sqlite"
 	DefaultStatementTimeout           = 30 * time.Second
+	DefaultRequestTimeout             = 60 * time.Second
 	DefaultMaxValueBytes              = 32 << 20
 	DefaultMaxWALFactor               = 4
 	DefaultMinWALCapBytes             = 256 << 20
@@ -155,6 +158,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		HTTPIdleTimeout:  DefaultHTTPIdleTimeout,
 		Engine:           DefaultEngine,
 		StatementTimeout: DefaultStatementTimeout,
+		RequestTimeout:   DefaultRequestTimeout,
 		MaxValueBytes:    DefaultMaxValueBytes,
 		MaxWALFactor:     DefaultMaxWALFactor,
 		MinWALCapBytes:   DefaultMinWALCapBytes,
@@ -197,6 +201,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
 	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the engine library (default lib/<os>_<arch>/ for the engine)")
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
+	fs.DurationVar(&c.RequestTimeout, "request-timeout", c.RequestTimeout, "time limit for all statements of one pipeline or cursor request")
 	fs.Int64Var(&c.MaxValueBytes, "max-value-bytes", c.MaxValueBytes, "maximum size of a string or blob value (sqlite engine)")
 	fs.Int64Var(&c.EngineHeapLimit, "engine-heap-limit", c.EngineHeapLimit, "hard heap limit of the engine library in bytes; 0 disables it (sqlite engine)")
 	fs.StringVar(&c.EngineTempDir, "engine-temp-dir", c.EngineTempDir, "directory for the engine's temporary files; empty uses the system default")
@@ -263,6 +268,7 @@ func (c Config) validateLimits() error {
 		{"read-timeout", c.ReadTimeout},
 		{"http-idle-timeout", c.HTTPIdleTimeout},
 		{"statement-timeout", c.StatementTimeout},
+		{"request-timeout", c.RequestTimeout},
 		{"usage-flush-interval", c.UsageFlushInterval},
 		{"storage-sample-interval", c.StorageSampleInterval},
 		{"backup-sync-interval", c.BackupSyncInterval},

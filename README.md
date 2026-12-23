@@ -93,6 +93,15 @@ and checks that the library links only system libraries. It needs `cc`,
   and fails with code `SQLITE_INTERRUPT` and message
   `statement timed out after 30s`. It applies to each execute, batch step,
   cursor step and to a whole sequence.
+- `--request-timeout DURATION` (default `60s`, env
+  `SQLITE_SERVER_REQUEST_TIMEOUT`): the time all statements of one pipeline or
+  cursor request may take together. When it passes, the running statement is
+  interrupted and it and every later execute, batch step, sequence, describe
+  and cursor step fail with code `SQLITE_INTERRUPT` and message
+  `request timed out after 60s`, without running. `close`, `store_sql`,
+  `close_sql` and `get_autocommit` still run, so a pipeline ending in `close`
+  still closes its stream. A cursor ends with that `step_error`. A statement
+  that hits `--statement-timeout` first keeps that message.
 - `--max-value-bytes BYTES` (default `33554432`, env
   `SQLITE_SERVER_MAX_VALUE_BYTES`): the largest string or blob value a
   statement can store or compute. With the default, a value over 32 MiB fails

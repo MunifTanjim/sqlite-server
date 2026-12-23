@@ -201,6 +201,7 @@ func New(cfg config.Config) (*Server, error) {
 			MaxStoredSQLBytes: cfg.MaxStoredSQLBytesPerStream,
 			WriteTimeout:      2 * cfg.StreamTimeout,
 			StatementTimeout:  cfg.StatementTimeout,
+			RequestTimeout:    cfg.RequestTimeout,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		tenants:  newDBLimiter(cfg.MaxConcurrentPerTenant),
@@ -349,6 +350,9 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = config.DefaultStatementTimeout
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = config.DefaultRequestTimeout
 	}
 	if cfg.MaxValueBytes <= 0 {
 		cfg.MaxValueBytes = config.DefaultMaxValueBytes
