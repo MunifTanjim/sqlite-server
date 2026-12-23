@@ -4,6 +4,7 @@ package enginetest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -527,7 +528,7 @@ func Run(t *testing.T, e engine.Engine) {
 		db, _ := open(t, e, engine.OpenOptions{})
 		c := connect(t, db)
 		exec(t, c, "CREATE TABLE sr (x)")
-		reject := func(string) (bool, error) { return true, nil }
+		reject := func(string) (engine.StmtControl, error) { return engine.StmtControl{RejectWrites: true}, nil }
 		if _, err := c.ExecuteSequence(context.Background(),
 			"BEGIN; SELECT count(*) FROM sr; COMMIT; SELECT 1", reject); err != nil {
 			t.Fatalf("read-only sequence with rejectWrites: %v", err)
@@ -539,6 +540,34 @@ func Run(t *testing.T, e engine.Engine) {
 		}
 		if n := query(t, c, "SELECT count(*) FROM sr").rows[0][0].Int; n != 0 {
 			t.Errorf("count = %d, want 0", n)
+		}
+	})
+
+	t.Run("RowLimitsResetPerStatement", func(t *testing.T) {
+		if strings.Contains(t.Name(), "turso") {
+			t.Skip("turso profile: no progress handler")
+		}
+		db, _ := open(t, e, engine.OpenOptions{})
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE w (x)")
+		insert := func(n int) string {
+			return fmt.Sprintf("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT %d) INSERT INTO w SELECT x FROM r", n)
+		}
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: insert(1_000_000), Limits: engine.RowLimits{Written: 10000}}, nil)
+		wantCode(t, err, "QUOTA_EXCEEDED", "")
+		if res := exec(t, c, insert(1_000_000)); res.RowsWritten != 1_000_000 {
+			t.Fatalf("insert without limits: RowsWritten = %d, want 1000000", res.RowsWritten)
+		}
+		perStmt := func(string) (engine.StmtControl, error) {
+			return engine.StmtControl{Limits: engine.RowLimits{Written: 150000}}, nil
+		}
+		res, err := c.ExecuteSequence(context.Background(), insert(100_000)+"; "+insert(100_000), perStmt)
+		wantCode(t, err, "QUOTA_EXCEEDED", "")
+		if res.RowsWritten <= 150000 || res.RowsWritten >= 200000 {
+			t.Errorf("sequence RowsWritten = %d, want in (150000, 200000)", res.RowsWritten)
+		}
+		if n := query(t, c, "SELECT count(*) FROM w").rows[0][0].Int; n != 1_100_000 {
+			t.Errorf("count = %d, want 1100000 (second statement stopped)", n)
 		}
 	})
 
@@ -557,11 +586,11 @@ func Run(t *testing.T, e engine.Engine) {
 		c := connect(t, db)
 		stop := errors.New("blocked")
 		_, err := c.ExecuteSequence(context.Background(), "PRAGMA query_only = 1;",
-			func(sql string) (bool, error) {
+			func(sql string) (engine.StmtControl, error) {
 				if strings.Contains(sql, "query_only") {
-					return false, stop
+					return engine.StmtControl{}, stop
 				}
-				return false, nil
+				return engine.StmtControl{}, nil
 			})
 		if !errors.Is(err, stop) {
 			t.Fatalf("err = %v, want check error", err)
@@ -577,7 +606,10 @@ func Run(t *testing.T, e engine.Engine) {
 		var seen []string
 		_, err := c.ExecuteSequence(context.Background(),
 			"CREATE TABLE t(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES (1); SELECT 1; END; INSERT INTO t VALUES (0);",
-			func(sql string) (bool, error) { seen = append(seen, strings.TrimSpace(sql)); return false, nil })
+			func(sql string) (engine.StmtControl, error) {
+				seen = append(seen, strings.TrimSpace(sql))
+				return engine.StmtControl{}, nil
+			})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -602,7 +634,10 @@ func Run(t *testing.T, e engine.Engine) {
 		var seen []string
 		_, err := c.ExecuteSequence(context.Background(),
 			"CREATE TABLE s (x); INSERT INTO s VALUES (1);\n INSERT INTO s VALUES (2) -- end",
-			func(sql string) (bool, error) { seen = append(seen, strings.TrimSpace(sql)); return false, nil })
+			func(sql string) (engine.StmtControl, error) {
+				seen = append(seen, strings.TrimSpace(sql))
+				return engine.StmtControl{}, nil
+			})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -619,12 +654,12 @@ func Run(t *testing.T, e engine.Engine) {
 		calls := 0
 		_, err = c.ExecuteSequence(context.Background(),
 			"INSERT INTO s VALUES (3); INSERT INTO s VALUES (4); INSERT INTO s VALUES (5)",
-			func(string) (bool, error) {
+			func(string) (engine.StmtControl, error) {
 				calls++
 				if calls == 2 {
-					return false, stop
+					return engine.StmtControl{}, stop
 				}
-				return false, nil
+				return engine.StmtControl{}, nil
 			})
 		if !errors.Is(err, stop) {
 			t.Fatalf("err = %v, want check error", err)

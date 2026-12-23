@@ -1071,3 +1071,17 @@ func TestMeterConcurrentDatabases(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusRowsLeft(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "a", "t1", 100, 50)
+	e.mkDB(t, "b", "t1", 0, 0)
+	e.m.Record("a", 30, 50)
+	e.m.Record("b", 30, 50)
+	if st := e.status(t, "a"); st.ReadLeft != 70 || st.WriteLeft != 0 || !st.WriteBlocked {
+		t.Fatalf("a: %+v, want ReadLeft 70 and writes blocked", st)
+	}
+	if st := e.status(t, "b"); st.ReadLeft != 0 || st.WriteLeft != 0 {
+		t.Fatalf("no quota: %+v, want 0 left", st)
+	}
+}

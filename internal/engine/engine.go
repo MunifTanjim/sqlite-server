@@ -40,14 +40,35 @@ type Stmt struct {
 	// when the statement is not read-only. Transaction control statements
 	// (BEGIN, COMMIT, END, ROLLBACK) are always allowed.
 	RejectWrites bool
+	// Limits stops the statement with a QUOTA_EXCEEDED error once it has
+	// counted more rows than allowed. The turso profile ignores it.
+	Limits RowLimits
 }
+
+// RowLimits caps the rows one statement may read and write; 0 means no limit.
+// The engine checks them periodically while the statement runs, so a
+// statement can count somewhat more rows than the limit before it stops.
+type RowLimits struct{ Read, Written uint64 }
+
+// Messages of the QUOTA_EXCEEDED errors for rows read and rows written.
+const (
+	ReadQuotaMessage  = "rows read quota exceeded for this month"
+	WriteQuotaMessage = "rows written quota exceeded for this month"
+)
 
 // ErrWriteRejected is returned for a non-read-only statement when
 // Stmt.RejectWrites is set.
 var ErrWriteRejected = errors.New("engine: statement would write")
 
+// StmtControl is what a SequenceCheck returns for one statement:
+// RejectWrites and Limits apply as in Stmt.
+type StmtControl struct {
+	RejectWrites bool
+	Limits       RowLimits
+}
+
 // SequenceCheck is called by ExecuteSequence before each statement is prepared.
-type SequenceCheck func(stmtSQL string) (rejectWrites bool, err error)
+type SequenceCheck func(stmtSQL string) (StmtControl, error)
 
 type ExecResult struct {
 	AffectedRowCount uint64
@@ -116,10 +137,12 @@ type Conn interface {
 	// ExecuteSequence runs every statement in sql in order. check is called
 	// with each statement's text before the statement is prepared, since
 	// preparing applies flag pragmas such as query_only; an error from check stops
-	// execution and is returned unchanged. When check returns rejectWrites,
+	// execution and is returned unchanged. When check returns RejectWrites,
 	// the statement is treated as with Stmt.RejectWrites and a write stops
-	// execution with ErrWriteRejected. Statements that already ran keep their
-	// effect. The result sums the counters of the statements that ran.
+	// execution with ErrWriteRejected. Each statement's Limits are reduced by
+	// the rows already counted in the sequence, to no less than 1. Statements
+	// that already ran keep their effect. The result sums the counters of the
+	// statements that ran.
 	ExecuteSequence(ctx context.Context, sql string, check SequenceCheck) (ExecResult, error)
 	Describe(ctx context.Context, sql string) (DescribeResult, error)
 	IsAutocommit() bool

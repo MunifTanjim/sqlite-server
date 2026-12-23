@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,4 +218,105 @@ func testStaleInterruptCleared(t *testing.T, lib *capi.Lib) {
 			t.Fatalf("iteration %d: next statement failed: %v", i, err)
 		}
 	}
+}
+
+// bigTable creates big with 1,000,000 rows on c.
+func bigTable(t *testing.T, c engine.Conn) {
+	t.Helper()
+	mustExec(t, c, "CREATE TABLE big(a INTEGER PRIMARY KEY)")
+	mustExec(t, c, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 1000000) INSERT INTO big(a) SELECT x FROM r")
+}
+
+// countTerms returns a SELECT of n copies of (SELECT count(*) FROM big), in
+// json_array groups of at most 900 arguments.
+func countTerms(n int) string {
+	var groups []string
+	for n > 0 {
+		k := min(n, 900)
+		groups = append(groups, "json_array("+strings.TrimSuffix(strings.Repeat("(SELECT count(*) FROM big),", k), ",")+")")
+		n -= k
+	}
+	return "SELECT " + strings.Join(groups, ", ")
+}
+
+// Each count(*) adds the whole table in one VM instruction, so these counts
+// pass 2^31 and 2^32 between two progress checks.
+func TestRowsReadBeyond32Bits(t *testing.T) { eachProfile(t, testRowsReadBeyond32Bits) }
+
+func testRowsReadBeyond32Bits(t *testing.T, lib *capi.Lib) {
+	if strings.Contains(t.Name(), "turso") {
+		t.Skip("turso profile: counters saturate at 2^31-1")
+	}
+	if testing.Short() {
+		t.Skip("reads 6.5e9 rows")
+	}
+	c := newConn(t, lib)
+	bigTable(t, c)
+	for _, n := range []uint64{2200, 4300} {
+		res := mustExec(t, c, countTerms(int(n)))
+		if want := n * 1_000_000; res.RowsRead != want {
+			t.Errorf("%d terms: RowsRead = %d, want %d", n, res.RowsRead, want)
+		}
+	}
+}
+
+func wantQuotaErr(t *testing.T, err error, msg string) {
+	t.Helper()
+	var ee *engine.Error
+	if !errors.As(err, &ee) || ee.Code != "QUOTA_EXCEEDED" || ee.Message != msg {
+		t.Fatalf("err = %v, want QUOTA_EXCEEDED %q", err, msg)
+	}
+}
+
+func TestRowsReadQuotaStopsStatement(t *testing.T) { eachProfile(t, testRowsReadQuotaStopsStatement) }
+
+func testRowsReadQuotaStopsStatement(t *testing.T, lib *capi.Lib) {
+	if strings.Contains(t.Name(), "turso") {
+		t.Skip("turso profile: no progress handler")
+	}
+	c := newConn(t, lib)
+	bigTable(t, c)
+	q := "SELECT sum(a) FROM big UNION ALL SELECT sum(a) FROM big UNION ALL SELECT sum(a) FROM big"
+	res, err := c.Execute(context.Background(), engine.Stmt{SQL: q, WantRows: true, Limits: engine.RowLimits{Read: 1_500_000}}, &countSink{})
+	wantQuotaErr(t, err, engine.ReadQuotaMessage)
+	if res.RowsRead <= 1_500_000 || res.RowsRead >= 3_000_000 {
+		t.Errorf("RowsRead = %d, want in (1500000, 3000000)", res.RowsRead)
+	}
+	if res := mustExec(t, c, q); res.RowsRead != 3_000_000 {
+		t.Errorf("without limits: RowsRead = %d, want 3000000", res.RowsRead)
+	}
+}
+
+const millionInsert = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 1000000) INSERT INTO w SELECT x FROM r"
+
+func TestRowsWrittenQuotaStopsStatement(t *testing.T) {
+	eachProfile(t, testRowsWrittenQuotaStopsStatement)
+}
+
+func testRowsWrittenQuotaStopsStatement(t *testing.T, lib *capi.Lib) {
+	if strings.Contains(t.Name(), "turso") {
+		t.Skip("turso profile: no progress handler")
+	}
+	c := newConn(t, lib)
+	mustExec(t, c, "CREATE TABLE w(x)")
+	res, err := c.Execute(context.Background(), engine.Stmt{SQL: millionInsert, Limits: engine.RowLimits{Written: 10000}}, nil)
+	wantQuotaErr(t, err, engine.WriteQuotaMessage)
+	if res.RowsWritten <= 10000 || res.RowsWritten >= 1_000_000 {
+		t.Errorf("RowsWritten = %d, want in (10000, 1000000)", res.RowsWritten)
+	}
+	var got []engine.Value
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT count(*) FROM w", WantRows: true}, &valueSink{dst: &got}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Int != 0 {
+		t.Errorf("count = %+v, want 0", got)
+	}
+}
+
+type valueSink struct{ dst *[]engine.Value }
+
+func (s *valueSink) Begin([]engine.Col) error { return nil }
+func (s *valueSink) Row(r []engine.Value) error {
+	*s.dst = append([]engine.Value(nil), r...)
+	return nil
 }

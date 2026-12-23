@@ -145,4 +145,12 @@ func TestTursoIgnoresSQLiteOnlyOptions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	mustExec(t, c, "SELECT 1")
+	mustExec(t, c, "CREATE TABLE t(x)")
+	res, err := c.Execute(context.Background(), engine.Stmt{
+		SQL:    "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 1000) INSERT INTO t SELECT x FROM r",
+		Limits: engine.RowLimits{Read: 1, Written: 1},
+	}, nil)
+	if err != nil || res.AffectedRowCount != 1000 {
+		t.Fatalf("insert with Limits: %+v, %v; want 1000 rows inserted (Limits are ignored)", res, err)
+	}
 }

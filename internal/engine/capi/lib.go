@@ -54,8 +54,10 @@ type Lib struct {
 	txnState func(db, schema uintptr) int32
 	// limit and hardHeapLimit are nil in the turso profile: its library
 	// stubs these functions, and calling a stub aborts the process.
-	limit            func(db uintptr, id, v int32) int32
-	hardHeapLimit    func(n int64) int64
+	limit         func(db uintptr, id, v int32) int32
+	hardHeapLimit func(n int64) int64
+	// progressHandler is nil in the turso profile, which never calls it.
+	progressHandler  func(db uintptr, n int32, cb, ud uintptr)
 	getAutocommit    func(db uintptr) int32
 	busyTimeout      func(db uintptr, ms int32) int32
 	errmsg           func(db uintptr) uintptr
@@ -215,6 +217,10 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 			return nil, fmt.Errorf("%s: missing symbol sqlite3_hard_heap_limit64: %w", path, err)
 		}
 		purego.RegisterLibFunc(&l.hardHeapLimit, h, "sqlite3_hard_heap_limit64")
+		if _, err := purego.Dlsym(h, "sqlite3_progress_handler"); err != nil {
+			return nil, fmt.Errorf("%s: missing symbol sqlite3_progress_handler: %w", path, err)
+		}
+		purego.RegisterLibFunc(&l.progressHandler, h, "sqlite3_progress_handler")
 		if v := int(l.libversionNumber()); v != sqliteVersionNumber {
 			return nil, fmt.Errorf("%s: SQLite version %d, want %d (3.54.1)", path, v, sqliteVersionNumber)
 		}
@@ -227,7 +233,14 @@ func Load(path string, p Profile) (_ *Lib, err error) {
 
 // probeRowCounters checks on a temporary in-memory database that the row
 // counters of the patch move as expected: each single-row INSERT reports one
-// row written, and a scan of the three rows reports three rows read.
+// row written, and a scan of the three rows reports three rows read. The high
+// halves must read 0, which rejects a library built before the 64-bit
+// counters: there aLibsqlCounter is u32[3] followed in struct Vdbe by
+// char *zSql, so op 1027 reads index 3, the zeroed padding before zSql (0),
+// and op 1028 reads index 4, the low half of zSql, which is non-zero for a
+// statement from sqlite3_prepare_v2 (it keeps the SQL text). A change to the
+// Vdbe layout around these fields, or to how statements are prepared, can
+// change this.
 //
 // On unpatched SQLite built without SQLITE_ENABLE_API_ARMOR,
 // sqlite3_stmt_status with op 1025 or 1026 reads aCounter[op], about 4 KB past
@@ -246,31 +259,38 @@ func (l *Lib) probeRowCounters() error {
 		return fmt.Errorf("probe: cannot open in-memory database (code %d)", rc)
 	}
 	errMissing := errors.New("missing row counters (not the patched SQLite)")
-	if _, _, err := l.probeRun(h, "CREATE TABLE p(x)"); err != nil {
+	errNarrow := errors.New("missing 64-bit row counters (rebuild the engine library with make engine)")
+	if _, _, _, err := l.probeRun(h, "CREATE TABLE p(x)"); err != nil {
 		return err
 	}
 	for i := 1; i <= 3; i++ {
-		_, written, err := l.probeRun(h, fmt.Sprintf("INSERT INTO p VALUES(%d)", i))
+		_, written, hi, err := l.probeRun(h, fmt.Sprintf("INSERT INTO p VALUES(%d)", i))
 		if err != nil {
 			return err
 		}
 		if written != 1 {
 			return errMissing
 		}
+		if hi {
+			return errNarrow
+		}
 	}
-	read, _, err := l.probeRun(h, "SELECT x FROM p")
+	read, _, hi, err := l.probeRun(h, "SELECT x FROM p")
 	if err != nil {
 		return err
 	}
 	if read != 3 {
 		return errMissing
 	}
+	if hi {
+		return errNarrow
+	}
 	return nil
 }
 
 // probeRun steps sql to the end on h and returns its rows-read and
-// rows-written counters.
-func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
+// rows-written counters (low halves), and whether either high half is set.
+func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, hi bool, err error) {
 	buf := cstring(sql)
 	var st, tail uintptr
 	rc := l.prepare(h, &buf[0], -1, &st, &tail)
@@ -279,7 +299,7 @@ func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
 		defer l.finalize(st)
 	}
 	if rc != rcOK || st == 0 {
-		return 0, 0, fmt.Errorf("probe: prepare %q: code %d", sql, rc)
+		return 0, 0, false, fmt.Errorf("probe: prepare %q: code %d", sql, rc)
 	}
 	for {
 		rc = l.step(st)
@@ -287,10 +307,11 @@ func (l *Lib) probeRun(h uintptr, sql string) (read, written int32, err error) {
 			break
 		}
 		if rc != rcRow {
-			return 0, 0, fmt.Errorf("probe: step %q: code %d", sql, rc)
+			return 0, 0, false, fmt.Errorf("probe: step %q: code %d", sql, rc)
 		}
 	}
-	return l.stmtStatus(st, stmtStatusRowsRead, 0), l.stmtStatus(st, stmtStatusRowsWritten, 0), nil
+	hi = l.stmtStatus(st, stmtStatusRowsReadHi, 0) != 0 || l.stmtStatus(st, stmtStatusRowsWrittenHi, 0) != 0
+	return l.stmtStatus(st, stmtStatusRowsRead, 0), l.stmtStatus(st, stmtStatusRowsWritten, 0), hi, nil
 }
 
 // SetHardHeapLimit sets the process-wide hard heap limit of the engine

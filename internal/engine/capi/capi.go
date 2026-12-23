@@ -45,9 +45,13 @@ const (
 	// sqlite3_txn_state result for a write transaction.
 	txnWrite = 2
 
-	// sqlite3_stmt_status counters.
-	stmtStatusRowsRead    = 1025
-	stmtStatusRowsWritten = 1026
+	// sqlite3_stmt_status counters. In the sqlite profile the patch keeps
+	// 64-bit counters: the plain codes return the low 31 bits and the _HI
+	// codes the counter shifted right by 31.
+	stmtStatusRowsRead      = 1025
+	stmtStatusRowsWritten   = 1026
+	stmtStatusRowsReadHi    = 1027
+	stmtStatusRowsWrittenHi = 1028
 
 	typeInteger = 1
 	typeFloat   = 2
@@ -187,7 +191,10 @@ func (d *db) Connect() (engine.Conn, error) {
 		return nil, err
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
+	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs}
 	if d.lib.profile == ProfileSQLite {
+		c.hooksID = registerHooks(c)
+		d.lib.progressHandler(h, progressInterval, hookCallbacks(), c.hooksID)
 		for _, l := range []struct {
 			id int32
 			v  int64
@@ -197,7 +204,6 @@ func (d *db) Connect() (engine.Conn, error) {
 			}
 		}
 	}
-	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs}
 	var pragmas []string
 	if d.lib.profile == ProfileSQLite {
 		pragmas = append(pragmas, "PRAGMA synchronous = NORMAL")
@@ -252,6 +258,15 @@ type conn struct {
 	// shortBusy is set while the handle's busy timeout is lowered by the time
 	// the current statement waited for the gate.
 	shortBusy bool
+
+	// hooksID finds the connection from its C callbacks; 0 in the turso
+	// profile, which installs none.
+	hooksID uintptr
+	// cur is the statement run is stepping, with its row limits. quotaStop is
+	// the message of the quota that stopped it, if any.
+	cur       uintptr
+	limits    engine.RowLimits
+	quotaStop string
 }
 
 func (c *conn) IsAutocommit() bool {
@@ -388,7 +403,11 @@ func (c *conn) Close() error {
 	if c.holding {
 		c.releaseGate()
 	}
-	if rc := c.lib.closeDB(c.h); rc != rcOK {
+	rc := c.lib.closeDB(c.h)
+	if c.hooksID != 0 {
+		unregisterHooks(c.hooksID)
+	}
+	if rc != rcOK {
 		return mapError(rc, "cannot close connection")
 	}
 	return nil
@@ -509,7 +528,8 @@ func interruptErr(ctxErr error) error {
 }
 
 // step advances the statement. ctx is checked between steps. A step interrupted
-// through the context returns the context's error.
+// through the context returns the context's error; one stopped by a row limit
+// returns QUOTA_EXCEEDED.
 func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, interruptErr(err)
@@ -519,6 +539,9 @@ func (c *conn) step(ctx context.Context, st uintptr) (int32, error) {
 		return rc, nil
 	}
 	if rc&0xff == rcInterrupt {
+		if c.quotaStop != "" {
+			return 0, &engine.Error{Code: "QUOTA_EXCEEDED", Message: c.quotaStop}
+		}
 		if err := ctx.Err(); err != nil {
 			return 0, interruptErr(err)
 		}
@@ -580,13 +603,16 @@ func (c *conn) Execute(ctx context.Context, s engine.Stmt, sink engine.RowSink) 
 	if err := c.acquireGate(ctx, st, s.SQL); err != nil {
 		return engine.ExecResult{}, err
 	}
-	return c.run(ctx, st, isDML(s.SQL), s.WantRows, sink)
+	return c.run(ctx, st, isDML(s.SQL), s.WantRows, sink, s.Limits)
 }
 
 // run steps st to completion. isDML says whether the statement is an INSERT,
 // UPDATE, DELETE or REPLACE: sqlite3_changes keeps the count of the last such
-// statement, so it is meaningless for any other statement.
-func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink engine.RowSink) (engine.ExecResult, error) {
+// statement, so it is meaningless for any other statement. In the sqlite
+// profile the progress handler stops st once it exceeds limits.
+func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink engine.RowSink, limits engine.RowLimits) (engine.ExecResult, error) {
+	c.cur, c.limits, c.quotaStop = st, limits, ""
+	defer func() { c.cur, c.limits, c.quotaStop = 0, engine.RowLimits{}, "" }()
 	ncols := int(c.lib.columnCount(st))
 	if wantRows && sink != nil {
 		if err := sink.Begin(c.columns(st, ncols)); err != nil {
@@ -600,13 +626,10 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 	}
 	done := c.watch(ctx)
 	err := c.stepAll(ctx, st, ncols, wantRows, sink, peeker, hdr)
-	// The counters are valid after an error too. sqlite3_stmt_status returns
-	// a C int, so each counter saturates at 2^31-1 per statement: a single
-	// statement that reads or writes more rows is under-counted.
-	res := engine.ExecResult{
-		RowsRead:    uint64(max(c.lib.stmtStatus(st, stmtStatusRowsRead, 0), 0)),
-		RowsWritten: uint64(max(c.lib.stmtStatus(st, stmtStatusRowsWritten, 0), 0)),
-	}
+	// The counters are valid after an error too. They are only read here: a
+	// statement that completed is not failed for exceeding its limits.
+	var res engine.ExecResult
+	res.RowsRead, res.RowsWritten = c.rowCounts(st)
 	if done() {
 		// Turso profile: an interrupt may land just as the last step finishes.
 		// The engine then leaves its interrupt flag set, which would fail the
@@ -639,6 +662,21 @@ func (c *conn) run(ctx context.Context, st uintptr, dml, wantRows bool, sink eng
 		res.LastInsertRowID = &id
 	}
 	return res, nil
+}
+
+// rowCounts returns the rows st has read and written so far.
+func (c *conn) rowCounts(st uintptr) (read, written uint64) {
+	if c.lib.profile == ProfileSQLite {
+		return c.counter(st, stmtStatusRowsRead, stmtStatusRowsReadHi), c.counter(st, stmtStatusRowsWritten, stmtStatusRowsWrittenHi)
+	}
+	// The turso library returns the counters as a C int that saturates at
+	// 2^31-1 per statement, so larger counts are under-reported.
+	return uint64(max(c.lib.stmtStatus(st, stmtStatusRowsRead, 0), 0)),
+		uint64(max(c.lib.stmtStatus(st, stmtStatusRowsWritten, 0), 0))
+}
+
+func (c *conn) counter(st uintptr, lo, hi int32) uint64 {
+	return uint64(uint32(c.lib.stmtStatus(st, hi, 0)))<<31 | uint64(uint32(c.lib.stmtStatus(st, lo, 0)))
 }
 
 // clearInterrupt runs a trivial statement to completion and ignores its
@@ -817,10 +855,10 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 		}
 		// Preparing applies flag pragmas (query_only, writable_schema, ...),
 		// so check runs on the text first.
-		reject := false
+		var ctl engine.StmtControl
 		if check != nil {
 			var err error
-			if reject, err = check(text); err != nil {
+			if ctl, err = check(text); err != nil {
 				return total, err
 			}
 		}
@@ -835,14 +873,18 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 			c.release(st)
 			return total, &engine.Error{Code: "SQL_MANY_STATEMENTS", Message: "SQL string contains a statement boundary the parser does not agree with"}
 		}
-		if reject && c.lib.stmtReadonly(st) == 0 {
+		if ctl.RejectWrites && c.lib.stmtReadonly(st) == 0 {
 			c.release(st)
 			return total, engine.ErrWriteRejected
 		}
 		var res engine.ExecResult
 		err = c.acquireGate(ctx, st, text)
 		if err == nil {
-			res, err = c.run(ctx, st, false, false, nil)
+			limits := engine.RowLimits{
+				Read:    remaining(ctl.Limits.Read, total.RowsRead),
+				Written: remaining(ctl.Limits.Written, total.RowsWritten),
+			}
+			res, err = c.run(ctx, st, false, false, nil, limits)
 		}
 		c.release(st)
 		c.afterStatement()
@@ -853,6 +895,18 @@ func (c *conn) ExecuteSequence(ctx context.Context, sql string, check engine.Seq
 		}
 	}
 	return total, nil
+}
+
+// remaining is limit less used, but at least 1 so that a used-up limit does
+// not become 0, which means no limit.
+func remaining(limit, used uint64) uint64 {
+	if limit == 0 {
+		return 0
+	}
+	if used >= limit {
+		return 1
+	}
+	return limit - used
 }
 
 func (c *conn) Describe(ctx context.Context, sql string) (engine.DescribeResult, error) {

@@ -8,6 +8,9 @@
 - Applies to: SQLite 3.54.1
 - The counter design comes from libSQL (`LICENSE-libsql`, MIT).
 - The patch is licensed as workerd (`LICENSE`, Apache-2.0).
-- No local changes: the patch is vendored byte-for-byte.
+- Local change: the counters are `u64`. `LIBSQL_STMTSTATUS_ROWS_READ` and
+  `_WRITTEN` return the low 31 bits; the added `LIBSQL_STMTSTATUS_ROWS_READ_HI`
+  and `_WRITTEN_HI` (1027, 1028) return the counter shifted right by 31, so a
+  caller reads `hi<<31 | lo`. A reset clears the whole counter.
 
 `scripts/build-engine.sh` applies it with `patch -p1` to the pinned SQLite source.

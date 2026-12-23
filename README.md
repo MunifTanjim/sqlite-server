@@ -58,7 +58,8 @@ but does not corrupt the database. Backups lag by about the sync interval
 
 The default engine is upstream SQLite 3.54.1 plus one patch: Cloudflare
 workerd's `0001-row-counts-plain.patch` (commit `8cd68e7`), which adds rows
-read and rows written counters. It is built as a shared library,
+read and rows written counters, with a local change to keep them in 64 bits.
+It is built as a shared library,
 `libsqlite_server_sqlite3` (`.so`, `.dylib` on macOS), that the server loads at
 runtime without cgo. `make engine` downloads the pinned source, checks its
 sha256, applies the patch, builds with
@@ -115,6 +116,10 @@ These protections apply only to the sqlite engine. With `--engine turso`:
   SQL text is not capped at `--max-request-bytes` by the engine.
 - There is no heap backstop: `--engine-heap-limit` is ignored, with a warning
   at startup.
+- Rows read and written saturate at 2^31-1 per statement, so larger
+  statements are under-counted.
+- Quotas are checked only before each statement, so one statement can
+  overshoot a quota without bound.
 
 ## Usage metering and quotas
 
@@ -132,14 +137,20 @@ at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
   close are queued and written in one transaction every 5 seconds and at
   shutdown.
 
-Row counts come from the engine's per-statement counters, which are C `int`s:
-a single statement's count saturates at 2^31-1 (2,147,483,647), so a statement
+Row counts come from the engine's per-statement counters. On the sqlite
+engine they are exact 64-bit counts. On the turso engine they are C `int`s: a
+single statement's count saturates at 2^31-1 (2,147,483,647), so a statement
 that reads or writes more rows than that is under-counted.
 
 Quotas are set per database with `PATCH /v1/databases/{id}` and the fields
 `rows_read_quota` and `rows_written_quota`. `0` means unlimited. A quota is
-checked before each statement against the counted usage, so one statement can
-overshoot it. Over `rows_written_quota`, statements that write fail with code
+checked before each statement against the counted usage. On the sqlite engine
+it is also checked every 100,000 VM instructions while a statement runs, and a
+statement that goes past the rows left is stopped as a timed-out statement
+is (its changes are undone; inside a transaction SQLite may roll back the
+whole transaction) and fails with `QUOTA_EXCEEDED`. It can still overshoot by
+the rows it counts between two checks. On the turso engine one statement can overshoot
+without bound. Over `rows_written_quota`, statements that write fail with code
 `QUOTA_EXCEEDED` and message `rows written quota exceeded for this month`;
 reads keep working. Over `rows_read_quota`, every statement fails with
 `QUOTA_EXCEEDED` except `COMMIT`, `END` and `ROLLBACK`.

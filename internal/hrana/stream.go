@@ -154,11 +154,6 @@ func (s *Stream) noteChanges(sql string) {
 	}
 }
 
-const (
-	readQuotaMessage  = "rows read quota exceeded for this month"
-	writeQuotaMessage = "rows written quota exceeded for this month"
-)
-
 // errQuotaGate stops a sequence when the quota gate fails a statement; the
 // gate's *Error is returned to the client.
 var errQuotaGate = errors.New("hrana: quota gate")
@@ -171,7 +166,7 @@ func (s *Stream) writeRejected() *Error {
 	if s.opts.ReadOnly {
 		return &Error{Code: "SQLITE_READONLY", Message: "attempt to write a readonly database"}
 	}
-	return quotaError(writeQuotaMessage)
+	return quotaError(engine.WriteQuotaMessage)
 }
 
 func (s *Stream) toError(err error) *Error {
@@ -282,21 +277,22 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		// The quota gate runs per statement, as for execute: COMMIT, END and
 		// ROLLBACK always run, and under a write block only writes fail.
 		var gateErr *Error
-		res, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) (bool, error) {
+		res, err := s.conn.ExecuteSequence(sctx, sql, func(stmt string) (engine.StmtControl, error) {
 			// The engine has not prepared stmt yet, so a rejected flag pragma
 			// is not applied. The connection is still discarded on rejection,
 			// as a precaution.
 			s.noteChanges(stmt)
 			if err := policy.Check(stmt, s.opts.ReadOnly); err != nil {
 				s.changed = true
-				return false, err
+				return engine.StmtControl{}, err
 			}
-			reject, herr := s.quotaGate(ctx, stmt)
+			ctl, herr := s.quotaGate(ctx, stmt)
 			if herr != nil {
 				gateErr = herr
-				return false, errQuotaGate
+				return engine.StmtControl{}, errQuotaGate
 			}
-			return reject || s.opts.ReadOnly, nil
+			ctl.RejectWrites = ctl.RejectWrites || s.opts.ReadOnly
+			return ctl, nil
 		})
 		if res.RowsRead > 0 || res.RowsWritten > 0 {
 			s.record(res)
@@ -366,26 +362,30 @@ func (s *Stream) record(res engine.ExecResult) {
 }
 
 // quotaGate consults the meter before a statement. It fails the statement
-// when reads are blocked (COMMIT, END and ROLLBACK are exempt) and reports
-// whether writes must be rejected.
-func (s *Stream) quotaGate(ctx context.Context, sql string) (rejectWrites bool, herr *Error) {
+// when reads are blocked (COMMIT, END and ROLLBACK are exempt), and returns
+// whether writes must be rejected and the rows left in the quotas, which the
+// engine enforces while the statement runs.
+func (s *Stream) quotaGate(ctx context.Context, sql string) (engine.StmtControl, *Error) {
 	if s.opts.Meter == nil {
-		return false, nil
+		return engine.StmtControl{}, nil
 	}
 	st, err := s.opts.Meter.Status(ctx, s.opts.DBID)
 	if err != nil {
 		// The detail may describe the metadata store; clients get a fixed message.
 		slog.Error("hrana: quota status", "db", s.opts.DBID, "err", err)
-		return false, &Error{Code: "INTERNAL_ERROR", Message: "internal error"}
+		return engine.StmtControl{}, &Error{Code: "INTERNAL_ERROR", Message: "internal error"}
 	}
 	if st.ReadBlocked {
 		switch policy.FirstKeyword(sql) {
 		case "COMMIT", "END", "ROLLBACK":
 		default:
-			return false, quotaError(readQuotaMessage)
+			return engine.StmtControl{}, quotaError(engine.ReadQuotaMessage)
 		}
 	}
-	return st.WriteBlocked, nil
+	return engine.StmtControl{
+		RejectWrites: st.WriteBlocked,
+		Limits:       engine.RowLimits{Read: st.ReadLeft, Written: st.WriteLeft},
+	}, nil
 }
 
 // prepare resolves, converts and policy-checks a statement, then applies the
@@ -402,14 +402,15 @@ func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
 	if err != nil {
 		return engine.Stmt{}, inputError("%v", err)
 	}
-	reject, herr := s.quotaGate(ctx, sql)
+	ctl, herr := s.quotaGate(ctx, sql)
 	if herr != nil {
 		return engine.Stmt{}, herr
 	}
 	// A read-only stream rejects writes before they run: a write that takes
 	// the write gate and then fails on query_only inside a transaction would
 	// hold the gate on the turso profile until the transaction ends.
-	es.RejectWrites = reject || s.opts.ReadOnly
+	es.RejectWrites = ctl.RejectWrites || s.opts.ReadOnly
+	es.Limits = ctl.Limits
 	s.noteChanges(sql)
 	return es, nil
 }

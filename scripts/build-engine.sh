@@ -12,7 +12,7 @@ SQLITE_SHA256=e5e6d096b07b0b7316b10d847afdd5b248b1c78724a4e21ac6c0f768d7619326
 SQLITE_URL=https://github.com/sqlite/sqlite/tarball/refs/tags/version-$SQLITE_VER
 # The build is skipped when SQLITE_VERSION matches this value. Bump it whenever
 # the patch, the SQLite version or the build flags change.
-SQLITE_ID="$SQLITE_VER+row-counts-8cd68e7"
+SQLITE_ID="$SQLITE_VER+row-counts-8cd68e7-u64"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 default_src="$root/.cache/turso-src"
 TURSO_SRC="${TURSO_SRC:-$default_src}"

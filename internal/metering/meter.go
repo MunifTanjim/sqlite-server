@@ -38,7 +38,13 @@ type Options struct {
 	Logger        *slog.Logger
 }
 
-type Status struct{ ReadBlocked, WriteBlocked bool }
+type Status struct {
+	ReadBlocked, WriteBlocked bool
+	// ReadLeft and WriteLeft are the rows left before the quota is reached;
+	// 0 when there is no quota or it is exhausted (then the matching Blocked
+	// is set).
+	ReadLeft, WriteLeft uint64
+}
 
 // publishTimeout bounds the sink reads and publish of one flush; tests shorten it.
 var publishTimeout = 10 * time.Second
@@ -326,10 +332,17 @@ func (m *Meter) statusLocked(k key, e *entry) Status {
 	p, f := m.pending[k].load(), m.inflight[k].load()
 	r := e.flushedRead + p.read + f.read
 	w := e.flushedWritten + p.written + f.written
-	return Status{
+	st := Status{
 		ReadBlocked:  e.readQuota > 0 && r >= uint64(e.readQuota),
 		WriteBlocked: e.writeQuota > 0 && w >= uint64(e.writeQuota),
 	}
+	if e.readQuota > 0 && !st.ReadBlocked {
+		st.ReadLeft = uint64(e.readQuota) - r
+	}
+	if e.writeQuota > 0 && !st.WriteBlocked {
+		st.WriteLeft = uint64(e.writeQuota) - w
+	}
+	return st
 }
 
 // Invalidate drops cached limits and usage for the database; the next Status reloads.
