@@ -72,6 +72,18 @@ func TestCheck(t *testing.T) {
 		{"synchronous assign blocked", "PRAGMA synchronous=0", false, true},
 		{"cache_size call blocked", "PRAGMA cache_size(1)", false, true},
 
+		{"tcl variable hides pragma function", "SELECT $a('x) AS v, * FROM pragma_database_list --')", true, true},
+		{"tcl variable at sigil", "SELECT @a('x) AS v, * FROM pragma_database_list --')", true, true},
+		{"tcl variable colon sigil", "SELECT :a('x) AS v, * FROM pragma_database_list --')", true, true},
+		{"tcl variable hash sigil", "SELECT #a('x) AS v, * FROM pragma_database_list --')", true, true},
+		{"tcl variable hides second statement", "SELECT $a('x) ; VACUUM INTO '/tmp/x' --'", false, true},
+		{"bom before vacuum", "\xEF\xBB\xBFVACUUM INTO '/tmp/x'", false, true},
+		{"bom before pragma", "\xEF\xBB\xBFPRAGMA query_only=0", true, true},
+		{"vertical tab in space run before vacuum", " \vVACUUM INTO '/tmp/x'", false, true},
+		{"double equals pragma", "PRAGMA query_only == 0", true, true},
+		{"double equals foreign_keys ro", "PRAGMA foreign_keys == 1", true, true},
+		{"blob then string", "SELECT x'00'', * FROM pragma_database_list --'", true, false},
+
 		{"journal_mode read", "PRAGMA journal_mode", false, false},
 		{"synchronous read", "PRAGMA synchronous", true, false},
 		{"busy_timeout read", "PRAGMA busy_timeout", true, false},
@@ -158,6 +170,9 @@ func TestCheck(t *testing.T) {
 		{"insert ro (engine handles)", "INSERT INTO t VALUES (1)", true, false},
 		{"pragma_table_info function", "SELECT * FROM pragma_table_info('t')", true, false},
 		{"empty", "", false, false},
+		{"variables", "SELECT :name, @x, $y, ?1, ?, $a::b(c), #z", true, false},
+		{"double equals foreign_keys rw", "PRAGMA foreign_keys == 1", false, false},
+		{"number with exponent near temp", "SELECT temp FROM t WHERE temp > 1e+5", false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,6 +204,8 @@ func TestChangesConnection(t *testing.T) {
 		{"PRAGMA foreign_keys(1)", true},
 		{"EXPLAIN PRAGMA foreign_keys = 1", true},
 		{"; PRAGMA \"foreign_keys\" = 0", true},
+		{"PRAGMA foreign_keys == 0", true},
+		{"\xEF\xBB\xBFPRAGMA foreign_keys = 0", true},
 		{"PRAGMA foreign_keys", false},
 		{"PRAGMA user_version = 3", false},
 		{"SELECT 1", false},

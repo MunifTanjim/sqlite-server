@@ -103,7 +103,7 @@ func ChangesConnection(sql string) bool {
 		return false
 	}
 	name, nxt, ok := pragmaHead(l)
-	return ok && (nxt.isPunct("=") || nxt.isPunct("(")) && connPragmas[name]
+	return ok && (nxt.isEq() || nxt.isPunct("(")) && connPragmas[name]
 }
 
 // statementStart returns the first token of the statement after leading ';'
@@ -224,7 +224,7 @@ func checkPragma(l *lexer, readOnly bool) error {
 			return nil
 		}
 		return blocked("PRAGMA %s is not allowed", pragma)
-	case nxt.isPunct("=") || nxt.isPunct("("):
+	case nxt.isEq() || nxt.isPunct("("):
 		if writePragmas[pragma] {
 			if readOnly {
 				return blocked("PRAGMA %s cannot be changed on a read-only stream", pragma)
