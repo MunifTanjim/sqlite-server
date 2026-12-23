@@ -115,10 +115,15 @@ func (h *harness) dbPath(id string) string { return filepath.Join(h.dataDir, "db
 // open opens the database like the manager does and starts replication.
 func (h *harness) open(id string) engine.DB {
 	h.t.Helper()
+	return h.openWith(id, engine.OpenOptions{ManualCheckpoint: true})
+}
+
+func (h *harness) openWith(id string, opts engine.OpenOptions) engine.DB {
+	h.t.Helper()
 	if err := os.MkdirAll(filepath.Dir(h.dbPath(id)), 0o700); err != nil {
 		h.t.Fatal(err)
 	}
-	db, err := h.eng.Open(h.dbPath(id), engine.OpenOptions{ManualCheckpoint: true})
+	db, err := h.eng.Open(h.dbPath(id), opts)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1402,4 +1407,156 @@ func TestStopPromotesQueuedSave(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestReplicatorShrinksWALOverCap(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.openWith("a", engine.OpenOptions{ManualCheckpoint: true, MaxPageCount: 256, MaxWALFactor: 4, MinWALCapBytes: 1 << 20})
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(b)")
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	h.sync("a")
+	chain := h.state("a").Chain
+
+	full := false
+	for i := 0; i < 200 && !full; i++ {
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, nil)
+		var ee *engine.Error
+		full = errors.As(err, &ee) && ee.Code == "SQLITE_FULL"
+		if err != nil && !full {
+			t.Fatal(err)
+		}
+	}
+	if !full {
+		t.Skip("WAL did not reach the cap")
+	}
+	walPath := h.dbPath("a") + "-wal"
+	before, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.sync("a")
+
+	after, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() >= before.Size() {
+		t.Fatalf("WAL size %d after sync, was %d", after.Size(), before.Size())
+	}
+	exec(t, c, "UPDATE t SET b = randomblob(200000)")
+	h.sync("a")
+	if got := h.state("a").Chain; got != chain {
+		t.Errorf("chain = %d, want %d: shrinking the WAL must not break the chain", got, chain)
+	}
+}
+
+func TestShrinkWALLosesNothingWhenWrittenAfterBarrier(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.openWith("a", engine.OpenOptions{ManualCheckpoint: true, MaxPageCount: 256, MaxWALFactor: 4, MinWALCapBytes: 1 << 20})
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(b)")
+	exec(t, c, "CREATE TABLE t2(v)")
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	h.sync("a")
+
+	full := false
+	for i := 0; i < 200 && !full; i++ {
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, nil)
+		var ee *engine.Error
+		full = errors.As(err, &ee) && ee.Code == "SQLITE_FULL"
+		if err != nil && !full {
+			t.Fatal(err)
+		}
+	}
+	if !full {
+		t.Skip("WAL did not reach the cap")
+	}
+
+	// After the barrier is released another connection commits, and a
+	// reader that starts after that commit makes the TRUNCATE busy. The
+	// busy checkpoint backfills the commit, which was never shipped.
+	var reader engine.Conn
+	hooked := false
+	setVar(t, &beforeShrinkTruncate, func() {
+		if hooked {
+			return
+		}
+		hooked = true
+		w := h.conn(db)
+		w.(engine.WALCapConn).ExemptFromWALCap()
+		exec(t, w, "INSERT INTO t2 VALUES (42)")
+		reader = h.conn(db)
+		exec(t, reader, "BEGIN")
+		if _, err := reader.Execute(context.Background(), engine.Stmt{SQL: "SELECT count(*) FROM t2", WantRows: true}, &intSink{}); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := h.rep("a").Sync(context.Background()); err == nil {
+		t.Fatal("sync succeeded although the database was written during the shrink")
+	}
+	if !hooked {
+		t.Fatal("hook did not run")
+	}
+	exec(t, reader, "COMMIT")
+	// A write restarts the WAL over the backfilled frames.
+	w := h.conn(db)
+	w.(engine.WALCapConn).ExemptFromWALCap()
+	exec(t, w, "INSERT INTO t2 VALUES (43)")
+	h.sync("a")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+func TestReplicatorShrinksWALOfReopenedDatabase(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	opts := engine.OpenOptions{ManualCheckpoint: true, MaxPageCount: 256, MaxWALFactor: 4, MinWALCapBytes: 1 << 20}
+	db := h.openWith("a", opts)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(b)")
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	h.sync("a")
+	full := false
+	for i := 0; i < 200 && !full; i++ {
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, nil)
+		var ee *engine.Error
+		full = errors.As(err, &ee) && ee.Code == "SQLITE_FULL"
+		if err != nil && !full {
+			t.Fatal(err)
+		}
+	}
+	if !full {
+		t.Skip("WAL did not reach the cap")
+	}
+	// Copying the files of the open database gives the image a crash leaves.
+	if err := os.MkdirAll(filepath.Dir(h.dbPath("b")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, sfx := range []string{"", "-wal"} {
+		data, err := os.ReadFile(h.dbPath("a") + sfx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(h.dbPath("b")+sfx, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db2 := h.openWith("b", opts)
+	defer h.close("b", db2)
+	walPath := h.dbPath("b") + "-wal"
+	before, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sync("b")
+	h.sync("b")
+	after, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() >= before.Size() {
+		t.Fatalf("WAL size %d after sync, was %d", after.Size(), before.Size())
+	}
+	exec(t, h.conn(db2), "UPDATE t SET b = randomblob(200000)")
 }

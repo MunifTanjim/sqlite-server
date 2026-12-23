@@ -469,6 +469,87 @@ func Run(t *testing.T, e engine.Engine) {
 		wantCode(t, last, "SQLITE_FULL", "")
 	})
 
+	// fillWAL updates one row until the WAL cap refuses the write. It returns
+	// the refusal, or nil if the cap was not reached.
+	fillWAL := func(t *testing.T, c engine.Conn) error {
+		t.Helper()
+		for i := 0; i < 200; i++ {
+			_, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, &collector{})
+			if err != nil {
+				var ee *engine.Error
+				if !errors.As(err, &ee) || ee.Code != "SQLITE_FULL" || !strings.Contains(ee.Message, "write-ahead log is full") {
+					t.Fatalf("update: %v, want the WAL cap error", err)
+				}
+				return err
+			}
+		}
+		return nil
+	}
+	walOpts := engine.OpenOptions{MaxPageCount: 256, MaxWALFactor: 4, MinWALCapBytes: 1 << 20}
+
+	t.Run("WALCap", func(t *testing.T) {
+		db, _ := open(t, e, walOpts)
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE t(b)")
+		exec(t, c, "INSERT INTO t VALUES (1)")
+		// A reader pins the log, so neither autocheckpoint nor the writer's
+		// own checkpoint can shrink it.
+		reader := connect(t, db)
+		exec(t, reader, "BEGIN")
+		query(t, reader, "SELECT count(*) FROM t")
+		if fillWAL(t, c) == nil {
+			if strings.Contains(t.Name(), "turso") {
+				t.Skip("turso profile: the WAL did not reach the cap")
+			}
+			t.Fatal("WAL grew past the cap without an error")
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, &collector{}); err != nil {
+			t.Fatalf("update after the reader closed: %v", err)
+		}
+	})
+
+	t.Run("WALCapManualCheckpoint", func(t *testing.T) {
+		opts := walOpts
+		opts.ManualCheckpoint = true
+		db, path := open(t, e, opts)
+		c := connect(t, db)
+		exec(t, c, "CREATE TABLE t(b)")
+		exec(t, c, "INSERT INTO t VALUES (1)")
+		if fillWAL(t, c) == nil {
+			if strings.Contains(t.Name(), "turso") {
+				t.Skip("turso profile: the WAL did not reach the cap")
+			}
+			t.Fatal("WAL grew past the cap without an error")
+		}
+		// The caller checkpoints, so a refused writer does not.
+		if fillWAL(t, c) == nil {
+			t.Fatal("write succeeded without a checkpoint")
+		}
+		x, ok := connect(t, db).(engine.WALCapConn)
+		if !ok {
+			t.Skip("engine has no WAL cap exemption")
+		}
+		if !x.WALOverCap() {
+			t.Fatal("WALOverCap = false past the cap")
+		}
+		// Writing PRAGMAs in autocommit skip the gate but not the cap.
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA user_version = 2"}, &collector{})
+		wantCode(t, err, "SQLITE_FULL", "")
+		query(t, c, "PRAGMA journal_mode")
+
+		// A database whose WAL is over the cap when it opens must still open.
+		db2, err := e.Open(path, opts)
+		if err != nil {
+			t.Fatalf("reopen over the cap: %v", err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		x.ExemptFromWALCap()
+		exec(t, x.(engine.Conn), "UPDATE t SET b = randomblob(200000)")
+	})
+
 	t.Run("LengthLimits", func(t *testing.T) {
 		if strings.Contains(t.Name(), "turso") {
 			t.Skip("turso profile: sqlite3_limit is a stub")

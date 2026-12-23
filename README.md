@@ -100,6 +100,15 @@ and checks that the library links only system libraries. It needs `cc`,
   space fail with `SQLITE_FULL` until space is freed. The directory must exist
   and be writable at startup. With `--engine turso` it is applied through
   `TMPDIR`, which also redirects the process's other temporary files.
+- `--max-wal-factor N` (default `4`, env `SQLITE_SERVER_MAX_WAL_FACTOR`) and
+  `--min-wal-cap BYTES` (default `268435456`, env `SQLITE_SERVER_MIN_WAL_CAP`):
+  a write is refused with `SQLITE_FULL` while a database's WAL file is larger
+  than `N` times the larger of its size limit and its data file, and at least
+  `--min-wal-cap`. Reads, and writes in a transaction that already holds the
+  write lock, are not affected. A refused writer checkpoints the WAL itself,
+  or with backups on, the backup replicator truncates it on its next sync.
+  Writes resume once that succeeds; a long-running read transaction can
+  delay it.
 - `--max-stored-sql-per-stream N` (default `1000`, env
   `SQLITE_SERVER_MAX_STORED_SQL_PER_STREAM`): the most statements a stream can
   hold with `store_sql`. Beyond it `store_sql` fails with `PROTOCOL_ERROR`
@@ -136,7 +145,7 @@ These protections apply only to the sqlite engine. With `--engine turso`:
 ## Usage metering and quotas
 
 With either engine, the server counts rows read and rows written per database
-and samples each database's size on disk. Counts are per calendar month (UTC)
+and samples each database's size on disk (the data file plus its WAL). Counts are per calendar month (UTC)
 and reset when the month changes. A database is active in a month if it served
 at least one successful `/v2/pipeline`, `/v3/pipeline` or `/v3/cursor` request.
 

@@ -23,13 +23,13 @@ func writeDBFile(t *testing.T, dir, id, name string, n int) {
 	}
 }
 
-func TestDatabaseSizeIgnoresWALAndSHM(t *testing.T) {
+func TestDatabaseSizeIncludesWAL(t *testing.T) {
 	dir := t.TempDir()
-	writeDBFile(t, dir, "a", "data.db", 1000)
-	writeDBFile(t, dir, "a", "data.db-wal", 200)
+	writeDBFile(t, dir, "a", "data.db", 100)
+	writeDBFile(t, dir, "a", "data.db-wal", 50)
 	writeDBFile(t, dir, "a", "data.db-shm", 30)
 	got, err := DatabaseSize(dir, "a")
-	if err != nil || got != 1000 {
+	if err != nil || got != 150 {
 		t.Fatalf("got %d, %v", got, err)
 	}
 }

@@ -39,6 +39,9 @@ func TestDefaults(t *testing.T) {
 	if c.MaxValueBytes != 32<<20 || c.EngineHeapLimit != 0 {
 		t.Fatalf("MaxValueBytes = %d, EngineHeapLimit = %d", c.MaxValueBytes, c.EngineHeapLimit)
 	}
+	if c.MaxWALFactor != 4 || c.MinWALCapBytes != 256<<20 {
+		t.Fatalf("MaxWALFactor = %d, MinWALCapBytes = %d", c.MaxWALFactor, c.MinWALCapBytes)
+	}
 	if c.BackupUploadConcurrency != 64 || c.MaxOpen != 10000 {
 		t.Fatalf("BackupUploadConcurrency = %d, MaxOpen = %d", c.BackupUploadConcurrency, c.MaxOpen)
 	}
@@ -126,6 +129,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
 		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream", "--max-value-bytes",
+		"--max-wal-factor", "--min-wal-cap",
 	} {
 		for _, v := range []string{"0", "-1"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {

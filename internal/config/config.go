@@ -56,6 +56,10 @@ type Config struct {
 	// EngineTempDir is where the engine library puts its temporary files;
 	// empty uses the system default.
 	EngineTempDir string
+	// MaxWALFactor caps a database's WAL at this multiple of its size limit or
+	// file size, whichever is larger; MinWALCapBytes is the floor of the cap.
+	MaxWALFactor   int
+	MinWALCapBytes int64
 	// UsageSink selects where usage records are published: "none", "stdout",
 	// "file:<path>" or "webhook:<url>".
 	UsageSink string
@@ -93,6 +97,8 @@ const (
 	DefaultEngine                     = "sqlite"
 	DefaultStatementTimeout           = 30 * time.Second
 	DefaultMaxValueBytes              = 32 << 20
+	DefaultMaxWALFactor               = 4
+	DefaultMinWALCapBytes             = 256 << 20
 	DefaultUsageSink                  = "none"
 	DefaultUsageFlushInterval         = 30 * time.Second
 	DefaultStorageSampleInterval      = 5 * time.Minute
@@ -134,6 +140,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 		Engine:           DefaultEngine,
 		StatementTimeout: DefaultStatementTimeout,
 		MaxValueBytes:    DefaultMaxValueBytes,
+		MaxWALFactor:     DefaultMaxWALFactor,
+		MinWALCapBytes:   DefaultMinWALCapBytes,
 
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
@@ -172,6 +180,8 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.Int64Var(&c.MaxValueBytes, "max-value-bytes", c.MaxValueBytes, "maximum size of a string or blob value (sqlite engine)")
 	fs.Int64Var(&c.EngineHeapLimit, "engine-heap-limit", c.EngineHeapLimit, "hard heap limit of the engine library in bytes; 0 disables it (sqlite engine)")
 	fs.StringVar(&c.EngineTempDir, "engine-temp-dir", c.EngineTempDir, "directory for the engine's temporary files; empty uses the system default")
+	fs.IntVar(&c.MaxWALFactor, "max-wal-factor", c.MaxWALFactor, "refuse writes when a database's WAL exceeds this multiple of its size limit or file size")
+	fs.Int64Var(&c.MinWALCapBytes, "min-wal-cap", c.MinWALCapBytes, "smallest WAL size in bytes at which writes are refused")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
@@ -258,6 +268,8 @@ func (c Config) validateLimits() error {
 		{"max-stored-sql-bytes-per-stream", int64(c.MaxStoredSQLBytesPerStream)},
 		{"max-value-bytes", c.MaxValueBytes},
 		{"max-open", int64(c.MaxOpen)},
+		{"max-wal-factor", int64(c.MaxWALFactor)},
+		{"min-wal-cap", c.MinWALCapBytes},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
 	} {
 		if n.v <= 0 {

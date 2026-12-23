@@ -54,6 +54,8 @@ var (
 	// checkpointThreshold frames, so sustained writers starve it less.
 	writerBusyTimeout       = time.Second
 	writerBusyTimeoutBehind = 5 * time.Second
+	// readerBusyTimeout is R's busy timeout, the engine default.
+	readerBusyTimeout = 5 * time.Second
 )
 
 // Replicator ships the changes of one open database to the store.
@@ -291,6 +293,7 @@ func (r *walReplicator) ensureConns(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		exemptFromWALCap(c)
 		r.r = c
 	}
 	if r.w == nil {
@@ -298,6 +301,7 @@ func (r *walReplicator) ensureConns(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		exemptFromWALCap(c)
 		c.SetBusyTimeout(writerBusyTimeout)
 		r.w = c
 	}
@@ -702,12 +706,40 @@ func (r *walReplicator) frames(p WALPos) int64 {
 	return (p.Offset - walHeaderSize) / (walFrameHeaderSize + int64(r.pageSize))
 }
 
+func exemptFromWALCap(c engine.Conn) {
+	if w, ok := c.(engine.WALCapConn); ok {
+		w.ExemptFromWALCap()
+	}
+}
+
+// walOverCap reports whether the engine refuses writes because the WAL file
+// is over its cap.
+func (r *walReplicator) walOverCap() bool {
+	w, ok := r.r.(engine.WALCapConn)
+	return ok && w.WALOverCap()
+}
+
 func (r *walReplicator) maybeCheckpoint(ctx context.Context) error {
-	if r.frames(r.pos) <= checkpointThreshold {
+	if r.frames(r.pos) <= checkpointThreshold && !r.walOverCap() {
 		return nil
 	}
-	_, err := r.checkpoint(ctx, barrierTimeout, nil)
-	return err
+	if !r.walOverCap() {
+		_, err := r.checkpoint(ctx, barrierTimeout, nil)
+		return err
+	}
+	var dv int64
+	sealed, err := r.checkpoint(ctx, barrierTimeout, func() error {
+		if err := r.endRead(ctx); err != nil {
+			return err
+		}
+		var err error
+		dv, err = r.dataVersion(ctx)
+		return err
+	})
+	if err != nil || !sealed {
+		return err
+	}
+	return r.shrinkWAL(ctx, dv)
 }
 
 // checkpoint runs a PASSIVE checkpoint behind the write barrier, after
@@ -784,6 +816,52 @@ func (r *walReplicator) checkpoint(ctx context.Context, shipTimeout time.Duratio
 	return true, nil
 }
 
+// shrinkWAL truncates the sealed WAL, which a PASSIVE checkpoint leaves at
+// its full size. checkpoint has released the barrier and, through its sealed
+// callback, ended R's read and read data_version as dv. If a reader blocks the
+// truncation the WAL is left and the next sync retries. If another connection
+// committed after the barrier, its frames may be gone unshipped, so the chain
+// ends and a new one starts.
+func (r *walReplicator) shrinkWAL(ctx context.Context, dv int64) error {
+	if beforeShrinkTruncate != nil {
+		beforeShrinkTruncate()
+	}
+	r.r.SetBusyTimeout(writerBusyTimeout)
+	busy, _, _, ckErr := r.walCheckpoint(ctx, r.r, "TRUNCATE")
+	r.r.SetBusyTimeout(readerBusyTimeout)
+	// A busy TRUNCATE still backfills what it can, so data_version is
+	// checked either way.
+	var after int64
+	var dvErr error
+	if ckErr == nil {
+		after, dvErr = r.dataVersion(ctx)
+	}
+	if err := r.beginRead(ctx); err != nil {
+		return errors.Join(ckErr, dvErr, err)
+	}
+	if ckErr != nil || dvErr != nil {
+		return errors.Join(ckErr, dvErr)
+	}
+	if after != dv {
+		next := r.st
+		next.Sealed = false
+		if err := r.save(context.WithoutCancel(ctx), next); err != nil {
+			slog.Error("backup: unseal after WAL truncation", "id", r.id, "error", err)
+		}
+		r.sealed = false
+		return errors.New("backup: database written while shrinking the WAL")
+	}
+	if busy != 0 {
+		return nil
+	}
+	// Everything is shipped and backfilled and the WAL is empty: the next
+	// frames continue from the database file, as after a clean stop.
+	if fi, err := os.Stat(r.walPath); err == nil && fi.Size() == 0 {
+		r.pos, r.sealed = WALPos{}, false
+	}
+	return nil
+}
+
 // finalSync ships everything, checkpoints, truncates the WAL and records the
 // database file's checksum as a clean stop.
 func (r *walReplicator) finalSync(ctx context.Context) error {
@@ -833,6 +911,10 @@ func (r *walReplicator) finalSync(ctx context.Context) error {
 	defer cancel()
 	return r.save(sctx, next)
 }
+
+// beforeShrinkTruncate, when set, is called by shrinkWAL after the barrier is
+// released and before the TRUNCATE checkpoint.
+var beforeShrinkTruncate func()
 
 // beforeCleanSave, when set, is called just before finalSync's clean-stop
 // save. It is nil in production; tests use it to end the caller's context.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"runtime"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 const (
 	defaultBusyTimeoutMs = 5000
+	defaultPageSize      = 4096
 
 	openReadWrite = 0x2
 	openCreate    = 0x4
@@ -74,9 +76,22 @@ func (e capiEngine) Open(path string, opts engine.OpenOptions) (engine.DB, error
 	}
 	d := &db{lib: e.lib, path: path, maxPages: opts.MaxPageCount, busyMs: timeout, manualCkpt: opts.ManualCheckpoint,
 		maxValueBytes: opts.MaxValueBytes, maxSQLBytes: opts.MaxSQLBytes, gate: make(chan struct{}, 1)}
+	if opts.MaxWALFactor > 0 {
+		d.wal = &walCap{path: path + "-wal", dataPath: path, factor: int64(opts.MaxWALFactor), minCap: opts.MinWALCapBytes, maxPages: int64(opts.MaxPageCount)}
+		d.wal.setPageSize(defaultPageSize)
+	}
 	c, err := d.Connect()
 	if err != nil {
 		return nil, err
+	}
+	// This connection is closed or kept as the keeper, never handed out, and
+	// its setup statements must run even when the WAL is over the cap.
+	c.(*conn).walExempt = true
+	if d.wal != nil {
+		var ps []engine.Value
+		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA page_size", WantRows: true}, &firstRowSink{dst: &ps}); err == nil && len(ps) == 1 && ps[0].Kind == engine.KindInt && ps[0].Int > 0 {
+			d.wal.setPageSize(ps[0].Int)
+		}
 	}
 	if e.lib.profile == ProfileSQLite {
 		// journal_mode=WAL is stored in the database file, so setting it on
@@ -117,6 +132,7 @@ type db struct {
 	busyMs   int64
 
 	manualCkpt bool
+	wal        *walCap
 
 	maxValueBytes int64
 	maxSQLBytes   int64
@@ -130,6 +146,35 @@ type db struct {
 	mu     sync.Mutex
 	keeper engine.Conn
 }
+
+// walCap is the WAL size limit of a database; see engine.OpenOptions.
+// setPageSize is called only while the database is being opened, before the
+// handle is shared, so no lock is needed.
+type walCap struct {
+	path, dataPath string
+	factor, minCap int64
+	maxPages       int64
+	maxBytes       int64 // maxPages in bytes
+}
+
+func (w *walCap) setPageSize(n int64) { w.maxBytes = w.maxPages * n }
+
+// over reports whether the WAL file is over its cap. A missing file counts
+// as 0 bytes. A stat error other than a missing file also fails open: an
+// unreadable size must not stop every write, and the next check retries.
+func (w *walCap) over() bool {
+	fi, err := os.Stat(w.path)
+	if err != nil || fi.Size() <= w.minCap {
+		return false
+	}
+	base := w.maxBytes
+	if df, err := os.Stat(w.dataPath); err == nil {
+		base = max(base, df.Size())
+	}
+	return fi.Size() > max(w.factor*base, w.minCap)
+}
+
+var errWALFull = &engine.Error{Code: "SQLITE_FULL", Message: "write-ahead log is full; writes resume after the next checkpoint"}
 
 func setWAL(c engine.Conn) error {
 	_, err := c.Execute(context.Background(), engine.Stmt{SQL: "PRAGMA journal_mode=WAL", WantRows: true}, &firstRowSink{dst: new([]engine.Value)})
@@ -191,7 +236,7 @@ func (d *db) Connect() (engine.Conn, error) {
 		return nil, err
 	}
 	d.lib.busyTimeout(h, int32(d.busyMs))
-	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs}
+	c := &conn{lib: d.lib, h: h, gate: d.gate, busyMs: d.busyMs, wal: d.wal, manualCkpt: d.manualCkpt}
 	if d.lib.profile == ProfileSQLite {
 		c.hooksID = registerHooks(c)
 		d.lib.progressHandler(h, progressInterval, hookCallbacks(), c.hooksID)
@@ -214,12 +259,15 @@ func (d *db) Connect() (engine.Conn, error) {
 	if d.manualCkpt {
 		pragmas = append(pragmas, "PRAGMA wal_autocheckpoint = 0", "PRAGMA journal_size_limit = 67108864")
 	}
+	// Setup statements are not client writes; they must not fail on the cap.
+	c.walExempt = true
 	for _, sql := range pragmas {
 		if _, err := c.Execute(context.Background(), engine.Stmt{SQL: sql}, nil); err != nil {
 			_ = c.Close()
 			return nil, err
 		}
 	}
+	c.walExempt = false
 	return c, nil
 }
 
@@ -255,6 +303,11 @@ type conn struct {
 	gate    chan struct{}
 	holding bool
 	busyMs  int64
+	wal     *walCap
+	// manualCkpt is set when the replicator is the only checkpointer.
+	manualCkpt bool
+	// walExempt skips the WAL cap for this connection.
+	walExempt bool
 	// shortBusy is set while the handle's busy timeout is lowered by the time
 	// the current statement waited for the gate.
 	shortBusy bool
@@ -308,7 +361,24 @@ func (c *conn) isGatedWrite(st uintptr, sql string) bool {
 // time spent waiting is taken off the handle's busy timeout until
 // afterStatement, so the statement's total wait stays within the timeout.
 func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
-	if c.holding || !c.isGatedWrite(st, sql) {
+	if c.holding {
+		return nil
+	}
+	gated := c.isGatedWrite(st, sql)
+	// A writing PRAGMA in autocommit is not gated but still grows the WAL.
+	// The assignment and call forms write; a bare `PRAGMA journal_mode` only
+	// reads, although SQLite does not mark it read-only.
+	if !gated && (c.lib.stmtReadonly(st) != 0 || !strings.ContainsAny(stripComments(sql), "=(")) {
+		return nil
+	}
+	if c.wal != nil && !c.walExempt && c.wal.over() {
+		// Without manual checkpoints nothing else shrinks the WAL, and
+		// autocheckpoint runs only after a commit, which the cap refuses.
+		if c.manualCkpt || !c.truncateWAL() {
+			return errWALFull
+		}
+	}
+	if !gated {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -337,6 +407,27 @@ func (c *conn) acquireGate(ctx context.Context, st uintptr, sql string) error {
 	}
 	return nil
 }
+
+// truncateWAL runs a TRUNCATE checkpoint on the connection and reports
+// whether the WAL is under its cap afterwards. It does not wait for readers
+// or writers: if one blocks the checkpoint, the write is refused.
+func (c *conn) truncateWAL() bool {
+	c.lib.busyTimeout(c.h, 0)
+	defer c.lib.busyTimeout(c.h, int32(c.busyMs))
+	if st, _, err := c.prepare("PRAGMA wal_checkpoint(TRUNCATE)"); err == nil && st != 0 {
+		for c.lib.step(st) == rcRow {
+		}
+		c.release(st)
+	}
+	return !c.wal.over()
+}
+
+// ExemptFromWALCap lets the connection write past the WAL cap. Only the
+// backup replicator's connections use it, so that it can checkpoint.
+func (c *conn) ExemptFromWALCap() { c.walExempt = true }
+
+// WALOverCap reports whether the WAL file is over its cap.
+func (c *conn) WALOverCap() bool { return c.wal != nil && c.wal.over() }
 
 // afterStatement restores the busy timeout and releases the gate if the
 // connection holds no write transaction. A write that failed inside a

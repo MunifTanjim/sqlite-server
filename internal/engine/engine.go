@@ -119,6 +119,21 @@ type OpenOptions struct {
 	// The turso profile ignores them.
 	MaxValueBytes int64
 	MaxSQLBytes   int64
+	// MaxWALFactor caps the WAL file at MaxWALFactor times the larger of the
+	// database file and the MaxPageCount size, but not below MinWALCapBytes.
+	// Past the cap, writes fail with SQLITE_FULL until a checkpoint truncates
+	// the WAL. 0 means no cap.
+	MaxWALFactor   int
+	MinWALCapBytes int64
+}
+
+// WALCapConn is implemented by a Conn of an engine that caps the WAL. The
+// backup replicator, which is the only checkpointer when OpenOptions.
+// ManualCheckpoint is set, exempts its connections so that it can checkpoint
+// while writes are refused.
+type WALCapConn interface {
+	ExemptFromWALCap()
+	WALOverCap() bool
 }
 
 type Engine interface {

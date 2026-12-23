@@ -336,6 +336,12 @@ func withDefaults(cfg config.Config) config.Config {
 	if cfg.MaxValueBytes <= 0 {
 		cfg.MaxValueBytes = config.DefaultMaxValueBytes
 	}
+	if cfg.MaxWALFactor <= 0 {
+		cfg.MaxWALFactor = config.DefaultMaxWALFactor
+	}
+	if cfg.MinWALCapBytes <= 0 {
+		cfg.MinWALCapBytes = config.DefaultMinWALCapBytes
+	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 15 * time.Second
 	}
@@ -458,6 +464,8 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		ManualCheckpoint: s.backups != nil,
 		MaxValueBytes:    s.cfg.MaxValueBytes,
 		MaxSQLBytes:      s.cfg.MaxRequestBytes,
+		MaxWALFactor:     s.cfg.MaxWALFactor,
+		MinWALCapBytes:   s.cfg.MinWALCapBytes,
 	})
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrUnavailable) {
