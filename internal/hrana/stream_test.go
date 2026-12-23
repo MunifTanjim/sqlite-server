@@ -1277,8 +1277,6 @@ func TestRequestTimeoutBlocksCommitAndSavepointRollback(t *testing.T) {
 	}
 }
 
-// A pooled connection carries the access mode of the stream that used it
-// last unless every stream sets its own.
 // countingEngine counts the connections its databases open.
 type countingEngine struct {
 	engine.Engine
@@ -1303,6 +1301,8 @@ func (d countingDB) Connect() (engine.Conn, error) {
 	return d.DB.Connect()
 }
 
+// A pooled connection carries the access mode of the stream that used it
+// last unless every stream sets its own.
 func TestPooledConnAccessFollowsStream(t *testing.T) {
 	var connects int
 	m := dbmanager.New(countingEngine{Engine: enginetest.Engine(t), n: &connects}, t.TempDir(), dbmanager.Options{})

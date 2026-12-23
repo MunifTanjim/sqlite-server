@@ -20,7 +20,8 @@ import (
 var (
 	// ErrUnauthenticated means the token is missing, malformed, expired, revoked or untrusted (HTTP 401).
 	ErrUnauthenticated = errors.New("unauthenticated")
-	// ErrForbidden means the token is valid but not allowed for the database (HTTP 403).
+	// ErrForbidden means the token is valid but not allowed for the database. The
+	// server answers it as an unknown database (HTTP 404).
 	ErrForbidden = errors.New("forbidden")
 )
 

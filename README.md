@@ -116,10 +116,14 @@ and checks that the library links only system libraries. It needs `cc`,
   cursor request may take together. When it passes, the running statement is
   interrupted and it and every later execute, batch step, sequence, describe
   and cursor step fail with code `SQLITE_INTERRUPT` and message
-  `request timed out after 60s`, without running. `close`, `store_sql`,
-  `close_sql` and `get_autocommit` still run, so a pipeline ending in `close`
-  still closes its stream. A cursor ends with that `step_error`. A statement
-  that hits `--statement-timeout` first keeps that message.
+  `request timed out after 60s`, without running. The exception is a plain
+  `ROLLBACK` (`ROLLBACK [TRANSACTION [name]]`, not `ROLLBACK TO`) sent as an
+  execute, batch step or cursor step: it still runs, free of the deadline,
+  so the client can end its transaction; inside a sequence it fails like the
+  rest. `close`, `store_sql`, `close_sql` and `get_autocommit` still run, so
+  a pipeline ending in `close` still closes its stream. A cursor ends with
+  that `step_error`. A statement that hits `--statement-timeout` first keeps
+  that message.
 - `--max-value-bytes BYTES` (default `33554432`, env
   `SQLITE_SERVER_MAX_VALUE_BYTES`): the largest string or blob value a
   statement can store or compute. With the default, a value over 32 MiB fails
@@ -199,6 +203,11 @@ These protections apply only to the sqlite engine. With `--engine turso`:
 - The turso library spills sorts and `DISTINCT` to a `tursodb_temp_file` on
   disk and ignores `SQLITE_TMPDIR`, so `--engine-temp-dir` is applied to it
   through `TMPDIR`, which also redirects other temporary files of the process.
+- A write that fails inside a transaction keeps the write gate until the
+  transaction ends, so other writers wait until then; `--max-txn-age` bounds
+  how long a transaction left open across requests can hold it.
+- FTS5 is not available (the library has no `fts5` module), so the FTS5
+  checks above only matter on the sqlite engine.
 
 ## Usage metering and quotas
 
