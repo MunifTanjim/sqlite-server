@@ -5,6 +5,7 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -58,11 +59,31 @@ func blocked(format string, args ...any) error {
 	return &engine.Error{Code: "BLOCKED", Message: fmt.Sprintf(format, args...)}
 }
 
+// Result is what Check learns about a statement it allows.
+type Result struct {
+	// FTSCandidates are the tables, unqualified and unquoted, that the
+	// statement inserts into with a column of the table's own name: the form
+	// of an FTS5 command. Whether a candidate is an FTS5 table depends on the
+	// schema, which the caller must look up.
+	FTSCandidates []string
+	// NewTable is the name of the table a CREATE VIRTUAL TABLE creates, or
+	// the new name of an ALTER TABLE ... RENAME TO; "" otherwise. SQLite
+	// resolves a trigger body by name when the trigger fires, so a trigger
+	// stored while the name was free or a regular table can reach an FTS5
+	// table created or renamed later. The caller must check stored triggers.
+	NewTable string
+}
+
 // Check validates the text of a single statement.
-func Check(sql string, readOnly bool) error {
-	if err := scanAll(sql); err != nil {
-		return err
+func Check(sql string, readOnly bool) (Result, error) {
+	cands, err := scanAll(sql)
+	if err != nil {
+		return Result{}, err
 	}
+	return Result{FTSCandidates: cands, NewTable: newTableName(sql)}, checkStatement(sql, readOnly)
+}
+
+func checkStatement(sql string, readOnly bool) error {
 	l := &lexer{s: sql}
 	t, ok := statementStart(l)
 	if !ok {
@@ -155,19 +176,24 @@ func pragmaHead(l *lexer) (name string, nxt token, ok bool) {
 // without a full parser (BEGIN/END can be identifiers). For triggers, any
 // VACUUM/ATTACH/DETACH/PRAGMA word is rejected (none is legal in a trigger
 // body) and the text must end with "; END" plus an optional ';'.
-func scanAll(sql string) error {
+//
+// It also returns the FTS5 command candidates (see Result), found anywhere
+// in the text, including trigger bodies and WITH ... INSERT.
+func scanAll(sql string) ([]string, error) {
 	l := &lexer{s: sql}
 	var head []string
 	seenStmt, afterSemi := false, false
 	// last significant tokens, oldest first
 	var tail [3]token
+	var fts ftsMatcher
 	for t := l.next(); t.kind != tokEOF; t = l.next() {
+		fts.next(t)
 		prev := tail[2]
 		if prev.kind == tokWord && prev.text == "create" && t.kind == tokWord && (t.text == "temp" || t.text == "temporary") {
-			return blocked("TEMP objects are not allowed")
+			return nil, blocked("TEMP objects are not allowed")
 		}
 		if t.isPunct(".") && prev.isName() && strings.EqualFold(prev.text, "temp") {
-			return blocked("the temp schema is not allowed")
+			return nil, blocked("the temp schema is not allowed")
 		}
 		trigger := isTrigger(head)
 		if t.isPunct(";") {
@@ -176,7 +202,7 @@ func scanAll(sql string) error {
 			}
 		} else {
 			if afterSemi {
-				return blocked("multiple statements are not allowed")
+				return nil, blocked("multiple statements are not allowed")
 			}
 			seenStmt = true
 			if t.kind == tokWord && len(head) < 3 {
@@ -185,12 +211,12 @@ func scanAll(sql string) error {
 			if trigger && (t.kind == tokWord || t.kind == tokQuoted) {
 				switch strings.ToLower(t.text) {
 				case "vacuum", "attach", "detach", "pragma":
-					return blocked("%s is not allowed in a trigger", strings.ToUpper(t.text))
+					return nil, blocked("%s is not allowed in a trigger", strings.ToUpper(t.text))
 				}
 			}
 			if t.isName() && strings.HasPrefix(strings.ToLower(t.text), "pragma_") {
 				if !PragmaFuncAllowed(t.text[len("pragma_"):]) {
-					return blocked("pragma function %q is not allowed", t.text)
+					return nil, blocked("pragma function %q is not allowed", t.text)
 				}
 			}
 		}
@@ -201,10 +227,196 @@ func scanAll(sql string) error {
 		ok := (isEnd(tail[2]) && tail[1].isPunct(";")) ||
 			(tail[2].isPunct(";") && isEnd(tail[1]) && tail[0].isPunct(";"))
 		if !ok {
-			return blocked("multiple statements are not allowed")
+			return nil, blocked("multiple statements are not allowed")
 		}
 	}
-	return nil
+	return fts.cands, nil
+}
+
+// ftsMatcher finds INTO name [. name] [[AS] alias] ( column {, column} )
+// where a column equals the table name. FTS5 reads a non-NULL value in that
+// column as a command wherever the column is in the list. SQLite requires AS
+// before an INSERT alias; a bare alias is accepted too, except the words that
+// can follow the table name with a '('.
+type ftsMatcher struct {
+	state int
+	table string
+	found bool
+	cands []string
+}
+
+const (
+	ftsIdle = iota
+	ftsInto
+	ftsName
+	ftsDot
+	ftsQualified
+	ftsAs
+	ftsAlias
+	ftsColumn
+	ftsAfterColumn
+)
+
+func (m *ftsMatcher) next(t token) {
+	switch m.state {
+	case ftsInto:
+		if t.isName() {
+			m.table, m.state = t.text, ftsName
+			return
+		}
+	case ftsName, ftsQualified:
+		switch {
+		case t.isPunct(".") && m.state == ftsName:
+			m.state = ftsDot
+			return
+		case t.isPunct("("):
+			m.found, m.state = false, ftsColumn
+			return
+		case t.kind == tokWord && t.text == "as":
+			m.state = ftsAs
+			return
+		case t.kind == tokWord && (t.text == "values" || t.text == "select"):
+		case t.isName():
+			m.state = ftsAlias
+			return
+		}
+	case ftsDot:
+		if t.isName() {
+			m.table, m.state = t.text, ftsQualified
+			return
+		}
+	case ftsAs:
+		if t.isName() {
+			m.state = ftsAlias
+			return
+		}
+	case ftsAlias:
+		if t.isPunct("(") {
+			m.found, m.state = false, ftsColumn
+			return
+		}
+	case ftsColumn:
+		if t.isName() {
+			m.found = m.found || strings.EqualFold(t.text, m.table)
+			m.state = ftsAfterColumn
+			return
+		}
+	case ftsAfterColumn:
+		switch {
+		case t.isPunct(","):
+			m.state = ftsColumn
+			return
+		case t.isPunct(")"):
+			if m.found && !slices.Contains(m.cands, m.table) {
+				m.cands = append(m.cands, m.table)
+			}
+		}
+	}
+	m.state = ftsIdle
+	if t.kind == tokWord && t.text == "into" {
+		m.state = ftsInto
+	}
+}
+
+// IsFTS5Schema reports whether sql, the sql column of a sqlite_schema row,
+// creates a virtual table using the fts5 module, or creates a virtual table
+// whose module it cannot identify.
+func IsFTS5Schema(sql string) bool {
+	l := &lexer{s: sql}
+	for _, w := range []string{"create", "virtual", "table"} {
+		if t := l.next(); t.kind != tokWord || t.text != w {
+			return false
+		}
+	}
+	_, t, ok := vtabName(l)
+	if !ok || t.kind != tokWord || t.text != "using" {
+		return true
+	}
+	mod := l.next()
+	return !mod.isName() || strings.EqualFold(mod.text, "fts5")
+}
+
+// vtabName reads "[IF NOT EXISTS] [schema.]name" after CREATE VIRTUAL TABLE
+// and returns the name and the token after it.
+func vtabName(l *lexer) (name string, nxt token, ok bool) {
+	t := l.next()
+	if t.kind == tokWord && t.text == "if" {
+		for _, w := range []string{"not", "exists"} {
+			if t := l.next(); t.kind != tokWord || t.text != w {
+				return "", token{}, false
+			}
+		}
+		t = l.next()
+	}
+	if !t.isName() {
+		return "", token{}, false
+	}
+	name = t.text
+	if nxt = l.next(); nxt.isPunct(".") {
+		t = l.next()
+		if !t.isName() {
+			return "", token{}, false
+		}
+		name, nxt = t.text, l.next()
+	}
+	return name, nxt, true
+}
+
+// newTableName returns the table a statement brings into being under a name
+// that a stored trigger could already use: the name of CREATE VIRTUAL TABLE
+// and the new name of ALTER TABLE ... RENAME TO. It is "" for any other
+// statement.
+func newTableName(sql string) string {
+	l := &lexer{s: sql}
+	t, ok := statementStart(l)
+	if !ok || t.kind != tokWord {
+		return ""
+	}
+	word := func(w string) bool { t := l.next(); return t.kind == tokWord && t.text == w }
+	switch t.text {
+	case "create":
+		if !word("virtual") || !word("table") {
+			return ""
+		}
+		name, _, _ := vtabName(l)
+		return name
+	case "alter":
+		if !word("table") {
+			return ""
+		}
+		if t = l.next(); !t.isName() {
+			return ""
+		}
+		if t = l.next(); t.isPunct(".") {
+			if !l.next().isName() {
+				return ""
+			}
+			t = l.next()
+		}
+		if t.kind != tokWord || t.text != "rename" || !word("to") {
+			return ""
+		}
+		if t = l.next(); !t.isName() {
+			return ""
+		}
+		// ALTER TABLE t RENAME to TO x renames a column named to.
+		if n := l.next(); n.kind != tokEOF && !n.isPunct(";") {
+			return ""
+		}
+		return t.text
+	}
+	return ""
+}
+
+// FTSCandidates returns the FTS5 command candidates (see Result) of sql,
+// which need not pass Check: it is for stored trigger definitions.
+func FTSCandidates(sql string) []string {
+	l := &lexer{s: sql}
+	var m ftsMatcher
+	for t := l.next(); t.kind != tokEOF; t = l.next() {
+		m.next(t)
+	}
+	return m.cands
 }
 
 func isTrigger(head []string) bool {

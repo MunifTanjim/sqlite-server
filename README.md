@@ -62,6 +62,19 @@ With `--base-domain example.com`, databases are also addressed as `https://mydb.
   denies, as each client statement is prepared, `ATTACH`, `DETACH`, TEMP
   objects, `load_extension` and pragmas or `pragma_*` functions outside the
   policy's allowlist, so SQL the policy misreads still gets `BLOCKED`.
+- FTS5 maintenance commands (`INSERT INTO ft(ft) VALUES('rebuild')`,
+  `'merge'`, `'optimize'`, `'integrity-check'`, `'delete-all'`, `'rank'` and
+  the rest) are refused with `BLOCKED` "FTS5 commands are not allowed",
+  because one counted row can rewrite many pages. An insert whose column
+  list names the table itself is refused when the table is an FTS5 table or
+  does not exist yet, including inside a trigger body; on a regular table
+  with a column of its own name it runs normally. `CREATE VIRTUAL TABLE` and
+  `ALTER TABLE ... RENAME TO` are refused when a stored trigger inserts into
+  the new name in that form. Ordinary FTS5 inserts and `MATCH` queries work.
+- `total_changes()` includes changes made by earlier streams on the same
+  database; it does not cross databases.
+- `PRAGMA integrity_check` and `quick_check` page reads are not counted as
+  rows read.
 
 ## Engine and statement timeout
 

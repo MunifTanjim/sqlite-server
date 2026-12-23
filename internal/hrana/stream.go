@@ -327,7 +327,7 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 			// is not applied. The connection is still discarded on rejection,
 			// as a precaution.
 			s.noteChanges(stmt)
-			if err := policy.Check(stmt, s.opts.ReadOnly); err != nil {
+			if err := s.checkPolicy(ctx, stmt); err != nil {
 				s.changed = true
 				return engine.StmtControl{}, err
 			}
@@ -357,8 +357,8 @@ func (s *Stream) handle(ctx context.Context, req StreamRequest) (*StreamResponse
 		if herr != nil {
 			return nil, herr
 		}
-		if err := policy.Check(sql, s.opts.ReadOnly); err != nil {
-			return nil, toError(err)
+		if err := s.checkPolicy(ctx, sql); err != nil {
+			return nil, s.policyError(ctx, err)
 		}
 		// Preparing a flag pragma applies it.
 		s.noteChanges(sql)
@@ -442,6 +442,86 @@ func (s *Stream) quotaGate(ctx context.Context, sql string) (engine.StmtControl,
 	}, nil
 }
 
+const (
+	ftsLookupSQL  = "SELECT sql FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE"
+	triggerSQLSQL = "SELECT sql FROM sqlite_schema WHERE type = 'trigger'"
+)
+
+func errFTS5() error {
+	return &engine.Error{Code: "BLOCKED", Message: "FTS5 commands are not allowed"}
+}
+
+// checkPolicy applies policy.Check to sql, then refuses an FTS5 command: an
+// insert whose candidate table is an FTS5 table, or does not exist yet (a
+// trigger body may name a table created later). It also refuses creating or
+// renaming a table to a name that a stored trigger inserts into as an FTS5
+// command, since the trigger resolves the name when it fires. The schema
+// lookups run on the stream's connection, so they see the stream's own
+// uncommitted schema, and their rows are not recorded.
+func (s *Stream) checkPolicy(ctx context.Context, sql string) error {
+	res, err := policy.Check(sql, s.opts.ReadOnly)
+	if err != nil {
+		return err
+	}
+	for _, name := range res.FTSCandidates {
+		var found, fts bool
+		err := s.lookup(ctx, ftsLookupSQL, name, func(sql string) {
+			found, fts = true, fts || policy.IsFTS5Schema(sql)
+		})
+		if err != nil {
+			return err
+		}
+		if !found || fts {
+			return errFTS5()
+		}
+	}
+	if res.NewTable != "" {
+		var named bool
+		err := s.lookup(ctx, triggerSQLSQL, "", func(sql string) {
+			for _, c := range policy.FTSCandidates(sql) {
+				named = named || strings.EqualFold(c, res.NewTable)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		if named {
+			return errFTS5()
+		}
+	}
+	return nil
+}
+
+// lookup runs a schema query on the stream's connection and passes the text
+// of the first column of each row to row. arg binds ?1 when not "".
+func (s *Stream) lookup(ctx context.Context, sql, arg string, row func(string)) error {
+	st := engine.Stmt{SQL: sql, WantRows: true}
+	if arg != "" {
+		st.Args = []engine.Value{{Kind: engine.KindText, Text: arg}}
+	}
+	_, err := s.conn.Execute(ctx, st, schemaSink(row))
+	return err
+}
+
+// policyError converts an error from checkPolicy. A failed schema lookup may
+// be an interrupt at the request deadline.
+func (s *Stream) policyError(ctx context.Context, err error) *Error {
+	if herr := s.requestTimedOut(ctx); herr != nil && isInterrupt(err) {
+		return herr
+	}
+	return toError(err)
+}
+
+// schemaSink passes the text of the first column of each row to the function.
+type schemaSink func(string)
+
+func (schemaSink) Begin([]engine.Col) error { return nil }
+
+func (k schemaSink) Row(row []engine.Value) error {
+	k(row[0].Text)
+	return nil
+}
+
 // prepare resolves, converts and policy-checks a statement, then applies the
 // quota gate.
 func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
@@ -449,8 +529,8 @@ func (s *Stream) prepare(ctx context.Context, st Stmt) (engine.Stmt, *Error) {
 	if herr != nil {
 		return engine.Stmt{}, herr
 	}
-	if err := policy.Check(sql, s.opts.ReadOnly); err != nil {
-		return engine.Stmt{}, toError(err)
+	if err := s.checkPolicy(ctx, sql); err != nil {
+		return engine.Stmt{}, s.policyError(ctx, err)
 	}
 	es, err := StmtToEngine(st, sql)
 	if err != nil {

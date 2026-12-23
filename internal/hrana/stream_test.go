@@ -1325,3 +1325,205 @@ func TestPooledConnAccessFollowsStream(t *testing.T) {
 		t.Fatalf("engine connections opened = %d, want 1 (every stream reuses the pooled conn)", connects)
 	}
 }
+
+// wantFTS5Blocked checks that sql is refused as an FTS5 command on
+// every path that runs the policy.
+func wantFTS5Blocked(t *testing.T, s *Stream, sql string) {
+	t.Helper()
+	ctx := context.Background()
+	wantMsg := func(where string, e *Error) {
+		t.Helper()
+		if e == nil || e.Code != "BLOCKED" || e.Message != "FTS5 commands are not allowed" {
+			t.Fatalf("%s %q: %+v", where, sql, e)
+		}
+	}
+	wantMsg("execute", s.Handle(ctx, execReq(sql)).Error)
+	wantMsg("describe", s.Handle(ctx, StreamRequest{Type: "describe", SQL: &sql}).Error)
+	seq := "SELECT 1; " + sql
+	wantMsg("sequence", s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}).Error)
+	br := mustOK(t, s.Handle(ctx, batchReq(step(sql, nil)))).Result.(BatchResult)
+	wantMsg("batch", br.StepErrors[0])
+	var entries []CursorEntry
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step(sql, nil)}}, func(e CursorEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil || len(entries) != 1 || entries[0].Type != "step_error" {
+		t.Fatalf("cursor %q: %v %+v", sql, err, entries)
+	}
+	wantMsg("cursor", entries[0].Error)
+}
+
+func TestFTS5Works(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE VIRTUAL TABLE ft USING fts5(a, b)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO ft(a, b) VALUES('x', 'y')")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO ft VALUES('z', 'w')")))
+	r := mustOK(t, s.Handle(ctx, execReq("SELECT a FROM ft WHERE ft MATCH 'x'"))).Result.(*StmtResult)
+	if len(r.Rows) != 1 || r.Rows[0][0].Text != "x" {
+		t.Fatalf("MATCH rows = %+v", r.Rows)
+	}
+	for _, sql := range []string{
+		"INSERT INTO ft(ft) VALUES('optimize')",
+		"INSERT INTO ft(ft) VALUES('rebuild')",
+		"INSERT INTO ft(ft, rank) VALUES('rank', 'bm25(10.0)')",
+		"INSERT INTO ft(a, ft) VALUES('x', 'optimize')",
+		`INSERT INTO "FT"("ft") VALUES('merge')`,
+		"INSERT INTO main.ft(ft) VALUES('merge')",
+		"REPLACE INTO ft(ft) VALUES('rebuild')",
+		"WITH c AS (SELECT 1) INSERT INTO ft(ft) SELECT 'rebuild' FROM c",
+		"CREATE TRIGGER tr AFTER INSERT ON ft BEGIN INSERT INTO ft(ft) VALUES('rebuild'); END",
+	} {
+		wantFTS5Blocked(t, s, sql)
+	}
+
+	// Inside a transaction the lookup runs on the stream's connection and
+	// leaves the transaction open.
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO ft(a) VALUES('t')")))
+	wantFTS5Blocked(t, s, "INSERT INTO ft(ft) VALUES('optimize')")
+	if s.conn.IsAutocommit() {
+		t.Fatal("transaction ended")
+	}
+	mustOK(t, s.Handle(ctx, execReq("COMMIT")))
+	if got := count(t, s, "SELECT count(*) FROM ft"); got != "3" {
+		t.Fatalf("rows = %s, want 3", got)
+	}
+
+	// The check callback sees a table created earlier in the same sequence.
+	seq := "CREATE VIRTUAL TABLE f2 USING fts5(a); INSERT INTO f2(f2) VALUES('rebuild')"
+	wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}), "BLOCKED")
+	if got := count(t, s, "SELECT count(*) FROM sqlite_schema WHERE name = 'f2'"); got != "1" {
+		t.Fatal("first statement should have run")
+	}
+}
+
+func TestFTS5CandidateLookup(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE tag(tag)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('x')")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO TAG(Tag) VALUES('y')")))
+	seq := "CREATE TABLE t2(t2); INSERT INTO t2(t2) VALUES('x')"
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}))
+	if got := count(t, s, "SELECT count(*) FROM t2"); got != "1" {
+		t.Fatalf("t2 rows = %s", got)
+	}
+	wantFTS5Blocked(t, s, "CREATE TRIGGER tr AFTER INSERT ON tag BEGIN INSERT INTO nosuch(nosuch) VALUES('rebuild'); END")
+	wantFTS5Blocked(t, s, "INSERT INTO nosuch(nosuch) VALUES('rebuild')")
+	if got := count(t, s, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"); got != "0" {
+		t.Fatal("trigger created")
+	}
+}
+
+func TestFTS5LookupReadOnly(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{ReadOnly: true}, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, w.Handle(ctx, execReq("CREATE VIRTUAL TABLE ft USING fts5(a)")))
+	mustOK(t, w.Handle(ctx, execReq("CREATE TABLE tag(tag)")))
+	wantFTS5Blocked(t, r, "INSERT INTO ft(ft) VALUES('optimize')")
+	wantErrCode(t, r.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('x')")), "SQLITE_READONLY")
+	mustOK(t, r.Handle(ctx, execReq("BEGIN")))
+	wantFTS5Blocked(t, r, "INSERT INTO ft(ft) VALUES('optimize')")
+	mustOK(t, r.Handle(ctx, execReq("COMMIT")))
+}
+
+// A candidate that passes the lookup is charged the same rows as the same
+// insert without a column list, and the write gate is released after it.
+func TestFTS5LookupNotCharged(t *testing.T) {
+	m := &fakeMeter{}
+	s := newQuotaStreamOn(t, m, capi.ProfileSQLite)
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE tag(tag)")))
+	r0, w0 := m.counts()
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO tag VALUES('x')")))
+	r1, w1 := m.counts()
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('x')")))
+	r2, w2 := m.counts()
+	if r2-r1 != r1-r0 || w2-w1 != w1-w0 {
+		t.Fatalf("candidate insert charged read %d written %d, plain insert read %d written %d", r2-r1, w2-w1, r1-r0, w1-w0)
+	}
+	wantFTS5Blocked(t, s, "INSERT INTO nosuch(nosuch) VALUES('rebuild')")
+	if r3, w3 := m.counts(); r3 != r2 || w3 != w2 {
+		t.Fatalf("refused statements charged read %d written %d", r3-r2, w3-w2)
+	}
+}
+
+func TestFTS5LookupReleasesWriteGate(t *testing.T) {
+	r, w := newSharedStreams(t, StreamOptions{}, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, r.Handle(ctx, execReq("CREATE TABLE tag(tag)")))
+	mustOK(t, r.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('x')")))
+	wantFastInsert(t, w)
+	mustOK(t, r.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, r.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('y')")))
+	mustOK(t, r.Handle(ctx, execReq("ROLLBACK")))
+	wantFastInsert(t, w)
+}
+
+func TestFTS5LookupTurso(t *testing.T) {
+	s := newCapiStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE tag(tag)")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO tag(tag) VALUES('x')")))
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO TAG(tag) VALUES('y')")))
+	mustOK(t, s.Handle(ctx, execReq("COMMIT")))
+	seq := "CREATE TABLE t2(t2); INSERT INTO t2(t2) VALUES('x')"
+	mustOK(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}))
+	wantFTS5Blocked(t, s, "INSERT INTO nosuch(nosuch) VALUES('rebuild')")
+}
+
+// SQLite keeps a trigger when its target table is dropped and resolves the
+// body by name when it fires, so a trigger stored while ft was a regular
+// table must not reach an FTS5 table created or renamed to ft later.
+func TestFTS5TriggerRetarget(t *testing.T) {
+	ctx := context.Background()
+	setup := []string{
+		"CREATE TABLE base(a)",
+		"CREATE TABLE ft(ft)",
+		"CREATE TRIGGER tr AFTER INSERT ON base BEGIN INSERT INTO ft(ft) VALUES('optimize'); END",
+		"DROP TABLE ft",
+	}
+	t.Run("create", func(t *testing.T) {
+		s := newTestStream(t, StreamOptions{})
+		for _, sql := range setup {
+			mustOK(t, s.Handle(ctx, execReq(sql)))
+		}
+		wantFTS5Blocked(t, s, "CREATE VIRTUAL TABLE ft USING fts5(a)")
+		wantFTS5Blocked(t, s, `CREATE VIRTUAL TABLE IF NOT EXISTS main."FT" USING fts5(a)`)
+		seq := "CREATE TABLE other(a); CREATE VIRTUAL TABLE ft USING fts5(a)"
+		wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}), "BLOCKED")
+		if got := count(t, s, "SELECT count(*) FROM sqlite_schema WHERE name = 'ft'"); got != "0" {
+			t.Fatal("ft created")
+		}
+		mustOK(t, s.Handle(ctx, execReq("CREATE VIRTUAL TABLE other_ft USING fts5(a)")))
+		mustOK(t, s.Handle(ctx, execReq("DROP TRIGGER tr")))
+		mustOK(t, s.Handle(ctx, execReq("CREATE VIRTUAL TABLE ft USING fts5(a)")))
+	})
+	t.Run("rename", func(t *testing.T) {
+		s := newTestStream(t, StreamOptions{})
+		for _, sql := range setup {
+			mustOK(t, s.Handle(ctx, execReq(sql)))
+		}
+		mustOK(t, s.Handle(ctx, execReq("CREATE VIRTUAL TABLE x USING fts5(a)")))
+		wantFTS5Blocked(t, s, "ALTER TABLE x RENAME TO ft")
+		seq := "SELECT 1; ALTER TABLE x RENAME TO [Ft]"
+		wantErrCode(t, s.Handle(ctx, StreamRequest{Type: "sequence", SQL: &seq}), "BLOCKED")
+		mustOK(t, s.Handle(ctx, execReq("DROP TRIGGER tr")))
+		mustOK(t, s.Handle(ctx, execReq("ALTER TABLE x RENAME TO ft")))
+	})
+}
+
+func TestFTS5CandidateView(t *testing.T) {
+	s := newTestStream(t, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE log(a)")))
+	mustOK(t, s.Handle(ctx, execReq("CREATE VIEW v AS SELECT a AS v FROM log")))
+	mustOK(t, s.Handle(ctx, execReq("CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES(NEW.v); END")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO v(v) VALUES('x')")))
+	if got := count(t, s, "SELECT count(*) FROM log"); got != "1" {
+		t.Fatalf("log rows = %s", got)
+	}
+}

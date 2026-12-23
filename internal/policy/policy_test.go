@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
@@ -176,7 +177,7 @@ func TestCheck(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := Check(tc.sql, tc.readOnly)
+			_, err := Check(tc.sql, tc.readOnly)
 			if !tc.blocked {
 				if err != nil {
 					t.Fatalf("Check(%q, %v) = %v, want nil", tc.sql, tc.readOnly, err)
@@ -191,6 +192,115 @@ func TestCheck(t *testing.T) {
 				t.Fatalf("Check(%q) = %#v, want *engine.Error BLOCKED", tc.sql, err)
 			}
 		})
+	}
+}
+
+func TestCheckFTSCandidates(t *testing.T) {
+	trigger := "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO ft(ft) VALUES('rebuild'); END"
+	tests := []struct {
+		sql  string
+		want []string
+	}{
+		{"INSERT INTO ft(ft) VALUES('rebuild')", []string{"ft"}},
+		{"INSERT INTO ft(ft) VALUES('merge')", []string{"ft"}},
+		{"INSERT INTO ft(ft) VALUES('optimize')", []string{"ft"}},
+		{"INSERT INTO ft(ft) VALUES('integrity-check')", []string{"ft"}},
+		{"INSERT INTO ft(ft) VALUES('delete-all')", []string{"ft"}},
+		{"INSERT INTO ft(ft, rank) VALUES('rank', 'bm25(10.0)')", []string{"ft"}},
+		{`INSERT INTO "ft"("FT") VALUES('optimize')`, []string{"ft"}},
+		{"INSERT INTO [Ft](`fT`) VALUES('optimize')", []string{"Ft"}},
+		{"INSERT INTO main.ft(ft) VALUES('merge')", []string{"ft"}},
+		{"REPLACE INTO ft(ft) VALUES('rebuild')", []string{"ft"}},
+		{"INSERT OR IGNORE INTO ft(ft) VALUES('rebuild')", []string{"ft"}},
+		{"WITH c AS (SELECT 1) INSERT INTO ft(ft) SELECT 'rebuild' FROM c", []string{"ft"}},
+		{"INSERT INTO ft AS x(ft) VALUES('rebuild')", []string{"ft"}},
+		{"INSERT INTO main.ft AS x(ft) VALUES('rebuild')", []string{"ft"}},
+		{"INSERT INTO ft x(ft) VALUES('rebuild')", []string{"ft"}},
+		// FTS5 treats a non-NULL value in the table-named column as a
+		// command wherever that column is in the list.
+		{"INSERT INTO ft(rank, ft) VALUES('bm25(10.0)', 'rank')", []string{"ft"}},
+		{"INSERT INTO ft(a, ft) VALUES('x', 'optimize')", []string{"ft"}},
+		{"INSERT \vINTO \vft(ft) VALUES('rebuild')", []string{"ft"}},
+		{trigger, []string{"ft"}},
+		{"INSERT INTO ft(a, b) VALUES('x', 'y')", nil},
+		{"INSERT INTO ft VALUES('x', 'y')", nil},
+		{"INSERT INTO ft VALUES('ft', 'y')", nil},
+		{"INSERT INTO ft SELECT ft FROM g", nil},
+		{"INSERT INTO ft(a) SELECT ft FROM ft2", nil},
+		{"SELECT 'INSERT INTO ft(ft) VALUES(1)'", nil},
+		{"SELECT 1 -- INSERT INTO ft(ft) VALUES(1)", nil},
+	}
+	for _, tt := range tests {
+		res, err := Check(tt.sql, false)
+		if err != nil {
+			t.Errorf("Check(%q) = %v, want nil", tt.sql, err)
+			continue
+		}
+		if !slices.Equal(res.FTSCandidates, tt.want) {
+			t.Errorf("Check(%q).FTSCandidates = %q, want %q", tt.sql, res.FTSCandidates, tt.want)
+		}
+	}
+}
+
+func TestIsFTS5Schema(t *testing.T) {
+	tests := []struct {
+		sql  string
+		want bool
+	}{
+		{"CREATE VIRTUAL TABLE ft USING fts5(a, b)", true},
+		{`CREATE VIRTUAL TABLE "ft" USING FTS5(a)`, true},
+		{"CREATE VIRTUAL TABLE main.ft USING \"fts5\"(a)", true},
+		{"create virtual table ft using Fts5", true},
+		// SQLite stores the text after the name as written.
+		{"CREATE VIRTUAL TABLE ft /*c*/ USING [fts5] (a)", true},
+		{"CREATE VIRTUAL TABLE IF NOT EXISTS ft USING fts5(a)", true},
+		// A virtual table whose module cannot be identified counts as fts5.
+		{"CREATE VIRTUAL TABLE ft", true},
+		{"CREATE VIRTUAL TABLE ft USING (a)", true},
+		{"CREATE VIRTUAL TABLE ft(a)", true},
+		{"CREATE VIEW ft AS SELECT 1 AS ft", false},
+		{"CREATE VIRTUAL TABLE ft USING fts5vocab(ft, row)", false},
+		{"CREATE TABLE ft(ft)", false},
+		{"CREATE TABLE fts5(a)", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := IsFTS5Schema(tt.sql); got != tt.want {
+			t.Errorf("IsFTS5Schema(%q) = %v, want %v", tt.sql, got, tt.want)
+		}
+	}
+}
+
+func TestCheckNewTable(t *testing.T) {
+	tests := []struct{ sql, want string }{
+		{"CREATE VIRTUAL TABLE ft USING fts5(a)", "ft"},
+		{`create virtual table if not exists main."Ft" using fts5(a)`, "Ft"},
+		{"EXPLAIN CREATE VIRTUAL TABLE ft USING fts5(a)", "ft"},
+		{"ALTER TABLE x RENAME TO ft", "ft"},
+		{"ALTER TABLE main.x RENAME TO [ft];", "ft"},
+		{"ALTER TABLE x RENAME a TO ft", ""},
+		{"ALTER TABLE x RENAME COLUMN a TO ft", ""},
+		{"ALTER TABLE x RENAME to TO ft", ""},
+		{"ALTER TABLE x ADD COLUMN ft", ""},
+		{"CREATE TABLE ft(a)", ""},
+		{"SELECT 1", ""},
+	}
+	for _, tt := range tests {
+		res, err := Check(tt.sql, false)
+		if err != nil {
+			t.Errorf("Check(%q) = %v, want nil", tt.sql, err)
+			continue
+		}
+		if res.NewTable != tt.want {
+			t.Errorf("Check(%q).NewTable = %q, want %q", tt.sql, res.NewTable, tt.want)
+		}
+	}
+}
+
+func TestFTSCandidatesOfStoredTrigger(t *testing.T) {
+	sql := "CREATE TRIGGER tr AFTER INSERT ON base BEGIN INSERT INTO ft(ft) VALUES('optimize'); SELECT 1; INSERT INTO g(a) VALUES(1); END"
+	if got := FTSCandidates(sql); !slices.Equal(got, []string{"ft"}) {
+		t.Fatalf("FTSCandidates = %q, want [ft]", got)
 	}
 }
 
