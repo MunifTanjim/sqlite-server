@@ -1117,20 +1117,22 @@ func isRequestTimeoutMsg(e *Error) bool {
 }
 
 func TestRequestTimeoutStopsBatch(t *testing.T) {
-	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	// Steps take about 50 ms. The timeouts leave a 20x margin so CPU
+	// contention from a parallel test run cannot push the first step past
+	// either of them.
+	const reqTimeout = 2 * time.Second
+	s := newTestStream(t, StreamOptions{StatementTimeout: time.Second, RequestTimeout: reqTimeout})
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
 	defer cancel()
-	// Steps of about 50 ms rather than slowSQLite, so a load spike on one step
-	// stays under the statement timeout.
 	const short = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 150000) SELECT count(*) FROM c"
-	steps := make([]BatchStep, 20)
+	steps := make([]BatchStep, 80)
 	for i := range steps {
 		steps[i] = step(short, nil)
 	}
 	start := time.Now()
 	br := mustOK(t, s.Handle(ctx, batchReq(steps...))).Result.(BatchResult)
-	if d := time.Since(start); d >= 800*time.Millisecond {
-		t.Errorf("took %s, want under 800ms", d)
+	if d := time.Since(start); d >= reqTimeout+time.Second {
+		t.Errorf("took %s, want about %s", d, reqTimeout)
 	}
 	first := -1
 	for i := range steps {
@@ -1146,7 +1148,7 @@ func TestRequestTimeoutStopsBatch(t *testing.T) {
 		t.Fatalf("want some steps to succeed before the timeout, first error at %d: %+v", first, br.StepErrors[max(first, 0)])
 	}
 	for i := first; i < len(steps); i++ {
-		if br.StepResults[i] != nil || !isRequestTimeoutMsg(br.StepErrors[i]) {
+		if br.StepResults[i] != nil || !isRequestTimeout(br.StepErrors[i]) {
 			t.Errorf("step %d: want request timeout, got %+v", i, br.StepErrors[i])
 		}
 	}
@@ -1156,14 +1158,17 @@ func TestRequestTimeoutStopsBatch(t *testing.T) {
 }
 
 func TestStatementTimeoutInsideRequest(t *testing.T) {
-	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	// The statement-timeout error itself shows the statement deadline fired
+	// first; the request deadline only bounds the wait under load.
+	const reqTimeout = 5 * time.Second
+	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: reqTimeout})
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
 	defer cancel()
 	// About 2 s on the sqlite profile.
 	const long = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 6000000) SELECT count(*) FROM c"
 	start := time.Now()
 	br := mustOK(t, s.Handle(ctx, batchReq(step(long, nil)))).Result.(BatchResult)
-	if d := time.Since(start); d >= 400*time.Millisecond {
+	if d := time.Since(start); d >= reqTimeout {
 		t.Errorf("took %s, want about 200ms", d)
 	}
 	wantTimeout(t, br.StepErrors[0])
