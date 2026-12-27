@@ -186,7 +186,7 @@ func TestReleaseRejectsNewGlibc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lib := filepath.Join(root, "lib", "linux_"+runtime.GOARCH, "libsqlite_server_sqlite3.so")
+	lib := filepath.Join(root, "lib", "linux_amd64", "libsqlite_server_sqlite3.so")
 	if _, err := os.Stat(lib); err != nil {
 		if os.Getenv("REQUIRE_ENGINE_LIB") == "1" {
 			t.Fatalf("engine library missing: %v", err)

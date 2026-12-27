@@ -70,11 +70,13 @@ type Server struct {
 	// shutdownDeadline, set when Serve begins shutting down, is the deadline
 	// for the shutdown. The HTTP drain gets at most half of it; the final
 	// syncs and the usage flush share it. The backup-state flush, the final
-	// meta upload and the clean-stop saves have their own time limits, so
-	// shutdown can overrun it by up to flushStatesTimeout plus
-	// finalMetaBackupTimeout, plus about backup's cleanSaveTimeout for each
-	// batch of databases closed together (dbmanager closes closeConcurrency
-	// at a time). Unix nanoseconds; 0 until set.
+	// meta upload, the usage commit to the meta store (metering's
+	// commitTimeout, which ignores the deadline) and the clean-stop saves
+	// have their own time limits, so shutdown can overrun it by up to
+	// flushStatesTimeout plus finalMetaBackupTimeout plus the commit, plus
+	// about backup's cleanSaveTimeout for each batch of databases closed
+	// together (dbmanager closes closeConcurrency at a time). Unix
+	// nanoseconds; 0 until set.
 	shutdownDeadline atomic.Int64
 	// ready is true from when Serve starts serving until shutdown begins.
 	ready atomic.Bool
@@ -516,26 +518,36 @@ const (
 
 func (s *Server) instrumentClient(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, class: classOther}
+		defer s.observeRequest(sw, time.Now(), func() string { return sw.class })
 		next.ServeHTTP(sw, r)
-		s.metrics.ObserveRequest(sw.class, sw.code(), time.Since(start))
+		sw.returned = true
 	})
 }
 
-// instrumentAdmin counts every admin request except /metrics, which would
+// instrumentAdmin counts every admin request except GET /metrics, which would
 // otherwise dominate the admin class.
 func (s *Server) instrumentAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/metrics" {
+		if r.Method == http.MethodGet && r.URL.Path == "/metrics" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w}
+		defer s.observeRequest(sw, time.Now(), func() string { return classAdmin })
 		next.ServeHTTP(sw, r)
-		s.metrics.ObserveRequest(classAdmin, sw.code(), time.Since(start))
+		sw.returned = true
 	})
+}
+
+// observeRequest runs deferred, so a handler that panics is counted too: with
+// status 500 unless it had already written a status. The panic continues.
+func (s *Server) observeRequest(sw *statusWriter, start time.Time, class func() string) {
+	code := sw.code()
+	if !sw.returned && sw.status == 0 {
+		code = http.StatusInternalServerError
+	}
+	s.metrics.ObserveRequest(class(), code, time.Since(start))
 }
 
 func classOf(rest string) string {
@@ -549,10 +561,7 @@ func classOf(rest string) string {
 }
 
 func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
-	sw, ok := w.(*statusWriter)
-	if !ok {
-		sw = &statusWriter{ResponseWriter: w}
-	}
+	sw := w.(*statusWriter) // always wrapped by instrumentClient
 	switch r.URL.Path {
 	case "/healthz":
 		sw.class = classHealth
@@ -676,6 +685,8 @@ func isStreamPath(p string) bool {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	// returned is set when the wrapped handler returned without panicking.
+	returned bool
 	// class is the request class for the HTTP metrics, set by serveClient.
 	class string
 }
@@ -694,7 +705,12 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-func (w *statusWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+func (w *statusWriter) Flush() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 

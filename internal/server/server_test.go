@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,10 +396,11 @@ func TestReadyz(t *testing.T) {
 	checkPlain(t, f.get("GET", "/readyz"), 503, "not ready")
 	f.createDB("abc")
 	inFlight := make(chan struct{})
+	var once sync.Once
 	next := f.s.client.Handler
 	f.s.client.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/pipeline") {
-			close(inFlight)
+			once.Do(func() { close(inFlight) })
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -572,14 +574,13 @@ func TestCursorStreamsThroughMetrics(t *testing.T) {
 		t.Fatalf("first entry %q", line)
 	}
 	first := time.Since(start)
-	rest := make(chan struct{})
-	go func() { io.Copy(io.Discard, br); close(rest) }()
-	select {
-	case <-rest:
-		t.Fatalf("response finished right after the first entry (first entry after %v)", first)
-	case <-time.After(50 * time.Millisecond):
+	io.Copy(io.Discard, br)
+	total := time.Since(start)
+	// If the response were buffered, the first entry would arrive with the
+	// last one; streamed, it arrives well before the slow second statement ends.
+	if first*2 > total {
+		t.Fatalf("first entry after %v of %v: the response was not streamed", first, total)
 	}
-	<-rest
 }
 
 // series returns the value of the series named exactly s (with its labels,
@@ -811,5 +812,63 @@ func TestMetricsStayBoundedAfterChurn(t *testing.T) {
 	one := churn(0, 1)
 	if all := churn(1, 200); all != one {
 		t.Fatalf("%d sqlite_server_ lines after 200 databases, %d after 1", all, one)
+	}
+}
+
+func servePanicking(t *testing.T, h http.Handler, method, path string) (recovered any) {
+	t.Helper()
+	defer func() { recovered = recover() }()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, nil))
+	return nil
+}
+
+func TestPanickingRequestsAreCounted(t *testing.T) {
+	f := newFixture(t)
+	abort := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
+	partial := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+		panic("boom")
+	})
+	flushed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).Flush()
+		panic("boom")
+	})
+	for _, c := range []struct {
+		h    http.Handler
+		want any
+	}{
+		{f.s.instrumentClient(abort), http.ErrAbortHandler},
+		{f.s.instrumentClient(partial), "boom"},
+		{f.s.instrumentAdmin(abort), http.ErrAbortHandler},
+		{f.s.instrumentAdmin(partial), "boom"},
+		{f.s.instrumentClient(flushed), "boom"},
+	} {
+		if got := servePanicking(t, c.h, "GET", "/x"); got != c.want {
+			t.Fatalf("recovered %v, want %v", got, c.want)
+		}
+	}
+	body := f.scrape()
+	for _, want := range []string{
+		`sqlite_server_http_requests_total{class="other",code="500"} 1`,
+		`sqlite_server_http_requests_total{class="other",code="418"} 1`,
+		`sqlite_server_http_requests_total{class="other",code="200"} 1`,
+		`sqlite_server_http_requests_total{class="admin",code="500"} 1`,
+		`sqlite_server_http_requests_total{class="admin",code="418"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+func TestNonGetMetricsIsCountedAsAdmin(t *testing.T) {
+	f := newFixture(t)
+	rec := httptest.NewRecorder()
+	f.s.AdminHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/metrics", nil))
+	if rec.Code != 401 {
+		t.Fatalf("POST /metrics status %d, want 401", rec.Code)
+	}
+	if body := f.scrape(); !strings.Contains(body, `sqlite_server_http_requests_total{class="admin",code="401"} 1`) {
+		t.Fatalf("POST /metrics not counted:\n%s", body)
 	}
 }
