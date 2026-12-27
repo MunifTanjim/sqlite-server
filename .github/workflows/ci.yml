@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Dependencies
+        run: go mod download
+      - name: Check Format
+        run: test -z "$(git ls-files -z '*.go' | xargs -0 gofmt -l | tee /dev/stderr)"
+      - name: Vet
+        run: make lint
+      - name: Cache Engine Library
+        uses: actions/cache@v4
+        with:
+          path: lib/linux_amd64
+          key: engine-sqlite-check-${{ runner.os }}-${{ hashFiles('scripts/build-engine.sh', 'third_party/sqlite-row-counts/**') }}
+      - name: Build Engine Library
+        run: make engine
+      - name: Build
+        run: make build
+      - name: Test
+        run: REQUIRE_ENGINE_LIB=1 go test ./...
+      - name: Test With Race Detector
+        run: CGO_ENABLED=1 REQUIRE_ENGINE_LIB=1 go test -race ./...
+      - name: End-to-End Test
+        run: E2E_NODE=1 go test -tags e2e ./test/e2e/ -count=1
+
+  # Release builds run on Debian 12, the oldest supported host, so the engine
+  # library passes the glibc 2.36 check in scripts/release.sh.
+  release:
+    runs-on: ubuntu-24.04
+    container: golang:1.26-bookworm
+    steps:
+      - name: Install Tools
+        run: apt-get update && apt-get install -y --no-install-recommends binutils curl jq patch
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Trust Checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Cache Engine Library
+        uses: actions/cache@v4
+        with:
+          path: lib/linux_amd64
+          key: engine-sqlite-bookworm-${{ hashFiles('scripts/build-engine.sh', 'third_party/sqlite-row-counts/**') }}
+      - name: Build Engine Library
+        run: make engine
+      - name: Test Release Package
+        run: REQUIRE_ENGINE_LIB=1 go test -tags release ./test/release/ -count=1
+      - name: Smoke Test
+        run: make smoke
+
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Check Scripts
+        run: shellcheck scripts/*.sh deploy/linux/*.sh deploy/linux/test/*.sh
+      - name: Test Deployment Files
+        run: bash deploy/linux/test/deploy_test.sh
+
+  # Builds both engine libraries on every supported platform and runs the
+  # suite against the sqlite and turso profiles.
+  engine:
+    env:
+      TURSO_REF: v0.8.4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux_amd64
+          - os: ubuntu-24.04-arm
+            platform: linux_arm64
+          - os: macos-15
+            platform: darwin_arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build SQLite Engine
+        run: make engine
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Cache Turso Build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            .cache/turso-src
+          key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
+      - name: Build Turso Engine
+        run: ENGINE=turso make engine
+      - name: Install Litestream
+        if: matrix.platform == 'linux_amd64'
+        run: |
+          dir="$RUNNER_TEMP/litestream"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/litestream.tar.gz" \
+            https://github.com/benbjohnson/litestream/releases/download/v0.5.21/litestream-0.5.21-linux-x86_64.tar.gz
+          echo "c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6  $dir/litestream.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/litestream.tar.gz" -C "$dir" litestream
+          echo "LITESTREAM_BIN=$dir/litestream" >> "$GITHUB_ENV"
+      # Both libraries are built by now, so the capi tests run on the sqlite
+      # and turso profiles.
+      - name: Test
+        run: REQUIRE_ENGINE_LIB=1 REQUIRE_TURSO_LIB=1 go test ./...
+      - name: End-to-End Test
+        run: go test -tags e2e ./test/e2e/ -count=1
+      - name: Upload Engine Libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: lib/${{ matrix.platform }}/
+
+  convention:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint Pushed Commit Messages
+        if: github.event_name == 'push'
+        run: |
+          before="${{ github.event.before }}"
+          after="${{ github.event.after }}"
+          if git cat-file -e "$before^{commit}" 2>/dev/null && git merge-base --is-ancestor "$before" "$after"; then
+            pnpm exec commitlint --from "$before" --to "$after" --verbose
+          else
+            pnpm exec commitlint --last --verbose
+          fi
+      - name: Lint PR Commit Messages
+        if: github.event_name == 'pull_request'
+        run: pnpm exec commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }} --verbose
+
+  # Branch protection requires only this job.
+  ci:
+    needs: [check, release, deploy, engine, convention]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Job Results
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
