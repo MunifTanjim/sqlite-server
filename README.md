@@ -8,8 +8,15 @@ See `docs/superpowers/specs/2026-12-14-sqlite-server-design.md` for the design.
 
 ```sh
 make build
+mkdir -p data
+bin/sqlite-server token-key --key-file ./data/token-key.pem
 bin/sqlite-server serve --admin-token "$(openssl rand -hex 24)" --data-dir ./data
 ```
+
+`serve` refuses to start without the token signing key (`--key-file`, default
+`<data-dir>/token-key.pem`). Create it once with `token-key` and keep it in
+your secret manager: it is not generated on startup and not in the backups,
+and without it every client token must be reissued.
 
 Create a database and a token through the admin API (default `127.0.0.1:8081`):
 
@@ -427,13 +434,15 @@ sqlite-server recover --backup-url URL --data-dir DIR [--engine-lib PATH] [--del
 It refuses to run if `DIR/meta.db` exists. It downloads the meta database and reconciles it with the manifests: it adds
 databases that only have a manifest (created after the last meta upload), and
 for the others keeps whichever of the metadata row and the manifest is newer
-(limits and deleted state). It then restores the latest backup of every database that is live or was deleted within
-`--deleted-retention`. It prints the restored and skipped ids and exits 0, or
-exits 1 on error. Purged databases, databases deleted outside the window and
-databases without a backup are skipped. Start `serve` on the directory
-afterwards; each recovered database starts a new backup chain when first
-opened. Anything written after the last upload is lost, at most about one
-second per database and about one minute of meta changes.
+(limits and deleted state). It then restores the latest backup of every
+database that is live or was deleted within `--deleted-retention`. It prints
+the restored and skipped ids and exits 0, or exits 1 on error. Purged
+databases, databases deleted outside the window and databases without a backup
+are skipped. Start `serve` on the directory afterwards, with the same token
+signing key as before so existing tokens stay valid (the key is not in the
+backups); each recovered database starts a new backup chain when first opened.
+Anything written after the last upload is lost, at most about one second per
+database and about one minute of meta changes.
 
 ## Sizing open databases
 

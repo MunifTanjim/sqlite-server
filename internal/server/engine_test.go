@@ -22,12 +22,14 @@ const libc = "/usr/lib/x86_64-linux-gnu/libc.so.6"
 func engineCfg(t *testing.T, engine, lib string) config.Config {
 	t.Helper()
 	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "token-key.pem")
+	writeTestKey(t, keyFile)
 	return config.Config{
 		Listen:           "127.0.0.1:0",
 		AdminListen:      "127.0.0.1:0",
 		DataDir:          dir,
 		AdminToken:       strings.Repeat("a", 32),
-		KeyFile:          filepath.Join(dir, "token-key.pem"),
+		KeyFile:          keyFile,
 		IdleTimeout:      time.Minute,
 		StreamTimeout:    time.Minute,
 		ShutdownTimeout:  time.Second,

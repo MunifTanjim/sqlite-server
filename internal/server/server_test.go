@@ -3,10 +3,17 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -54,6 +61,7 @@ func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 	if mod != nil {
 		mod(&cfg)
 	}
+	writeTestKey(t, cfg.KeyFile)
 	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +72,119 @@ func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 		t.Fatal(err)
 	}
 	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+}
+
+// writeTestKey creates the signing key at path unless one exists: the server
+// refuses to start without it.
+func writeTestKey(t *testing.T, path string) {
+	t.Helper()
+	k, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.WritePrivateKey(path, k); err != nil && !errors.Is(err, fs.ErrExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestNewRequiresKeyFile(t *testing.T) {
+	for name, explicit := range map[string]bool{"default path": false, "explicit path": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg := engineCfg(t, "sqlite", enginetest.LibPath(t, "sqlite"))
+			path := filepath.Join(cfg.DataDir, "token-key.pem")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			cfg.KeyFile = ""
+			if explicit {
+				path = filepath.Join(t.TempDir(), "signing.pem")
+				cfg.KeyFile = path
+			}
+			s, err := New(cfg)
+			if err == nil {
+				s.closeResources()
+				t.Fatal("New succeeded without a key file")
+			}
+			for _, want := range []string{path, "sqlite-server token-key --key-file " + path} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("key file was created: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestNewRejectsUnreadableKeyFile(t *testing.T) {
+	cfg := engineCfg(t, "sqlite", enginetest.LibPath(t, "sqlite"))
+	if err := os.WriteFile(cfg.KeyFile, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg)
+	if err == nil {
+		s.closeResources()
+		t.Fatal("New accepted a malformed key file")
+	}
+	if !strings.Contains(err.Error(), cfg.KeyFile) {
+		t.Errorf("error %q does not name the key file", err)
+	}
+}
+
+func TestNewRejectsWrongKeyType(t *testing.T) {
+	cfg := engineCfg(t, "sqlite", enginetest.LibPath(t, "sqlite"))
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if err := os.WriteFile(cfg.KeyFile, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg)
+	if err == nil {
+		s.closeResources()
+		t.Fatal("New accepted a non-Ed25519 key")
+	}
+	if !strings.Contains(err.Error(), cfg.KeyFile) || !strings.Contains(err.Error(), "Ed25519") {
+		t.Errorf("error %q should name the file and Ed25519", err)
+	}
+}
+
+func TestNewMissingKeyCreatesNothing(t *testing.T) {
+	cfg := engineCfg(t, "sqlite", enginetest.LibPath(t, "sqlite"))
+	cfg.DataDir = filepath.Join(t.TempDir(), "fresh")
+	cfg.KeyFile = filepath.Join(cfg.DataDir, "token-key.pem")
+	if s, err := New(cfg); err == nil {
+		s.closeResources()
+		t.Fatal("New succeeded without a key file")
+	}
+	if _, err := os.Stat(cfg.DataDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("data dir was created: %v", err)
+	}
+}
+
+func TestNewUnreadableKeyHint(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	cfg := engineCfg(t, "sqlite", enginetest.LibPath(t, "sqlite"))
+	if err := os.Chmod(cfg.KeyFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg)
+	if err == nil {
+		s.closeResources()
+		t.Fatal("New read an unreadable key")
+	}
+	if !strings.Contains(err.Error(), "0640") || !strings.Contains(err.Error(), "sqlite-server") {
+		t.Errorf("error %q lacks the ownership hint", err)
+	}
 }
 
 func (f *fixture) createDB(id string) {

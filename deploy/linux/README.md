@@ -15,7 +15,7 @@ front for HTTPS. The files here do not depend on any cloud provider.
 ## Host requirements
 
 - Debian 12 or a recent Ubuntu, x86_64 or arm64 (the release must contain that architecture).
-- A data disk. Database files, the meta store and the token signing key live in `/var/lib/sqlite-server`.
+- A data disk. Database files and the meta store live in `/var/lib/sqlite-server`.
 - A temp disk of about 10 GiB for `/var/lib/sqlite-server-tmp`, sized from the largest sort or index build you expect. It keeps a large query from filling the data disk.
 - Ports 80 and 443 open to the internet (Caddy needs 80 for certificate issuance), and a DNS record for the domain pointing at the host.
 - Nothing else is exposed: the server listens on `127.0.0.1:8080` and the admin listener on `127.0.0.1:8081`.
@@ -29,6 +29,14 @@ sudo ./setup.sh --data-device /dev/DATA --tmp-device /dev/TMP --domain db.exampl
 ```
 
 `--data-device` and `--tmp-device` are optional. A device is formatted with ext4 only when `blkid` exits 2 with no output and no error and `wipefs -n` also finds no signature; any other result aborts. A device that already holds an ext4 filesystem is kept; any other filesystem, or a partition table (pass the partition or wipe the disk), aborts. Devices are mounted by UUID with `noatime,nofail,x-systemd.device-timeout=30s`: a missing disk does not drop the VM into emergency mode, and the unit's `RequiresMountsFor` keeps the server from starting on the root disk without it. Re-running with a device already mounted at its target skips it; mounted elsewhere aborts. Without them the directories are used as they are (already mounted, or on the root disk). `setup.sh` also creates the `sqlite-server` user, installs Caddy from its apt repository, and installs the unit, the Caddyfile and `/etc/sqlite-server/env` (from `env.example`, kept if it exists). It is safe to run again.
+
+Create the token signing key once, on a trusted machine, and store it in your secret manager:
+
+```sh
+sqlite-server token-key --key-file token-key.pem
+```
+
+The key is a secret you manage: the server never generates or backs it up, and refuses to start without it. Deliver it from the secret manager to `/etc/sqlite-server/token-key.pem` (mode 0640, owner `root`, group `sqlite-server`; `setup.sh` creates the directory and does not create the key). `SQLITE_SERVER_KEY_FILE` in `env.example` points there. If the key is lost, every client token must be reissued.
 
 Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`) and `SQLITE_SERVER_BACKUP_URL`. Then:
 
@@ -101,7 +109,7 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 
 If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL`, so the command below passes it from the env file. systemd loads the env file; do not `source` it in a shell.
 
-Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). Keep `token-key.pem` if it is intact, since it is not in the backups. See "Recovering a node" in the root README for what is restored.
+Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is restored.
 
 ```sh
 sudo systemctl stop sqlite-server
@@ -112,7 +120,7 @@ sudo systemd-run --wait --pty -p User=sqlite-server -p EnvironmentFile=/etc/sqli
 sudo systemctl start sqlite-server
 ```
 
-`/var/lib/sqlite-server/token-key.pem` is not in the backups. Copy it to a secret store at first deploy and restore it (owner `sqlite-server`, mode 0600) before starting the unit. Without it the server generates a new key and every client token must be reissued.
+The signing key is not in the backups. On the replacement host, deliver the same key file from your secret manager to `/etc/sqlite-server/token-key.pem` before starting the unit; existing tokens then stay valid. The server refuses to start without it, and if the key is lost every client token must be reissued.
 
 ## Tests
 

@@ -65,7 +65,10 @@ client="127.0.0.1:$client_port"
 admin="127.0.0.1:$admin_port"
 admin_token="smoke-admin-token-0123456789abcdef0123456789"
 
+"$bin" token-key --key-file "$work/token-key.pem" 2>"$work/token-key.out" || { cat "$work/token-key.out" >&2; fail "token-key failed"; }
+
 "$bin" serve \
+  --key-file "$work/token-key.pem" \
   --listen "$client" --admin-listen "$admin" \
   --data-dir "$work/data" --engine-temp-dir "$work/tmp" \
   --admin-token "$admin_token" --shutdown-timeout 30s \

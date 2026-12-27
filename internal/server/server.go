@@ -105,6 +105,10 @@ const trimInterval = 30 * time.Second
 
 func New(cfg config.Config) (*Server, error) {
 	cfg = withDefaults(cfg)
+	key, err := loadKey(cfg.KeyFile)
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "dbs")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("server: create %s: %w", d, err)
@@ -113,11 +117,6 @@ func New(cfg config.Config) (*Server, error) {
 	store, err := meta.Open(filepath.Join(cfg.DataDir, "meta.db"))
 	if err != nil {
 		return nil, fmt.Errorf("server: open meta store: %w", err)
-	}
-	key, err := loadOrCreateKey(cfg.KeyFile)
-	if err != nil {
-		store.Close()
-		return nil, err
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
@@ -454,6 +453,9 @@ func withDefaults(cfg config.Config) config.Config {
 	if cfg.BackupSnapshotInterval <= 0 {
 		cfg.BackupSnapshotInterval = config.DefaultBackupSnapshotInterval
 	}
+	if cfg.KeyFile == "" {
+		cfg.KeyFile = filepath.Join(cfg.DataDir, "token-key.pem")
+	}
 	if cfg.BackupRetention <= 0 {
 		cfg.BackupRetention = config.DefaultBackupRetention
 	}
@@ -463,26 +465,18 @@ func withDefaults(cfg config.Config) config.Config {
 	return cfg
 }
 
-func loadOrCreateKey(path string) (ed25519.PrivateKey, error) {
+// loadKey reads the token signing key. The deployer creates it with
+// `sqlite-server token-key`; the server never generates one.
+func loadKey(path string) (ed25519.PrivateKey, error) {
 	k, err := auth.LoadPrivateKey(path)
-	if err == nil {
-		return k, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("server: load key %s: %w", path, err)
-	}
-	k, err = auth.GenerateKey()
 	if err != nil {
-		return nil, fmt.Errorf("server: generate key: %w", err)
-	}
-	if err := auth.WritePrivateKey(path, k); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			if k, err = auth.LoadPrivateKey(path); err != nil {
-				return nil, fmt.Errorf("server: load key %s: %w", path, err)
-			}
-			return k, nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("server: token signing key %s not found: create one with `sqlite-server token-key --key-file %s` (the parent directory must exist)", path, path)
 		}
-		return nil, fmt.Errorf("server: write key %s: %w", path, err)
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, fmt.Errorf("server: token signing key %s is not readable by this user (expected mode 0640, owner root, group sqlite-server): %w", path, err)
+		}
+		return nil, fmt.Errorf("server: load token signing key %s: %w", path, err)
 	}
 	return k, nil
 }

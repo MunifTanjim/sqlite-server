@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
 
+	"github.com/MunifTanjim/sqlite-server/internal/auth"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/server"
@@ -54,12 +55,20 @@ func startServerWith(t *testing.T, mod func(*config.Config)) *env {
 	dir := t.TempDir()
 	engineName, engineLib := e2eEngine(t)
 	t.Logf("e2e engine: %s", engineName)
+	keyFile := filepath.Join(dir, "token-key.pem")
+	key, err := auth.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.WritePrivateKey(keyFile, key); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
 		AdminListen:      "127.0.0.1:0",
 		DataDir:          dir,
 		AdminToken:       adminToken,
-		KeyFile:          filepath.Join(dir, "token-key.pem"),
+		KeyFile:          keyFile,
 		IdleTimeout:      time.Minute,
 		StreamTimeout:    10 * time.Second,
 		ShutdownTimeout:  5 * time.Second,

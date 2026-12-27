@@ -192,7 +192,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.DataDir, "data-dir", c.DataDir, "data directory")
 	fs.StringVar(&c.BaseDomain, "base-domain", "", "base domain for <id>.<base-domain> addressing")
 	fs.StringVar(&c.AdminToken, "admin-token", "", "admin API token (at least 32 characters)")
-	fs.StringVar(&c.KeyFile, "key-file", "", "token signing key file (default <data-dir>/token-key.pem)")
+	fs.StringVar(&c.KeyFile, "key-file", "", "token signing key file, must exist; create with sqlite-server token-key (default <data-dir>/token-key.pem)")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", c.IdleTimeout, "idle time before a database is closed")
 	fs.IntVar(&c.MaxOpen, "max-open", c.MaxOpen, "maximum open databases")
 	fs.DurationVar(&c.StreamTimeout, "stream-timeout", c.StreamTimeout, "idle time before a stream expires")

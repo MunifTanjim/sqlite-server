@@ -34,3 +34,24 @@ func TestRecoverRejectsUnknownLogFormat(t *testing.T) {
 		t.Fatalf("err = %v, want a log-format error", err)
 	}
 }
+
+func TestTokenKeyDoesNotOverwrite(t *testing.T) {
+	path := t.TempDir() + "/token-key.pem"
+	if err := run([]string{"token-key", "--key-file", path}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"token-key", "--key-file", path}); err == nil {
+		t.Fatal("token-key overwrote an existing key")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("existing key changed")
+	}
+}
