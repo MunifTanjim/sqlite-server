@@ -489,7 +489,7 @@ library (`libturso_sqlite3`) is not included.
 
 Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) with a required scope: a package under `internal/` (for example `feat(backup): ...`) or one of `cli`, `deploy`, `deps`, `dev`, `e2e`, `readme`, `release` and `repo`. `.commitlintrc.js` has the list. Run `pnpm install` (Node 24) once to install the `commit-msg` hook that checks them.
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) with a required scope that names a feature, not a package: `admin`, `auth`, `backup`, `deploy`, `deps`, `dev`, `docs`, `engine`, `hrana`, `meta`, `metering`, `observability`, `release` or `server` (for example `fix(backup): ...`). Tests take the scope of the feature they test. `.commitlintrc.js` says what each scope covers. Run `pnpm install` (Node 24) once to install the `commit-msg` hook that checks them.
 
 CI (`.github/workflows/ci.yml`) runs format, vet, build, the tests with and without the race detector, the end-to-end tests, the release package and smoke test on Debian 12, the deployment tests, the engine builds on every platform, and the commit message check. Branch protection should require only its `ci` job.
 

@@ -1,27 +1,20 @@
-import { existsSync, readdirSync } from "node:fs";
-
-// Names of the directories in dir (relative to this file). A missing dir gives no names.
-function directories(dir) {
-  const url = new URL(`${dir}/`, import.meta.url);
-  if (!existsSync(url)) {
-    return [];
-  }
-  return readdirSync(url, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-    .map((entry) => entry.name);
-}
-
-// Scopes name a package (internal/<name>) or an area of the repo.
+// Scopes name a feature, not a package. Tests take the scope of the feature
+// they test.
 const scopes = [
-  ...directories("internal"), // internal/<name>
-  "cli", // cmd/sqlite-server
+  "admin", // operator API: databases, tokens, limits, restore, undelete, purge
+  "auth", // token signing, verification and the signing key
+  "backup", // replication, compaction, restore, node recovery, backup state
   "deploy", // deploy/linux
   "deps", // dependency updates
-  "dev", // development setup: commitlint, husky, CI, Makefile, scripts/build-engine.sh
-  "e2e", // test/e2e
-  "readme", // README.md
-  "release", // make release, scripts/release.sh, scripts/third-party-licenses.sh, test/release, licenses
-  "repo", // repository-wide changes that fit no other scope
+  "dev", // tooling, CI, Makefile, test harnesses
+  "docs", // README and other documentation
+  "engine", // running SQL: engine adapter and profiles, SQL policy, engine limits, memory trimming, the SQLite patch and its build
+  "hrana", // client protocol: streams, batches, cursors, batons, request limits
+  "meta", // metadata store
+  "metering", // usage counting, quotas, sinks
+  "observability", // logs, metrics, version
+  "release", // make release, license notices, smoke test
+  "server", // server lifecycle: database manager and pooling, config and CLI, shutdown, health, tenant limits
 ].toSorted();
 
 export default {
