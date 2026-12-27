@@ -7,3 +7,6 @@ test/e2e/node/node_modules
 /lib/
 /.cache/
 /dist/
+
+# Node / pnpm
+node_modules/
