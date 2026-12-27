@@ -363,6 +363,9 @@ func newEngine(cfg config.Config) (engine.Engine, error) {
 		return nil, fmt.Errorf("server: load engine library %w (build it with %q)", err, hint)
 	}
 	slog.Info("engine library loaded", "profile", string(p), "path", cfg.EngineLib)
+	if p == capi.ProfileTurso {
+		slog.Warn("the turso engine profile is incomplete and not supported for production")
+	}
 	if cfg.EngineHeapLimit > 0 {
 		if p == capi.ProfileTurso {
 			slog.Warn("--engine-heap-limit is ignored with --engine turso")

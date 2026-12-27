@@ -157,6 +157,8 @@ and checks that the library links only system libraries. It needs `cc`,
 
 - `--engine sqlite|turso` (default `sqlite`, env `SQLITE_SERVER_ENGINE`).
   Both engines interrupt statements and count rows read and written.
+  The `turso` profile is incomplete and not supported for production: it
+  lacks backups and several protections (see "Engine profile differences").
   `turso` loads upstream Turso's `libturso_sqlite3` instead; build it with
   `ENGINE=turso make engine` (needs Rust; `TURSO_REF`, default `v0.8.4`, picks
   the tag).
@@ -248,7 +250,7 @@ and checks that the library links only system libraries. It needs `cc`,
 
 ## Engine profile differences
 
-These protections apply only to the sqlite engine. With `--engine turso`:
+The turso profile is incomplete. These protections apply only to the sqlite engine. With `--engine turso`:
 
 - There is no value or SQL length limit: `--max-value-bytes` is ignored and
   SQL text is not capped at `--max-request-bytes` by the engine.
@@ -487,11 +489,11 @@ library (`libturso_sqlite3`) is not included.
 
 ## Development
 
-Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the Turso engine, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`.
+Tests need the engine library: run `make engine` first (`make test` and `make e2e` do it for you). It needs a C compiler, `make`, `patch`, `curl`, `tar` and `readelf` (Linux) or `otool` (macOS). `make build` copies the library next to `bin/sqlite-server`. `REQUIRE_ENGINE_LIB=1` makes a missing sqlite library fail tests instead of skipping them. To also test the incomplete Turso profile, run `ENGINE=turso make engine` (needs Rust) and set `REQUIRE_TURSO_LIB=1`; CI does not build or test it.
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) with a required scope that names a feature, not a package: `admin`, `auth`, `backup`, `deploy`, `deps`, `dev`, `docs`, `engine`, `hrana`, `meta`, `metering`, `observability`, `release` or `server` (for example `fix(backup): ...`). Tests take the scope of the feature they test. `.commitlintrc.js` says what each scope covers. Run `pnpm install` (Node 24) once to install the `commit-msg` hook that checks them.
 
-CI (`.github/workflows/ci.yml`) runs format, vet, build, the tests with and without the race detector, the end-to-end tests, the release package and smoke test on Debian 12, the deployment tests, the engine builds on every platform, and the commit message check. Branch protection should require only its `ci` job.
+CI (`.github/workflows/ci.yml`) runs format, vet, build, the tests with and without the race detector, the end-to-end tests, the release package and smoke test on Debian 12, the deployment tests, the sqlite engine build on every platform, and the commit message check. Branch protection should require only its `ci` job.
 
 ## End-to-end tests
 

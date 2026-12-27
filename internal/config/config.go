@@ -212,7 +212,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.Int64Var(&c.MaxStoredSQLBytes, "max-stored-sql-bytes", c.MaxStoredSQLBytes, "maximum total size of store_sql statements of all streams")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", c.ReadTimeout, "time limit for reading a client request")
 	fs.DurationVar(&c.HTTPIdleTimeout, "http-idle-timeout", c.HTTPIdleTimeout, "idle keep-alive time for client connections")
-	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite" or "turso"`)
+	fs.StringVar(&c.Engine, "engine", c.Engine, `database engine: "sqlite", or "turso" (incomplete)`)
 	fs.StringVar(&c.EngineLib, "engine-lib", c.EngineLib, "path of the engine library (default lib/<os>_<arch>/ for the engine)")
 	fs.DurationVar(&c.StatementTimeout, "statement-timeout", c.StatementTimeout, "time limit for one statement")
 	fs.DurationVar(&c.RequestTimeout, "request-timeout", c.RequestTimeout, "time limit for all statements of one pipeline or cursor request")

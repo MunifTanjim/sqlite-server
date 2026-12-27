@@ -79,11 +79,9 @@ jobs:
       - name: Test Deployment Files
         run: bash deploy/linux/test/deploy_test.sh
 
-  # Builds both engine libraries on every supported platform and runs the
-  # suite against the sqlite and turso profiles.
+  # Builds the sqlite engine library on every supported platform and runs
+  # the suite against it. The turso profile is incomplete and not built here.
   engine:
-    env:
-      TURSO_REF: v0.8.4
     strategy:
       fail-fast: false
       matrix:
@@ -104,21 +102,6 @@ jobs:
           go-version-file: go.mod
       - name: Build SQLite Engine
         run: make engine
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Cache Turso Build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.rustup
-            .cache/turso-src
-          key: engine-${{ matrix.platform }}-${{ env.TURSO_REF }}
-      - name: Build Turso Engine
-        run: ENGINE=turso make engine
       - name: Install Litestream
         if: matrix.platform == 'linux_amd64'
         run: |
@@ -129,13 +112,11 @@ jobs:
           echo "c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6  $dir/litestream.tar.gz" | sha256sum -c -
           tar -xzf "$dir/litestream.tar.gz" -C "$dir" litestream
           echo "LITESTREAM_BIN=$dir/litestream" >> "$GITHUB_ENV"
-      # Both libraries are built by now, so the capi tests run on the sqlite
-      # and turso profiles.
       - name: Test
-        run: REQUIRE_ENGINE_LIB=1 REQUIRE_TURSO_LIB=1 go test ./...
+        run: REQUIRE_ENGINE_LIB=1 go test ./...
       - name: End-to-End Test
         run: go test -tags e2e ./test/e2e/ -count=1
-      - name: Upload Engine Libraries
+      - name: Upload Engine Library
         uses: actions/upload-artifact@v4
         with:
           name: engine-${{ matrix.platform }}
