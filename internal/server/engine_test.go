@@ -105,8 +105,11 @@ func TestEngineLibMissingTurso(t *testing.T) {
 		s.closeResources()
 		t.Fatal("want error")
 	}
-	if want := `server: load engine library ` + p; !strings.Contains(err.Error(), want) {
-		t.Errorf("err = %v, want it to contain %q", err, want)
+	// The loader's message differs by OS (macOS wraps the path in dlopen(...)).
+	for _, want := range []string{`server: load engine library `, p} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
 	}
 	if want := `(build it with "ENGINE=turso make engine")`; !strings.Contains(err.Error(), want) {
 		t.Errorf("err = %v, want it to contain %q", err, want)

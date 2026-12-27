@@ -541,7 +541,7 @@ func TestRequestTimeoutKeepsClose(t *testing.T) {
 	f := newHFix(t, timeoutOpts, 30*time.Millisecond)
 	reqs := make([]string, 0, 11)
 	for range 10 {
-		reqs = append(reqs, exec(slowSQLite))
+		reqs = append(reqs, exec(endlessSQL))
 	}
 	reqs = append(reqs, `{"type":"close"}`)
 	start := time.Now()
@@ -585,7 +585,7 @@ func TestRequestTimeoutStopsCursor(t *testing.T) {
 	f := newHFix(t, timeoutOpts, 30*time.Millisecond)
 	steps := make([]string, 10)
 	for i := range steps {
-		b, _ := json.Marshal(slowSQLite)
+		b, _ := json.Marshal(endlessSQL)
 		steps[i] = `{"stmt":{"sql":` + string(b) + `}}`
 	}
 	rec := f.do("POST", "/v3/cursor", `{"baton":null,"batch":{"steps":[`+strings.Join(steps, ",")+`]}}`)
@@ -624,7 +624,7 @@ func TestRequestTimeoutInTransactionKeepsBaton(t *testing.T) {
 	}
 	reqs := make([]string, 10)
 	for i := range reqs {
-		reqs[i] = exec(slowSQLite)
+		reqs[i] = exec(endlessSQL)
 	}
 	rec := f.do("POST", "/v3/pipeline", pipeBody(*r.Baton, reqs...))
 	if !strings.Contains(rec.Body.String(), "request timed out after 500ms") {

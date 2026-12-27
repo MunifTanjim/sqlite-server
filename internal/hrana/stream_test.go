@@ -1107,8 +1107,9 @@ func TestCloseUnknownSQLID(t *testing.T) {
 	wantErrCode(t, storeSQL(s, 10, "SELECT 1"), "PROTOCOL_ERROR")
 }
 
-// slowSQLite takes about 100 ms on the sqlite profile.
-const slowSQLite = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 300000) SELECT count(*) FROM c"
+// endlessSQL runs until it is interrupted, so tests that need a timeout to
+// fire do not depend on how fast the machine runs SQL.
+const endlessSQL = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
 
 const requestTimeoutMsg = "request timed out after 500ms"
 
@@ -1117,38 +1118,31 @@ func isRequestTimeoutMsg(e *Error) bool {
 }
 
 func TestRequestTimeoutStopsBatch(t *testing.T) {
-	// Steps take about 50 ms. The timeouts leave a 20x margin so CPU
-	// contention from a parallel test run cannot push the first step past
-	// either of them.
-	const reqTimeout = 2 * time.Second
-	s := newTestStream(t, StreamOptions{StatementTimeout: time.Second, RequestTimeout: reqTimeout})
-	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+	// The statement timeout is longer than the request timeout, so the
+	// endless step can only be stopped by the request deadline.
+	s := newTestStream(t, StreamOptions{StatementTimeout: time.Second, RequestTimeout: 500 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	const short = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 150000) SELECT count(*) FROM c"
-	steps := make([]BatchStep, 80)
-	for i := range steps {
-		steps[i] = step(short, nil)
+	const quick = 3
+	steps := make([]BatchStep, 0, quick+4)
+	for range quick {
+		steps = append(steps, step("SELECT 1", nil))
+	}
+	for range 4 {
+		steps = append(steps, step(endlessSQL, nil))
 	}
 	start := time.Now()
 	br := mustOK(t, s.Handle(ctx, batchReq(steps...))).Result.(BatchResult)
-	if d := time.Since(start); d >= reqTimeout+time.Second {
-		t.Errorf("took %s, want about %s", d, reqTimeout)
+	if d := time.Since(start); d >= 800*time.Millisecond {
+		t.Errorf("took %s, want about 500ms", d)
 	}
-	first := -1
-	for i := range steps {
-		if br.StepErrors[i] != nil {
-			first = i
-			break
-		}
-		if br.StepResults[i] == nil {
-			t.Fatalf("step %d: no result and no error", i)
+	for i := range quick {
+		if br.StepResults[i] == nil || br.StepErrors[i] != nil {
+			t.Errorf("step %d: want a result, got %+v", i, br.StepErrors[i])
 		}
 	}
-	if first < 1 {
-		t.Fatalf("want some steps to succeed before the timeout, first error at %d: %+v", first, br.StepErrors[max(first, 0)])
-	}
-	for i := first; i < len(steps); i++ {
-		if br.StepResults[i] != nil || !isRequestTimeout(br.StepErrors[i]) {
+	for i := quick; i < len(steps); i++ {
+		if br.StepResults[i] != nil || !isRequestTimeoutMsg(br.StepErrors[i]) {
 			t.Errorf("step %d: want request timeout, got %+v", i, br.StepErrors[i])
 		}
 	}
@@ -1164,10 +1158,8 @@ func TestStatementTimeoutInsideRequest(t *testing.T) {
 	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: reqTimeout})
 	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
 	defer cancel()
-	// About 2 s on the sqlite profile.
-	const long = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 6000000) SELECT count(*) FROM c"
 	start := time.Now()
-	br := mustOK(t, s.Handle(ctx, batchReq(step(long, nil)))).Result.(BatchResult)
+	br := mustOK(t, s.Handle(ctx, batchReq(step(endlessSQL, nil)))).Result.(BatchResult)
 	if d := time.Since(start); d >= reqTimeout {
 		t.Errorf("took %s, want about 200ms", d)
 	}
@@ -1229,10 +1221,11 @@ func TestRequestTimeoutAllowsRollback(t *testing.T) {
 	s := newTestStream(t, StreamOptions{StatementTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	const short = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 150000) SELECT count(*) FROM c"
+	// Each endless step ends at the 200 ms statement timeout until the 500 ms
+	// request deadline passes; the steps after it get the request timeout.
 	steps := []BatchStep{step("BEGIN", nil)}
-	for range 20 {
-		steps = append(steps, step(short, nil))
+	for range 5 {
+		steps = append(steps, step(endlessSQL, nil))
 	}
 	n := uint32(len(steps))
 	steps = append(steps,
