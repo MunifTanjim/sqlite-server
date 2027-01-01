@@ -40,7 +40,9 @@ func TestCreatedDatabaseFirstOpenContinuesChain(t *testing.T) {
 		t.Fatal("create left no local file")
 	}
 	tok := a.adminToken("nw")
-	a.mustWrite("nw", tok, "CREATE TABLE t (v)", "INSERT INTO t VALUES (1)")
+	// One transaction, so one sync ships it whatever the timing: a sync
+	// between two autocommit statements would ship them as TXIDs 2 and 3.
+	a.mustWrite("nw", tok, "BEGIN", "CREATE TABLE t (v)", "INSERT INTO t VALUES (1)", "COMMIT")
 	a.waitSynced("nw")
 	want := []string{backup.LTXKey("nw", 0, 2, 2), snap}
 	if got := a.ltxKeys("nw"); !reflect.DeepEqual(got, want) {

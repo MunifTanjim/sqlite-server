@@ -1383,6 +1383,9 @@ func (h *harness) recordPuts(id string) (urgent func() []bool) {
 func TestCloseSavesAreUrgent(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
 	db := h.open("a")
+	// The runner's first sync comes from its own goroutine; let it happen
+	// before recording, so its routine save is not taken for one by Close.
+	h.waitFirstSync("a")
 	c := h.conn(db)
 	exec(t, c, "CREATE TABLE t (v TEXT)")
 	h.sync("a")

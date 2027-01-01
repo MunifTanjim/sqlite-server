@@ -533,7 +533,9 @@ func TestLiftedFenceShipsAtOnce(t *testing.T) {
 // node confirms nothing: the database stays fenced, nothing is written
 // under its prefix, and a legacy database gets no record.
 func TestOwnerCheckNeedsVerifiedMarker(t *testing.T) {
-	defer SetOwnerRecheckInterval(10 * time.Millisecond)()
+	// Registered before the fixture so the restore runs after the fixture's
+	// cleanup has stopped the background recheck that reads the interval.
+	t.Cleanup(SetOwnerRecheckInterval(10 * time.Millisecond))
 	f := newFixture(t, func(o *Options) { o.NodeID = testNode })
 	if err := os.MkdirAll(f.dataDir, 0o700); err != nil {
 		t.Fatal(err)
