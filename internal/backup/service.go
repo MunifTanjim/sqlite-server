@@ -91,11 +91,14 @@ type Service struct {
 	maintWG     sync.WaitGroup
 
 	// Node marker; see node.go. markerMu serializes checks and guards
-	// markerOwned and markerStarted.
+	// markerOwned, markerStarted and markerWrong.
 	markerMu      sync.Mutex
 	markerOK      atomic.Bool
 	markerOwned   bool
 	markerStarted bool
+	// markerWrong is the ErrWrongBucket a check found; every later check
+	// returns it without reading the bucket.
+	markerWrong error
 	// instance and startedAt are what this process writes to the marker.
 	instance  string
 	startedAt time.Time

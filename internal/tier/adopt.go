@@ -64,6 +64,9 @@ func (t *Tierer) Adopt(ctx context.Context, id string, force bool, nodeUsage Nod
 	if t.o.NodeID == "" {
 		return 0, errors.New("tier: adopt needs a node id")
 	}
+	if !t.o.Backups.NodeMarkerVerified() {
+		return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, errMarkerUnverified)
+	}
 	if !meta.ValidID(id) {
 		return 0, meta.ErrInvalidID
 	}

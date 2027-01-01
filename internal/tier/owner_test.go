@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -524,5 +525,76 @@ func TestLiftedFenceShipsAtOnce(t *testing.T) {
 			t.Fatal("not shipped within 1.5 s of the fence lifting")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Until the node marker is verified in this process (its check is pending,
+// or found another deployment's marker), a present owner.json naming this
+// node confirms nothing: the database stays fenced, nothing is written
+// under its prefix, and a legacy database gets no record.
+func TestOwnerCheckNeedsVerifiedMarker(t *testing.T) {
+	defer SetOwnerRecheckInterval(10 * time.Millisecond)()
+	f := newFixture(t, func(o *Options) { o.NodeID = testNode })
+	if err := os.MkdirAll(f.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.owned("a", 1)
+	f.create("legacy")
+	f.putNodeMarker()
+	f.restartFence("a")
+	f.restartFence("legacy")
+	var puts atomic.Int32
+	hook := func(key string) {
+		if strings.HasPrefix(key, "dbs/") {
+			puts.Add(1)
+		}
+	}
+	f.store.putHook.Store(&hook)
+	t.Cleanup(func() { f.store.putHook.Store(nil) })
+	for _, id := range []string{"a", "legacy"} {
+		if err := f.tier.CheckOwner(f.ctx, id); !errors.Is(err, ErrOwnerUnchecked) {
+			t.Fatalf("%s: check %v, want ErrOwnerUnchecked", id, err)
+		}
+		if !f.backups.Fenced(id) {
+			t.Fatalf("%s: fence lifted without a verified marker", id)
+		}
+	}
+	h := f.acquire("a")
+	f.exec(h, "INSERT INTO t (v) VALUES ('x')")
+	h.Release()
+	f.closeDB("a")
+	if n := puts.Load(); n != 0 {
+		t.Fatalf("%d writes under dbs/ without a verified marker", n)
+	}
+	if _, _, err := backup.ReadOwner(f.ctx, f.store, "legacy"); !errors.Is(err, backup.ErrNotExist) {
+		t.Fatalf("legacy record created: %v", err)
+	}
+	if _, err := f.tier.Release(f.ctx, "a", nil); !errors.Is(err, ErrOwnerUnavailable) {
+		t.Fatalf("release: %v, want ErrOwnerUnavailable", err)
+	}
+	if err := f.backups.StartNodeMarker(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.store.putHook.Store(nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for f.backups.Fenced("a") {
+		if time.Now().After(deadline) {
+			t.Fatal("fence not lifted once the marker is verified")
+		}
+		time.Sleep(10 * time.Millisecond)
+		_ = f.tier.CheckOwner(f.ctx, "a")
+	}
+}
+
+// putNodeMarker stores this node's marker in the bucket, as an earlier
+// start left it.
+func (f *fixture) putNodeMarker() {
+	f.t.Helper()
+	b, err := json.Marshal(backup.NodeMarker{Node: testNode, Instance: "earlier", StartedAt: time.Now().Add(-48 * time.Hour)})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.store.Store.PutIfNotExist(f.ctx, backup.NodeMarkerKey(testNode), bytes.NewReader(b)); err != nil {
+		f.t.Fatal(err)
 	}
 }

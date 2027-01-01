@@ -311,6 +311,9 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 	if err := tr.CleanLeftovers(context.Background()); err != nil {
 		slog.Error("server: clean offload and restore leftovers", "err", err)
 	}
+	// Tombstones for a gone ownership record whose record names this node
+	// again, as after a start against the wrong bucket, are put back.
+	tr.StartHealing()
 
 	meter := metering.New(store, sink, metering.Options{FlushInterval: cfg.UsageFlushInterval})
 	s = &Server{

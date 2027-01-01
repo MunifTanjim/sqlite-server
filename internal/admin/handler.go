@@ -226,6 +226,11 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	created := h.d.Now().UTC()
 	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: created, UpdatedAt: created, MaxSizeBytes: max}
 	if h.d.Backups != nil {
+		if !h.d.Backups.NodeMarkerVerified() {
+			// The bucket may not be this node's: nothing is written to it.
+			httperr.Unavailable(w, 5, "the bucket's node marker is not verified yet; retry")
+			return
+		}
 		// The ownership record is created first: creating it if absent is
 		// what makes the id unique across the nodes sharing the bucket.
 		if !h.createOwner(w, r, id) {

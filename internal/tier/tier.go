@@ -117,6 +117,8 @@ type Tierer struct {
 	ownerFailures map[string]time.Time
 	rechecks      map[string]bool
 	closed        bool
+	// healDone is closed when the goroutine StartHealing started ends.
+	healDone chan struct{}
 
 	// ctx is the context of every cold start; Close cancels it and waits
 	// for wg.
@@ -581,7 +583,8 @@ func localDBDirs(dataDir string) (map[string]bool, error) {
 // marking the row and removing them, and the temporary files of crashed
 // restores in every database directory. It never deletes the files of an
 // active row, nor those of a tombstone whose ownership record was gone
-// (meta.Database.OwnerAbsent): those stay for an operator.
+// (meta.Database.OwnerAbsent): those stay for an operator, or for
+// HealTombstones.
 func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 	dbs, err := t.o.Store.ListAllDatabases(ctx)
 	if err != nil {
@@ -605,7 +608,7 @@ func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 			continue
 		}
 		if d.State == meta.StateReleased && d.OwnerAbsent {
-			slog.Warn("tier: kept the local files of a database whose ownership record was gone; remove them by hand once checked", "db", d.ID, "dir", dir)
+			slog.Warn("tier: kept the local files of a database whose ownership record was gone; the database is restored if its record names this node again, otherwise remove them by hand once checked", "db", d.ID, "dir", dir)
 			continue
 		}
 		if err := backup.RemoveDir(dir); err != nil {

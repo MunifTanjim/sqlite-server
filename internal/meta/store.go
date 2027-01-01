@@ -61,6 +61,9 @@ type Database struct {
 	// OwnerAbsent is set, with OwnedElsewhere, on a tombstone whose
 	// ownership record (and manifest) was gone; its local files are kept.
 	OwnerAbsent bool
+	// TombstoneOfRelease is set by MarkTombstone on a tombstone made of a
+	// row that was already released: see RestoreAbsentTombstone.
+	TombstoneOfRelease bool
 	// PurgeStartedAt is set by MarkPurging before a purge deletes the
 	// backup, and stays until the row is purged; nil otherwise.
 	PurgeStartedAt *time.Time
@@ -204,7 +207,7 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	return tx.Commit()
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum, owned_elsewhere, purge_started_at, owner_absent`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum, owned_elsewhere, purge_started_at, owner_absent, tombstone_of_release`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
@@ -212,7 +215,7 @@ func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var deleted, sampled, purged, lastUsed, offTXID, offSum, purging sql.NullInt64
 	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
 		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged, &updated,
-		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum, &d.OwnedElsewhere, &purging, &d.OwnerAbsent); err != nil {
+		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum, &d.OwnedElsewhere, &purging, &d.OwnerAbsent, &d.TombstoneOfRelease); err != nil {
 		return Database{}, err
 	}
 	if offTXID.Valid && offSum.Valid {
@@ -485,7 +488,7 @@ func (s *Store) MarkReleased(ctx context.Context, id string, p *OffloadPoint, ge
 	}
 	txid, sum := pointArgs(p)
 	res, err := tx.ExecContext(ctx,
-		`UPDATE databases SET state = 'released', offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0, owner_absent = 0
+		`UPDATE databases SET state = 'released', offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0, owner_absent = 0, tombstone_of_release = 0
 		WHERE id = ? AND state IN ('active', 'offloaded') AND deleted_at IS NULL AND purged_at IS NULL`,
 		txid, sum, id)
 	if err := requireAffected(res, err); err != nil {
@@ -502,13 +505,52 @@ func (s *Store) MarkReleased(ctx context.Context, id string, p *OffloadPoint, ge
 // ownership record names another node, so this node never writes that record.
 // ownerAbsent records instead that the ownership record is gone although the
 // database was created with one; the row is then marked owned elsewhere too,
-// and its local files are kept. It returns ErrNotFound for an unknown id.
+// and its local files are kept. A row that was released already is marked
+// TombstoneOfRelease. It returns ErrNotFound for an unknown id.
 func (s *Store) MarkTombstone(ctx context.Context, id string, ownedElsewhere, ownerAbsent bool) error {
 	defer s.dbs.remove(id)
 	res, err := s.w.ExecContext(ctx,
-		`UPDATE databases SET state = 'released', offload_txid = NULL, offload_checksum = NULL, owned_elsewhere = ?, owner_absent = ? WHERE id = ?`,
+		`UPDATE databases SET tombstone_of_release = (state = 'released'), state = 'released', offload_txid = NULL, offload_checksum = NULL,
+		owned_elsewhere = ?, owner_absent = ? WHERE id = ?`,
 		ownedElsewhere || ownerAbsent, ownerAbsent, id)
 	return requireAffected(res, err)
+}
+
+// RestoreAbsentTombstone puts the tombstone for a gone record id (see
+// MarkTombstone), at owner generation gen, back once its ownership record
+// names this node again at gen: to state active or offloaded for a
+// tombstone of an owned row, with its manifest flagged pending, or to
+// released for a TombstoneOfRelease, so a retried release finishes it. It
+// records p (nil clears it) as the offload or release point and clears the
+// owned elsewhere, owner absent and tombstone of release flags. It returns
+// ErrNotFound when id is unknown, purged, not such a tombstone, at another
+// generation, or when state does not fit the tombstone.
+func (s *Store) RestoreAbsentTombstone(ctx context.Context, id string, gen int64, state string, p *OffloadPoint) error {
+	switch state {
+	case StateActive, StateOffloaded, StateReleased:
+	default:
+		return fmt.Errorf("meta: invalid state %q for a restored tombstone", state)
+	}
+	defer s.dbs.remove(id)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	txid, sum := pointArgs(p)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE databases SET state = ?, offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0, owner_absent = 0, tombstone_of_release = 0
+		WHERE id = ? AND state = 'released' AND owner_absent = 1 AND purged_at IS NULL AND owner_generation = ?
+		AND tombstone_of_release = ?`, state, txid, sum, id, gen, state == StateReleased)
+	if err := requireAffected(res, err); err != nil {
+		return err
+	}
+	if state != StateReleased {
+		if err := markManifestPending(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RemoveDatabase deletes the row of database id with its tokens and usage
@@ -624,7 +666,7 @@ func (s *Store) Adopt(ctx context.Context, d Database, toks []Token, usage []Usa
 			storage_bytes = 0, storage_sampled_at = NULL, purged_at = NULL, updated_at = excluded.updated_at,
 			state = 'offloaded', last_used_at = NULL, owner_generation = excluded.owner_generation,
 			offload_txid = excluded.offload_txid, offload_checksum = excluded.offload_checksum, owned_elsewhere = 0,
-			purge_started_at = NULL, owner_absent = 0`,
+			purge_started_at = NULL, owner_absent = 0, tombstone_of_release = 0`,
 		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota,
 		ms(d.UpdatedAt), d.OwnerGeneration, txid, sum); err != nil {
 		return err

@@ -70,6 +70,9 @@ func (t *Tierer) Release(ctx context.Context, id string, flush func(context.Cont
 	if t.o.NodeID == "" {
 		return 0, errors.New("tier: release needs a node id")
 	}
+	if !t.o.Backups.NodeMarkerVerified() {
+		return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, errMarkerUnverified)
+	}
 	d, err := t.o.Store.GetDatabase(ctx, id)
 	if err != nil {
 		return 0, err
@@ -367,7 +370,8 @@ func (t *Tierer) ownedElsewhere(ctx context.Context, o backup.Owner, found bool,
 // owned elsewhere, so later releases never write the record. The local
 // files are removed, except for a gone record: an absence can still be
 // wrong (a bucket that lost objects, an operator's mistake), and the files
-// may hold writes no backup has, so they stay on disk for an operator.
+// may hold writes no backup has, so they stay on disk for an operator, and
+// HealTombstones puts the row back if the record names this node again.
 func (t *Tierer) tombstone(ctx context.Context, d meta.Database, how elsewhere, ret error) error {
 	t.o.Backups.Fence(d.ID)
 	// Under the id lock, so a fence decision of the ownership check cannot

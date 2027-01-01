@@ -422,20 +422,46 @@ or over a network file system.
 
 On its first start with backups on, the server creates
 `nodes/<node-id>/node.json` in the bucket, create-only: `{"node", "instance",
-"started_at"}`. It shows that the bucket is the one this node writes to. On
-every start the server checks it:
+"started_at", "bucket"}`. It shows that the bucket is the one this node writes
+to. `bucket` is a random id set when the marker is created and kept by every
+later rewrite; the data directory records the id it last checked in
+`<data-dir>/node-bucket`. On every start the server checks it:
 
 - **The marker is missing and the meta database holds a database created
-  with an ownership record** (generation 1 or more, in any state): the server
+  with an ownership record** (generation 1 or more, in any state), **or the
+  data directory has a `node-bucket`** (it verified a marker before): the server
   refuses to start with `bucket does not contain this node's marker: wrong
   bucket, region or credentials?`, and changes nothing. A mistyped bucket, a
   wrong S3 region, or credentials that cannot see the bucket would otherwise
   make every `owner.json` look absent. Check `--backup-url` and the
   credentials. If you moved the node to a new bucket on purpose, copy the
   whole old bucket into it first (`dbs/` and `nodes/`), marker included.
-- The marker is missing and no database has an ownership record (a new node,
-  or the first start of a node whose databases are all from before ownership
-  records): the server creates it.
+- **The data directory has a `node-bucket` and the marker's `bucket` is
+  another id, or missing**: the
+  server refuses to start with `bucket's node marker belongs to another
+  deployment: wrong bucket or reused node id?`, and changes nothing (the
+  marker is not rewritten). The bucket is not the one this data directory
+  has written to, or another deployment uses the same `--node-id` in it (say
+  staging and production both run `node-1`, and production is pointed at
+  staging's bucket). Without this check every `owner.json` would look absent
+  and every database would become a tombstone. Check `--backup-url`, the
+  credentials and `--node-id`; node ids must be unique per bucket. To point a
+  data directory at another bucket on purpose, copy the old bucket into it
+  as above; only if you mean to use a bucket whose marker was written by
+  another data directory, delete `<data-dir>/node-bucket` before the start.
+  A `node-bucket` that is missing (a new data directory) is written from the
+  marker, and a marker without `bucket` gets one at that start; a data
+  directory never replaces the id it recorded. If `node-bucket` cannot be
+  written, the check fails and is retried as when the bucket is unreachable
+  (below).
+  A bucket copied for another deployment (to seed staging from production,
+  say) must not include `nodes/`, or that deployment must use other node
+  ids: the copied marker carries the bucket id, and the check cannot tell the
+  copy from the original. Only a move of a node to a new bucket keeps
+  `nodes/`.
+- The marker is missing, no database has an ownership record and there is
+  no `node-bucket` (a new node, or the first start of a node whose databases
+  are all from before ownership records): the server creates it.
 - The marker exists: the server rewrites `instance` (a random id per process
   start) and `started_at` with a version-matched write, and records the
   instance in `<data-dir>/node-instance`. If the stored instance is not the
@@ -446,8 +472,13 @@ every start the server checks it:
   give each node its own id.
 - The marker cannot be read (the bucket is unreachable): the server starts,
   logs a warning and checks again about every 2 seconds. Until a check
-  passes, a missing `owner.json` is never taken to mean that a database is
-  gone (see [Ownership check](#ownership-check)).
+  passes, no ownership check passes: every database stays fenced (it opens
+  for reads, writes pause after `--max-unsynced`), nothing of it is written
+  to the bucket, creates, releases and adopts answer `503`, and a missing `owner.json` is never taken to mean that a database is
+  gone (see [Ownership check](#ownership-check)). A later check that finds
+  another deployment's marker (above) logs an error and stops checking: the
+  server keeps running in that state until it is restarted on the right
+  bucket.
 
 `recover` keeps the old node's marker as it is (the replacement rewrites
 `instance` on its first start) and refuses to run when the bucket has no
@@ -721,7 +752,10 @@ up the new database` and removes the local file, the row, any stored files and
 the manifest and, last, the record, so the id can be created again. If the
 record itself cannot be written (for example, the bucket is down), nothing has
 been created and the create returns `503` `could not create the ownership
-record; retry` with `Retry-After`; retry it. Databases
+record; retry` with `Retry-After`; retry it. Until the node marker is
+verified in this process (see [Node marker](#node-marker)), the create writes
+nothing and returns `503` `the bucket's node marker is not verified yet;
+retry` with `Retry-After`. Databases
 created before ownership records existed have no record until their first open
 (see [Ownership check](#ownership-check)).
 
@@ -745,9 +779,16 @@ start, a restore, a purge or a manifest write) reads its `owner.json` once:
   database's `manifest.json` is missing too, as a purge by the node that
   owned it leaves them: the database becomes a released tombstone and
   requests get `421`, but its local directory `dbs/<id>/` is kept for an
-  operator, at every later start too. Check what happened, then remove the
-  directory by hand. If any of those conditions does not hold, the record
-  counts as unreadable (below).
+  operator, at every later start too. If a later start finds `owner.json`
+  naming this node again at the same generation, still owned (the node had
+  been pointed at the wrong bucket and is back on the right one), the
+  database is put back as it was: active with its local files, or offloaded
+  (at the offload point of its `manifest.json`) if it had none, and the
+  ownership check runs again before anything of it is uploaded. A database
+  whose release had already marked it released here is put back as
+  released, never local: retry the release to finish it. Otherwise check what happened, then remove the directory by hand.
+  If any of those conditions does not hold, the record counts as unreadable
+  (below).
 - It is missing and the database is from before ownership records: it is
   created, owned by this node at generation 1.
 - It is missing and the database's purge had started: the purge deleted

@@ -123,6 +123,12 @@ func (t *Tierer) verifyOwner(ctx context.Context, d meta.Database, held bool) er
 	if !t.checkDue(d.ID) {
 		return fmt.Errorf("%w: last check failed less than %s ago", ErrOwnerUnchecked, ownerRecheckInterval)
 	}
+	if !t.o.Backups.NodeMarkerVerified() {
+		// The bucket may not be this node's: a record in it confirms
+		// nothing, and none is created in it.
+		t.checkFailed(d.ID)
+		return fmt.Errorf("%w: %w", ErrOwnerUnchecked, errMarkerUnverified)
+	}
 	v, gen, err := t.ownerVerdict(ctx, d)
 	if err != nil {
 		t.checkFailed(d.ID)
@@ -156,11 +162,16 @@ func (t *Tierer) verifyOwner(ctx context.Context, d meta.Database, held bool) er
 }
 
 // liftFence lifts the fence of id after its ownership record named this
-// node at generation gen. The row is read again under the id lock Release
+// node at generation gen, and only once the node marker is verified in this
+// process. The row is read again under the id lock Release
 // holds when it marks a row released (see backup.Service.UnfenceIf): a row
 // released, tombstoned or adopted at another generation since the record
 // was read keeps its fence.
 func (t *Tierer) liftFence(ctx context.Context, id string, gen int64) error {
+	if !t.o.Backups.NodeMarkerVerified() {
+		t.checkFailed(id)
+		return fmt.Errorf("%w: %w", ErrOwnerUnchecked, errMarkerUnverified)
+	}
 	var released bool
 	lifted, err := t.o.Backups.UnfenceIf(context.WithoutCancel(ctx), id, func() (bool, error) {
 		d, err := t.o.Store.GetDatabaseIncludingDeleted(context.WithoutCancel(ctx), id)

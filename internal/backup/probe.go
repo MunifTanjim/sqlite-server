@@ -15,7 +15,8 @@ var probeInterval = 2 * time.Second
 const probeTimeout = 5 * time.Second
 
 // probeLoop runs until Close. Every probeInterval it retries the node
-// marker check while StartNodeMarker's check has not passed, and, while any
+// marker check while StartNodeMarker's check has not passed (unless a check
+// found ErrWrongBucket), and, while any
 // replicator's last sync failed, reads the node marker: once the bucket
 // answers, it kicks every failing replicator, as Unfence does, so writes
 // refused during an outage resume within about probeInterval of the bucket
@@ -40,6 +41,9 @@ func (s *Service) probeLoop() {
 			switch {
 			case err == nil:
 				slog.Info("backup: node marker checked", "node", s.o.NodeID)
+			case errors.Is(err, ErrWrongBucket):
+				// markerPending is false from now on: no more checks.
+				slog.Error("backup: absent ownership records are never acted on; fix --backup-url or --node-id and restart the server", "error", err)
 			case errors.Is(err, ErrNoNodeMarker):
 				if !missingLogged {
 					missingLogged = true

@@ -452,8 +452,12 @@ func TestReleaseOwnerWriteLandedWithError(t *testing.T) {
 	f := newFixture(t, func(o *Options) { o.NodeID = testNode })
 	f.owned("a", 2)
 	// The tierer writes owner records through the backup service's Store.
-	svc := backup.NewService(backup.Options{Store: landingStore{f.store}, Meta: f.meta, Engine: f.eng, DataDir: f.dataDir})
+	svc := backup.NewService(backup.Options{Store: landingStore{f.store}, Meta: f.meta, Engine: f.eng, DataDir: f.dataDir, NodeID: testNode})
 	t.Cleanup(func() { svc.Close() })
+	f.putNodeMarker()
+	if err := svc.StartNodeMarker(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	f.tier.o.Backups = svc
 	txid, err := f.tier.Release(f.ctx, "a", nil)
 	if err != nil || txid == 0 {

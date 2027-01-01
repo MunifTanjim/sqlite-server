@@ -95,9 +95,16 @@ const schemaV12 = `
 ALTER TABLE databases ADD COLUMN owner_absent INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaV13 adds tombstone_of_release, set with owner_absent on a tombstone
+// made of a row this node had already marked released: such a row never
+// becomes local again, even if its ownership record returns.
+const schemaV13 = `
+ALTER TABLE databases ADD COLUMN tombstone_of_release INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

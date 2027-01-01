@@ -1,7 +1,9 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -231,5 +233,303 @@ func TestNodeMarkerCheckedInBackground(t *testing.T) {
 	waitFor(t, "background marker check", svc.NodeMarkerVerified)
 	if m := readMarker(t, h.store); m.Instance != svc.instance {
 		t.Fatalf("marker %+v not rewritten", m)
+	}
+}
+
+// putMarker stores m as node n1's marker, replacing any.
+func putMarker(t *testing.T, st Store, m NodeMarker) []byte {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Put(context.Background(), NodeMarkerKey(m.Node), bytes.NewReader(b)); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func rawMarker(t *testing.T, st Store) []byte {
+	t.Helper()
+	rc, err := st.Get(context.Background(), NodeMarkerKey("n1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestNodeMarkerRecordsBucketID(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	first := markerService(t, h.store, h.meta, h.dataDir)
+	if err := first.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m := readMarker(t, h.store)
+	if m.Bucket == "" {
+		t.Fatalf("marker %+v has no bucket id", m)
+	}
+	if got := first.bucketID(t); got != m.Bucket {
+		t.Fatalf("recorded bucket %q, want %q", got, m.Bucket)
+	}
+	first.Close()
+	// A rewrite keeps the bucket id.
+	second := markerService(t, h.store, h.meta, h.dataDir)
+	if err := second.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m2 := readMarker(t, h.store); m2.Bucket != m.Bucket || m2.Instance != second.instance {
+		t.Fatalf("marker %+v after rewrite, want bucket %s", m2, m.Bucket)
+	}
+}
+
+// A marker from another deployment that reuses the node id: the data
+// directory recorded another bucket id. The start is refused and changes
+// nothing.
+func TestNodeMarkerWrongBucketRefusesStart(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	first := markerService(t, h.store, h.meta, h.dataDir)
+	if err := first.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ours := first.bucketID(t)
+	first.Close()
+	if err := h.meta.CreateDatabase(ctx, meta.Database{ID: "a", CreatedAt: time.Now(), OwnerGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	before := putMarker(t, h.store, NodeMarker{Node: "n1", Bucket: "other-deployment", Instance: "staging-host", StartedAt: time.Now().Add(-time.Hour)})
+	rowBefore, err := h.meta.GetDatabase(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	err = svc.StartNodeMarker(ctx)
+	if !errors.Is(err, ErrWrongBucket) {
+		t.Fatalf("start: %v, want ErrWrongBucket", err)
+	}
+	if !strings.Contains(err.Error(), "another deployment") {
+		t.Fatalf("error %q does not say what is wrong", err)
+	}
+	if svc.NodeMarkerVerified() {
+		t.Fatal("verified on another deployment's marker")
+	}
+	if after := rawMarker(t, h.store); !bytes.Equal(after, before) {
+		t.Fatalf("marker rewritten:\n%s\nwas\n%s", after, before)
+	}
+	if got := svc.bucketID(t); got != ours {
+		t.Fatalf("recorded bucket %q, want %q", got, ours)
+	}
+	if d, err := h.meta.GetDatabase(ctx, "a"); err != nil || d.State != rowBefore.State || d.OwnedElsewhere || d.OwnerAbsent || d.OwnerGeneration != rowBefore.OwnerGeneration {
+		t.Fatalf("row %+v (%v), was %+v", d, err, rowBefore)
+	}
+}
+
+// A marker that cannot be read at startup and then turns out to be another
+// deployment's is never accepted by the background check, nor rewritten.
+func TestNodeMarkerWrongBucketNotRetriedInBackground(t *testing.T) {
+	setVar(t, &probeInterval, 20*time.Millisecond)
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	first := markerService(t, h.store, h.meta, h.dataDir)
+	if err := first.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	before := putMarker(t, h.store, NodeMarker{Node: "n1", Bucket: "other-deployment", Instance: "staging-host", StartedAt: time.Now()})
+	st := &getFailStore{Store: h.store}
+	st.fail.Store(true)
+	logs := captureLogs(t)
+	svc := markerService(t, st, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatalf("start with an unreadable marker: %v", err)
+	}
+	st.fail.Store(false)
+	waitFor(t, "wrong bucket logged", func() bool { return strings.Contains(logs.String(), "another deployment") })
+	time.Sleep(100 * time.Millisecond)
+	if svc.NodeMarkerVerified() {
+		t.Fatal("background check accepted another deployment's marker")
+	}
+	if after := rawMarker(t, h.store); !bytes.Equal(after, before) {
+		t.Fatalf("marker rewritten:\n%s\nwas\n%s", after, before)
+	}
+	if n := strings.Count(logs.String(), "another deployment"); n != 1 {
+		t.Fatalf("wrong bucket logged %d times, want once:\n%s", n, logs.String())
+	}
+}
+
+// A marker written before bucket ids, and a data directory without one:
+// accepted, and both get the id.
+func TestNodeMarkerLegacyWithoutBucketID(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	if err := h.meta.CreateDatabase(ctx, meta.Database{ID: "a", CreatedAt: time.Now(), OwnerGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	putNodeMarker(t, h.store, "n1")
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.NodeMarkerVerified() {
+		t.Fatal("not verified")
+	}
+	m := readMarker(t, h.store)
+	if m.Bucket == "" || svc.bucketID(t) != m.Bucket {
+		t.Fatalf("marker %+v, recorded %q", m, svc.bucketID(t))
+	}
+	svc.Close()
+	again := markerService(t, h.store, h.meta, h.dataDir)
+	if err := again.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m2 := readMarker(t, h.store); m2.Bucket != m.Bucket || again.bucketID(t) != m.Bucket {
+		t.Fatalf("marker %+v, recorded %q, want %s", m2, again.bucketID(t), m.Bucket)
+	}
+}
+
+// A data directory that recorded no bucket id (fresh, or from before bucket
+// ids) accepts the marker's and records it.
+func TestNodeMarkerRecordsExistingBucketID(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	if err := h.meta.CreateDatabase(ctx, meta.Database{ID: "a", CreatedAt: time.Now(), OwnerGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	putMarker(t, h.store, NodeMarker{Node: "n1", Bucket: "bucket-b", Instance: "old-host", StartedAt: time.Now().Add(-48 * time.Hour)})
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m := readMarker(t, h.store); m.Bucket != "bucket-b" || m.Instance != svc.instance {
+		t.Fatalf("marker %+v", m)
+	}
+	if got := svc.bucketID(t); got != "bucket-b" {
+		t.Fatalf("recorded bucket %q", got)
+	}
+}
+
+// bucketID returns the bucket id the data directory of s recorded.
+func (s *Service) bucketID(t *testing.T) string {
+	t.Helper()
+	id, err := s.recordedBucket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A marker without a bucket id, as one rewritten by a binary from before
+// bucket ids, while the data directory recorded one: refused, nothing
+// written.
+func TestNodeMarkerWithoutBucketIDRefusedWhenRecorded(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	first := markerService(t, h.store, h.meta, h.dataDir)
+	if err := first.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ours := first.bucketID(t)
+	first.Close()
+	before := putMarker(t, h.store, NodeMarker{Node: "n1", Instance: "staging-host", StartedAt: time.Now()})
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); !errors.Is(err, ErrWrongBucket) {
+		t.Fatalf("start: %v, want ErrWrongBucket", err)
+	}
+	if svc.NodeMarkerVerified() || !svc.NodeMarkerRefused() {
+		t.Fatalf("verified %v, refused %v", svc.NodeMarkerVerified(), svc.NodeMarkerRefused())
+	}
+	if after := rawMarker(t, h.store); !bytes.Equal(after, before) {
+		t.Fatalf("marker rewritten:\n%s\nwas\n%s", after, before)
+	}
+	if got := svc.bucketID(t); got != ours {
+		t.Fatalf("recorded bucket %q, want %q", got, ours)
+	}
+}
+
+// A data directory that recorded a bucket id never creates a marker: the
+// bucket without one is not the one it verified, even with no database
+// created with an ownership record.
+func TestNodeMarkerMissingRefusedWhenBucketRecorded(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	first := markerService(t, h.store, h.meta, h.dataDir)
+	if err := first.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if err := h.store.Delete(ctx, NodeMarkerKey("n1")); err != nil {
+		t.Fatal(err)
+	}
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); !errors.Is(err, ErrNoNodeMarker) {
+		t.Fatalf("start: %v, want ErrNoNodeMarker", err)
+	}
+	if svc.NodeMarkerVerified() {
+		t.Fatal("verified without a marker")
+	}
+	if _, _, err := ReadNodeMarker(ctx, h.store, "n1"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("marker created: %v", err)
+	}
+}
+
+// A bucket id that cannot be recorded fails the check: nothing is verified
+// until a retry records it.
+func TestNodeMarkerBucketRecordFailureNotVerified(t *testing.T) {
+	setVar(t, &probeInterval, 20*time.Millisecond)
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	if err := os.MkdirAll(h.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The atomic write's temporary file cannot be created.
+	tmp := filepath.Join(h.dataDir, bucketFile+".tmp")
+	if err := os.MkdirAll(filepath.Join(tmp, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatalf("start: %v, want a background retry", err)
+	}
+	if svc.NodeMarkerVerified() {
+		t.Fatal("verified without a recorded bucket id")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if svc.NodeMarkerVerified() {
+		t.Fatal("verified while the bucket id cannot be recorded")
+	}
+	if err := os.RemoveAll(tmp); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "background marker check", svc.NodeMarkerVerified)
+	if m := readMarker(t, h.store); m.Bucket == "" || svc.bucketID(t) != m.Bucket {
+		t.Fatalf("marker %+v, recorded %q", m, svc.bucketID(t))
+	}
+}
+
+// A node-bucket file that cannot be read fails the check, which writes
+// nothing.
+func TestNodeMarkerUnreadableBucketFile(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	if err := os.MkdirAll(filepath.Join(h.dataDir, bucketFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	putNodeMarker(t, h.store, "n1")
+	before := rawMarker(t, h.store)
+	svc := markerService(t, h.store, h.meta, h.dataDir)
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatalf("start: %v, want a background retry", err)
+	}
+	if svc.NodeMarkerVerified() {
+		t.Fatal("verified with an unreadable node-bucket")
+	}
+	if after := rawMarker(t, h.store); !bytes.Equal(after, before) {
+		t.Fatalf("marker rewritten:\n%s\nwas\n%s", after, before)
 	}
 }

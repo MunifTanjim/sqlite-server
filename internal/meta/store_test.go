@@ -1143,6 +1143,92 @@ func TestMarkTombstone(t *testing.T) {
 	}
 }
 
+func TestRestoreAbsentTombstone(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.SetOwnerGeneration(ctx, "a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkTombstone(ctx, "a", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.TombstoneOfRelease {
+		t.Fatalf("tombstone of an active row marked as of a release: %+v", d)
+	}
+	// The generation must be the one checked.
+	if err := s.RestoreAbsentTombstone(ctx, "a", 2, StateActive, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other generation: %v, want ErrNotFound", err)
+	}
+	// A tombstone of an owned row never becomes released.
+	if err := s.RestoreAbsentTombstone(ctx, "a", 1, StateReleased, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("to released: %v, want ErrNotFound", err)
+	}
+	if err := s.RestoreAbsentTombstone(ctx, "a", 1, StateActive, nil); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateActive || d.OwnedElsewhere || d.OwnerAbsent || d.Offload != nil {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	if pending, _, _ := s.ManifestPending(ctx, "a"); !pending {
+		t.Fatal("manifest not flagged")
+	}
+
+	mustCreate(t, s, "b", 1000)
+	if err := s.MarkTombstone(ctx, "b", true, true); err != nil {
+		t.Fatal(err)
+	}
+	p := &OffloadPoint{TXID: 7, Checksum: 3}
+	if err := s.RestoreAbsentTombstone(ctx, "b", 0, StateOffloaded, p); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "b"); d.State != StateOffloaded || d.OwnedElsewhere || d.OwnerAbsent || d.Offload == nil || *d.Offload != *p {
+		t.Fatalf("got %+v", d)
+	}
+
+	// A tombstone of a released row becomes released again, never local.
+	mustCreate(t, s, "r", 1000)
+	_, gen, _ := s.ManifestPending(ctx, "r")
+	if err := s.MarkReleased(ctx, "r", p, gen); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkTombstone(ctx, "r", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "r"); !d.TombstoneOfRelease {
+		t.Fatalf("tombstone of a released row not marked: %+v", d)
+	}
+	for _, st := range []string{StateActive, StateOffloaded} {
+		if err := s.RestoreAbsentTombstone(ctx, "r", 0, st, nil); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("to %s: %v, want ErrNotFound", st, err)
+		}
+	}
+	if err := s.RestoreAbsentTombstone(ctx, "r", 0, StateReleased, p); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "r"); d.State != StateReleased || d.OwnedElsewhere || d.OwnerAbsent || d.TombstoneOfRelease || d.Offload == nil || *d.Offload != *p {
+		t.Fatalf("got %+v", d)
+	}
+	if pending, _, _ := s.ManifestPending(ctx, "r"); pending {
+		t.Fatal("manifest of a released row flagged")
+	}
+
+	// Only a tombstone for a gone record qualifies.
+	mustCreate(t, s, "c", 1000)
+	if err := s.MarkTombstone(ctx, "c", true, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "c", "missing"} {
+		if err := s.RestoreAbsentTombstone(ctx, id, 0, StateActive, nil); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: %v, want ErrNotFound", id, err)
+		}
+	}
+	if err := s.RestoreAbsentTombstone(ctx, "c", 0, "bogus", nil); err == nil {
+		t.Fatal("restored to an invalid state")
+	}
+}
+
 // A released row's flag is never listed: no manifest of it is written.
 func TestListManifestPendingSkipsReleased(t *testing.T) {
 	s := openTest(t)

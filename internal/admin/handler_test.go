@@ -492,8 +492,8 @@ func nodeFix(t *testing.T, dir, nodeID string, now func() time.Time) (*fix, back
 	}
 	t.Cleanup(func() { st.Close() })
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, st, d.Store))
 		d.NodeID = nodeID
+		d.Backups = verifiedService(t, st, d)
 		d.Now = now
 	})
 	return f, st
@@ -568,7 +568,7 @@ func TestCreateDatabaseOwnerWriteFails(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, failingPutStore{st, &fail, "/owner.json"}, d.Store))
+		d.Backups = verifiedService(t, failingPutStore{st, &fail, "/owner.json"}, d)
 	})
 	rec := f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
 	want(t, rec, 503)
@@ -616,7 +616,7 @@ func TestCreateDatabaseSnapshotFailure(t *testing.T) {
 	fail.Store(true)
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(svcOpts(t, failingPutStore{st, &fail, ".ltx"}, d.Store))
+		svc = verifiedService(t, failingPutStore{st, &fail, ".ltx"}, d)
 		d.Backups = svc
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 503)
@@ -666,7 +666,7 @@ func TestCreateDatabaseManifestFailure(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, failingPutStore{st, &fail, "/manifest.json"}, d.Store))
+		d.Backups = verifiedService(t, failingPutStore{st, &fail, "/manifest.json"}, d)
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 503)
 	assertCreateRolledBack(t, f, st, "abc")
@@ -689,7 +689,7 @@ func TestCreateRollbackRemovesSweptManifest(t *testing.T) {
 	fail.Store(true)
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(svcOpts(t, failingPutStore{st, &fail, ".ltx"}, d.Store))
+		svc = verifiedService(t, failingPutStore{st, &fail, ".ltx"}, d)
 		d.Backups = svc
 	})
 	var hookErr error
@@ -737,7 +737,7 @@ func TestCreateRollbackKeepsOwnerWithRow(t *testing.T) {
 	fail.Store(true)
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(svcOpts(t, failingPutStore{st, &fail, ".ltx"}, d.Store))
+		svc = verifiedService(t, failingPutStore{st, &fail, ".ltx"}, d)
 		d.Backups = svc
 	})
 	release := make(chan struct{})
@@ -947,7 +947,7 @@ func TestRestoreTimesOutOnStalledStorage(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 	var stalled atomic.Bool
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, stalledStore{st, &stalled}, d.Store))
+		d.Backups = verifiedService(t, stalledStore{st, &stalled}, d)
 		d.BackupRetention = time.Hour
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
@@ -1040,7 +1040,7 @@ func TestManifestWriteIsBounded(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, blockingPutStore{st}, d.Store))
+		d.Backups = verifiedService(t, blockingPutStore{st}, d)
 	})
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`) }()
@@ -1093,7 +1093,7 @@ func TestAdminManifestFailureLeavesFlag(t *testing.T) {
 	var fail atomic.Bool
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(svcOpts(t, failingPutStore{st, &fail, "/manifest.json"}, d.Store))
+		svc = verifiedService(t, failingPutStore{st, &fail, "/manifest.json"}, d)
 		d.Backups = svc
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
@@ -1197,7 +1197,11 @@ func offloadFixWith(t *testing.T, wrap func(backup.Store) backup.Store) (*fix, *
 	var tr *tier.Tierer
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(backup.Options{Store: st, Meta: d.Store, Engine: eng, DataDir: dataDir})
+		svc = backup.NewService(backup.Options{Store: st, Meta: d.Store, Engine: eng, DataDir: dataDir, NodeID: d.NodeID})
+		// As at server start: releases and adopts need the node marker.
+		if err := svc.StartNodeMarker(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 		mgr = dbmanager.New(eng, dataDir, dbmanager.Options{
 			IdleTimeout:  time.Minute,
 			Prepare:      func(ctx context.Context, id string) error { return tr.Prepare(ctx, id) },
@@ -1370,7 +1374,7 @@ func failingManifestFix(t *testing.T) (*fix, backup.Store, *atomic.Bool, *backup
 	fail := new(atomic.Bool)
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(svcOpts(t, failingPutStore{st, fail, "/manifest.json"}, d.Store))
+		svc = verifiedService(t, failingPutStore{st, fail, "/manifest.json"}, d)
 		d.Backups = svc
 	})
 	return f, st, fail, svc
@@ -1418,7 +1422,7 @@ func TestCreateTokenManifestFailure(t *testing.T) {
 	var fail atomic.Bool
 	var last atomic.Pointer[backup.Manifest]
 	f := newFixWith(t, func(d *Deps) {
-		d.Backups = backup.NewService(svcOpts(t, rejectManifestStore{st, &fail, &last}, d.Store))
+		d.Backups = verifiedService(t, rejectManifestStore{st, &fail, &last}, d)
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
 
@@ -1890,6 +1894,20 @@ func TestAdoptInvalidBody(t *testing.T) {
 // svcOpts returns the options of a backup service on st for a fixture whose
 // manager does not replicate: new databases get their first backup in a data
 // directory of their own.
+// verifiedService is a backup service of node d.NodeID over st whose node
+// marker is verified, as at server start.
+func verifiedService(t *testing.T, st backup.Store, d *Deps) *backup.Service {
+	t.Helper()
+	o := svcOpts(t, st, d.Store)
+	o.NodeID = d.NodeID
+	svc := backup.NewService(o)
+	t.Cleanup(func() { svc.Close() })
+	if err := svc.StartNodeMarker(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
 func svcOpts(t *testing.T, st backup.Store, ms *meta.Store) backup.Options {
 	t.Helper()
 	return backup.Options{Store: st, Meta: ms, Engine: enginetest.Engine(t), DataDir: t.TempDir()}
@@ -1947,4 +1965,37 @@ func TestNodeEndpointWithoutBackups(t *testing.T) {
 	if got["node_id"] != "" || got["oldest_unsynced_write_age_seconds"] != float64(0) || got["owned"] != float64(1) {
 		t.Fatalf("body %s", rec.Body)
 	}
+}
+
+// Until the node marker is verified in this process, a create with backups
+// on answers 503 and writes nothing: the bucket may not be this node's.
+func TestCreateDatabaseNeedsVerifiedMarker(t *testing.T) {
+	ctx := context.Background()
+	st, err := backup.OpenStore(ctx, "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	var svc *backup.Service
+	f := newFixWith(t, func(d *Deps) {
+		o := svcOpts(t, st, d.Store)
+		o.NodeID = d.NodeID
+		svc = backup.NewService(o)
+		t.Cleanup(func() { svc.Close() })
+		d.Backups = svc
+	})
+	rec := f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("create: %d %s (Retry-After %q), want 503 with Retry-After", rec.Code, rec.Body, rec.Header().Get("Retry-After"))
+	}
+	if _, _, err := backup.ReadOwner(ctx, st, "abc"); !errors.Is(err, backup.ErrNotExist) {
+		t.Fatalf("owner.json written: %v", err)
+	}
+	if _, err := f.store.GetDatabaseIncludingDeleted(ctx, "abc"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("row created: %v", err)
+	}
+	if err := svc.StartNodeMarker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
 }
