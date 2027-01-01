@@ -30,6 +30,9 @@ curl -X POST localhost:8081/v1/tokens \
   -d '{"database_id":"mydb","access":"rw","expires_in_seconds":3600}'
 ```
 
+Tokens are per database: `database_id` is required. Tenant-scoped tokens
+(`tenant_id`) are not supported and the admin API answers them with 400.
+
 Connect with `@libsql/client`. With path addressing, end the URL with a trailing
 slash, because the client resolves protocol paths relative to it:
 
@@ -211,6 +214,12 @@ and checks that the library links only system libraries. It needs `cc`,
   or with backups on, the backup replicator truncates it on its next sync.
   Writes resume once that succeeds; a long-running read transaction can
   delay it.
+- `--max-db-size BYTES` (default `1073741824`, env
+  `SQLITE_SERVER_MAX_DB_SIZE`): the largest `max_size_bytes` a database can
+  have. `POST /v1/databases` and `PATCH /v1/databases/{id}` reject a larger
+  value with `400`. A database created without `max_size_bytes` gets the
+  smaller of 1 GiB and this cap. Databases that already exceed it keep their
+  stored limit until updated.
 - `--max-txn-age DURATION` (default `30s`, env `SQLITE_SERVER_MAX_TXN_AGE`):
   a transaction left open across requests is rolled back this long after the
   first request that left it open ended (checked while no request is using

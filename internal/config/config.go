@@ -74,6 +74,8 @@ type Config struct {
 	// file size, whichever is larger; MinWALCapBytes is the floor of the cap.
 	MaxWALFactor   int
 	MinWALCapBytes int64
+	// MaxDBSize is the largest max_size_bytes any database may have.
+	MaxDBSize int64
 	// UsageSink selects where usage records are published: "none", "stdout",
 	// "file:<path>" or "webhook:<url>".
 	UsageSink string
@@ -122,6 +124,7 @@ const (
 	DefaultMaxValueBytes              = 32 << 20
 	DefaultMaxWALFactor               = 4
 	DefaultMinWALCapBytes             = 256 << 20
+	DefaultMaxDBSize                  = 1 << 30
 	DefaultUsageSink                  = "none"
 	DefaultUsageFlushInterval         = 30 * time.Second
 	DefaultStorageSampleInterval      = 5 * time.Minute
@@ -173,6 +176,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxValueBytes:    DefaultMaxValueBytes,
 		MaxWALFactor:     DefaultMaxWALFactor,
 		MinWALCapBytes:   DefaultMinWALCapBytes,
+		MaxDBSize:        DefaultMaxDBSize,
 
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
@@ -221,6 +225,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.EngineTempDir, "engine-temp-dir", c.EngineTempDir, "directory for the engine's temporary files; empty uses the system default")
 	fs.IntVar(&c.MaxWALFactor, "max-wal-factor", c.MaxWALFactor, "refuse writes when a database's WAL exceeds this multiple of its size limit or file size")
 	fs.Int64Var(&c.MinWALCapBytes, "min-wal-cap", c.MinWALCapBytes, "smallest WAL size in bytes at which writes are refused")
+	fs.Int64Var(&c.MaxDBSize, "max-db-size", c.MaxDBSize, "largest max_size_bytes in bytes that a database may be given")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
@@ -320,6 +325,7 @@ func (c Config) validateLimits() error {
 		{"max-open", int64(c.MaxOpen)},
 		{"max-wal-factor", int64(c.MaxWALFactor)},
 		{"min-wal-cap", c.MinWALCapBytes},
+		{"max-db-size", c.MaxDBSize},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
 	} {
 		if n.v <= 0 {

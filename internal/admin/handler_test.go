@@ -276,14 +276,20 @@ func TestCreateToken(t *testing.T) {
 		t.Fatalf("claims %+v", c)
 	}
 
-	rec = f.do("POST", "/v1/tokens", `{"tenant_id":"t","access":"rw"}`)
+	rec = f.do("POST", "/v1/tokens", `{"database_id":"k1","access":"rw"}`)
 	want(t, rec, 201)
 	c = auth.Claims{}
 	jwt.NewParser().ParseUnverified(decode(t, rec)["token"].(string), &c)
-	if c.TenantID != "t" || c.Access != "rw" || c.ExpiresAt != nil {
+	if c.DatabaseID != "k1" || c.Access != "rw" || c.ExpiresAt != nil {
 		t.Fatalf("claims %+v", c)
 	}
-	want(t, f.do("POST", "/v1/tokens", `{"tenant_id":"t","access":"rw","expires_in_seconds":0}`), 201)
+	want(t, f.do("POST", "/v1/tokens", `{"database_id":"k1","access":"rw","expires_in_seconds":0}`), 201)
+
+	rec = f.do("POST", "/v1/tokens", `{"tenant_id":"t","access":"rw"}`)
+	want(t, rec, 400)
+	if m := decode(t, rec); m["error"] != "tenant tokens are not supported" {
+		t.Fatal(m)
+	}
 
 	for _, b := range []string{
 		`{"access":"rw"}`,
@@ -292,7 +298,7 @@ func TestCreateToken(t *testing.T) {
 		`{"database_id":"k1"}`,
 		`{"database_id":"k1","access":"rw","expires_in_seconds":-5}`,
 		`{"tenant_id":"","access":"rw"}`,
-		`{"tenant_id":"t","access":"rw","x":1}`,
+		`{"database_id":"k1","access":"rw","x":1}`,
 		`nope`,
 	} {
 		want(t, f.do("POST", "/v1/tokens", b), 400)
@@ -789,4 +795,30 @@ func TestMetricsEndpoint(t *testing.T) {
 	rec = httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)
 	want(t, rec, 401)
+}
+
+func TestCreateDatabaseSizeCap(t *testing.T) {
+	f := newFixWith(t, func(d *Deps) { d.MaxDBSize = 1 << 20 })
+	rec := f.do("POST", "/v1/databases", `{"id":"a","tenant_id":"t","max_size_bytes":2097152}`)
+	want(t, rec, 400)
+	if !strings.Contains(rec.Body.String(), "max_size_bytes must be at most 1048576") {
+		t.Fatalf("body = %s", rec.Body)
+	}
+	rec = f.do("POST", "/v1/databases", `{"id":"b","tenant_id":"t"}`)
+	want(t, rec, 201)
+	if got := decode(t, rec)["max_size_bytes"]; got != float64(1<<20) {
+		t.Fatalf("default max_size_bytes = %v, want min(1GiB, cap)", got)
+	}
+	want(t, f.do("POST", "/v1/databases", `{"id":"c","tenant_id":"t","max_size_bytes":1048576}`), 201)
+}
+
+func TestUpdateDatabaseSizeCap(t *testing.T) {
+	f := newFixWith(t, func(d *Deps) { d.MaxDBSize = 1 << 20 })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a","tenant_id":"t"}`), 201)
+	rec := f.do("PATCH", "/v1/databases/a", `{"max_size_bytes":1048577}`)
+	want(t, rec, 400)
+	if !strings.Contains(rec.Body.String(), "max_size_bytes must be at most 1048576") {
+		t.Fatalf("body = %s", rec.Body)
+	}
+	want(t, f.do("PATCH", "/v1/databases/a", `{"max_size_bytes":1048576}`), 200)
 }

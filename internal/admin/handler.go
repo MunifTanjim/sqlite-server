@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,6 +43,9 @@ type Deps struct {
 	BackupRetention time.Duration
 	// DeletedRetention is how long after deletion a database can be undeleted.
 	DeletedRetention time.Duration
+	// MaxDBSize is the largest max_size_bytes a database may have; zero means
+	// 1 GiB.
+	MaxDBSize int64
 	// Metrics, when set, is served at GET /metrics without the admin token.
 	Metrics http.Handler
 	Now     func() time.Time
@@ -140,6 +144,28 @@ func toJSON(d meta.Database) databaseJSON {
 	}
 }
 
+// maxDBSize is the node-wide cap on max_size_bytes.
+func (h *handler) maxDBSize() int64 {
+	if h.d.MaxDBSize > 0 {
+		return h.d.MaxDBSize
+	}
+	return defaultMaxSize
+}
+
+// checkMaxSize writes a 400 and returns false when n is outside the allowed
+// range of max_size_bytes.
+func (h *handler) checkMaxSize(w http.ResponseWriter, n int64) bool {
+	switch {
+	case n < minMaxSize:
+		writeErr(w, http.StatusBadRequest, "max_size_bytes must be at least 65536")
+	case n > h.maxDBSize():
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("max_size_bytes must be at most %d", h.maxDBSize()))
+	default:
+		return true
+	}
+	return false
+}
+
 func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID           string `json:"id"`
@@ -153,10 +179,9 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tenant_id is required")
 		return
 	}
-	max := int64(defaultMaxSize)
+	max := min(int64(defaultMaxSize), h.maxDBSize())
 	if req.MaxSizeBytes != nil {
-		if *req.MaxSizeBytes < minMaxSize {
-			writeErr(w, http.StatusBadRequest, "max_size_bytes must be at least 65536")
+		if !h.checkMaxSize(w, *req.MaxSizeBytes) {
 			return
 		}
 		max = *req.MaxSizeBytes
@@ -286,10 +311,12 @@ func (h *handler) createToken(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	hasDB := req.DatabaseID != nil && *req.DatabaseID != ""
-	hasTenant := req.TenantID != nil && *req.TenantID != ""
-	if hasDB == hasTenant {
-		writeErr(w, http.StatusBadRequest, "exactly one of database_id and tenant_id is required")
+	if req.TenantID != nil {
+		writeErr(w, http.StatusBadRequest, "tenant tokens are not supported")
+		return
+	}
+	if req.DatabaseID == nil || *req.DatabaseID == "" {
+		writeErr(w, http.StatusBadRequest, "database_id is required")
 		return
 	}
 	if req.Access != accessRW && req.Access != accessRO {
@@ -300,24 +327,19 @@ func (h *handler) createToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid expires_in_seconds")
 		return
 	}
-	c := auth.Claims{Access: req.Access}
-	if hasDB {
-		if !meta.ValidID(*req.DatabaseID) {
-			writeErr(w, http.StatusNotFound, "database not found")
-			return
-		}
-		if _, err := h.d.Store.GetDatabase(r.Context(), *req.DatabaseID); err != nil {
-			if errors.Is(err, meta.ErrNotFound) {
-				writeErr(w, http.StatusNotFound, "database not found")
-			} else {
-				internalErr(w, r, err)
-			}
-			return
-		}
-		c.DatabaseID = *req.DatabaseID
-	} else {
-		c.TenantID = *req.TenantID
+	if !meta.ValidID(*req.DatabaseID) {
+		writeErr(w, http.StatusNotFound, "database not found")
+		return
 	}
+	if _, err := h.d.Store.GetDatabase(r.Context(), *req.DatabaseID); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "database not found")
+		} else {
+			internalErr(w, r, err)
+		}
+		return
+	}
+	c := auth.Claims{DatabaseID: *req.DatabaseID, Access: req.Access}
 	tok, jti, err := h.d.Issuer.Issue(r.Context(), c, time.Duration(req.ExpiresInSeconds)*time.Second)
 	if err != nil {
 		internalErr(w, r, err)
@@ -362,8 +384,7 @@ func (h *handler) updateDatabase(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	if req.MaxSizeBytes != nil && *req.MaxSizeBytes < minMaxSize {
-		writeErr(w, http.StatusBadRequest, "max_size_bytes must be at least 65536")
+	if req.MaxSizeBytes != nil && !h.checkMaxSize(w, *req.MaxSizeBytes) {
 		return
 	}
 	if (req.RowsReadQuota != nil && *req.RowsReadQuota < 0) || (req.RowsWrittenQuota != nil && *req.RowsWrittenQuota < 0) {

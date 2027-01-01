@@ -249,6 +249,7 @@ func New(cfg config.Config) (*Server, error) {
 		Meter:    s.meter,
 		Metrics:  s.metrics.Handler(),
 
+		MaxDBSize:        cfg.MaxDBSize,
 		Backups:          backups,
 		BackupRetention:  cfg.BackupRetention,
 		DeletedRetention: cfg.DeletedRetention,
@@ -434,6 +435,9 @@ func withDefaults(cfg config.Config) config.Config {
 	}
 	if cfg.MaxWALFactor <= 0 {
 		cfg.MaxWALFactor = config.DefaultMaxWALFactor
+	}
+	if cfg.MaxDBSize <= 0 {
+		cfg.MaxDBSize = config.DefaultMaxDBSize
 	}
 	if cfg.MinWALCapBytes <= 0 {
 		cfg.MinWALCapBytes = config.DefaultMinWALCapBytes
