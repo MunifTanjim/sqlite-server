@@ -18,6 +18,8 @@ import (
 type RecoverOptions struct {
 	Store  Store
 	Engine engine.Engine
+	// NodeID is the node whose meta backup is restored.
+	NodeID string
 	// DataDir is the data directory of the new node; it must hold no meta.db.
 	DataDir string
 	// DeletedRetention is how long after deletion a database is still restored.
@@ -45,6 +47,9 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.NodeID == "" {
+		return rep, errors.New("recover: node id is required")
+	}
 	metaPath := filepath.Join(o.DataDir, "meta.db")
 	if _, err := os.Stat(metaPath); err == nil {
 		return rep, fmt.Errorf("recover: %s already exists; recovery needs an empty data directory", metaPath)
@@ -54,7 +59,7 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 	if err := mkdirAllSync(o.DataDir); err != nil {
 		return rep, err
 	}
-	if err := downloadMeta(ctx, o.Store, metaPath); err != nil {
+	if err := downloadMeta(ctx, o.Store, o.NodeID, metaPath); err != nil {
 		return rep, err
 	}
 	var ms *meta.Store
@@ -140,8 +145,8 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 
 // downloadMeta writes the stored meta database to path durably. A store
 // without one leaves path absent.
-func downloadMeta(ctx context.Context, st Store, path string) error {
-	rc, err := st.Get(ctx, MetaKey)
+func downloadMeta(ctx context.Context, st Store, nodeID, path string) error {
+	rc, err := st.Get(ctx, MetaKey(nodeID))
 	if errors.Is(err, ErrNotExist) {
 		return nil
 	}

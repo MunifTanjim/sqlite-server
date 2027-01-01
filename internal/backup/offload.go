@@ -231,7 +231,10 @@ func (s *Service) WriteOffloadManifest(ctx context.Context, id string, p meta.Of
 	if d == nil || d.PurgedAt != nil {
 		return meta.ErrNotFound
 	}
-	m := ManifestOf(*d)
+	m, err := manifestFor(ctx, s.o.Meta, *d, false)
+	if err != nil {
+		return err
+	}
 	m.OffloadTXID = p.TXID
 	sum := p.Checksum
 	m.OffloadChecksum = &sum

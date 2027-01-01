@@ -36,7 +36,7 @@ func TestMigratePlan1File(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")
@@ -56,7 +56,7 @@ func TestMigratePlan1File(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version after reopen = %d", v)
 	}
 	d, err = s.GetDatabase(context.Background(), "old")
@@ -65,9 +65,9 @@ func TestMigratePlan1File(t *testing.T) {
 	}
 }
 
-func TestFreshOpenIsVersion8(t *testing.T) {
+func TestFreshOpenIsVersion9(t *testing.T) {
 	s := openTest(t)
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version = %d", v)
 	}
 }
@@ -97,7 +97,7 @@ func TestMigrateV3ToV4SetsUpdatedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version = %d", v)
 	}
 	ctx := context.Background()
@@ -135,7 +135,7 @@ func TestMigration5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version = %d", v)
 	}
 	var flag int
@@ -163,13 +163,17 @@ func TestManifestPendingFlag(t *testing.T) {
 	if got := list(); !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("list = %v", got)
 	}
-	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000)); err != nil {
+	_, gen, err := s.ManifestPending(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000), gen); err != nil {
 		t.Fatal(err)
 	}
 	if got := list(); !slices.Equal(got, []string{"b"}) {
 		t.Fatalf("list = %v", got)
 	}
-	if err := s.ClearManifestPending(ctx, "zzz", time.Time{}); err != nil {
+	if err := s.ClearManifestPending(ctx, "zzz", time.Time{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutBackupState(ctx, BackupState{DatabaseID: "b", TXID: 7, UpdatedAt: time.UnixMilli(5)}); err != nil {
@@ -245,7 +249,7 @@ func TestMigrateV6ToV7KeepsRowsActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 8 {
+	if v := userVersion(t, s); v != 9 {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")

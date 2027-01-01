@@ -421,6 +421,7 @@ func TestBackupRestore(t *testing.T) {
 	bucket := t.TempDir()
 	e := startServerWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + bucket
+		c.NodeID = "n1"
 		c.BackupSyncInterval = 50 * time.Millisecond
 	})
 	e.createDB(t, "bk", 1<<30)

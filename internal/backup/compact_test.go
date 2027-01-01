@@ -440,12 +440,24 @@ func (s *earlyFailStore) PutIfNotExist(context.Context, string, io.Reader) error
 	return errors.New("injected put failure")
 }
 
+func (s *earlyFailStore) PutIfVersion(context.Context, string, io.Reader, string) error {
+	return errors.New("injected put failure")
+}
+
 func (s *earlyFailStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	rc, err := s.Store.Get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	return &closeTrackingReader{rc: rc, s: s}, nil
+}
+
+func (s *earlyFailStore) GetVersioned(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	rc, v, err := s.Store.GetVersioned(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return &closeTrackingReader{rc: rc, s: s}, v, nil
 }
 
 type closeTrackingReader struct {

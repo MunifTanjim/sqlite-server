@@ -32,6 +32,12 @@ func (s *manifestStore) PutIfNotExist(ctx context.Context, key string, r io.Read
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s *manifestStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s *manifestStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if f := s.onPut.Load(); f != nil {
 		(*f)(key)
@@ -254,7 +260,7 @@ func TestChainStartWritesNoManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.meta.ClearManifestPending(ctx, "a", d.UpdatedAt); err != nil {
+	if err := clearPending(ctx, h.meta, "a", d.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	db := h.open("a")
@@ -419,7 +425,7 @@ func TestWriteManifestOfSkipsWhenNotPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.meta.ClearManifestPending(ctx, "a", d.UpdatedAt); err != nil {
+	if err := clearPending(ctx, h.meta, "a", d.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.svc.WriteManifestOf(ctx, "a"); err != nil {
@@ -552,7 +558,7 @@ func TestForcedManifestWriteIgnoresFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.meta.ClearManifestPending(ctx, "a", d.UpdatedAt); err != nil {
+	if err := clearPending(ctx, h.meta, "a", d.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.svc.writeManifestLocked(ctx, "a", false); err != nil {

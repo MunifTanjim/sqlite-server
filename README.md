@@ -33,6 +33,15 @@ curl -X POST localhost:8081/v1/tokens \
 Tokens are per database: `database_id` is required. Tenant-scoped tokens
 (`tenant_id`) are not supported and the admin API answers them with 400.
 
+With backups enabled, creating a token (`POST /v1/tokens`) and revoking one
+(`DELETE /v1/tokens/{jti}`) write the database's manifest before they return,
+so a node that takes the database over knows the token and its revocation. If
+that write fails, a create answers `503` with `could not record token in
+backup` and the token is not recorded; a revoke answers `503`, but the token
+stays revoked on this node and the manifest is written again by the next sweep.
+For a database released to another node, both answer `421` with code
+`database_not_on_node`.
+
 Connect with `@libsql/client`. With path addressing, end the URL with a trailing
 slash, because the client resolves protocol paths relative to it:
 
@@ -365,6 +374,10 @@ server then ships every database's changes to a bucket continuously. With
 
 Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP_URL`):
 
+- `--node-id`: names this node in the bucket (`nodes/<node-id>/meta.db`).
+  Required with `--backup-url`; lowercase letters, digits and hyphens, at most
+  63 characters, starting with a letter or digit. Keep it stable across
+  restarts and use a different one on each node.
 - `--backup-url`: bucket URL: `file://`, `s3://`, `gs://` or `azblob://`. Empty
   (the default) disables backups.
 - `--backup-sync-interval` (default `1s`): how often new changes are uploaded.
@@ -443,19 +456,35 @@ that Litestream v0.5 uses:
 - `dbs/<id>/ltx/0/`: one file per sync.
 - `dbs/<id>/ltx/1/`: hourly compactions. They only make restores faster.
 - `dbs/<id>/ltx/9/`: full snapshots.
-- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time. For an
+- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time, and
+  `tokens`: every token of the database (`jti`, `access`, `created_at`,
+  `expires_at`, `revoked_at`), revoked and expired ones included. For an
   offloaded database it also has `offload_txid` and `offload_checksum` (see
   [Offload](#offload)).
+- `dbs/<id>/owner.json`: the ownership record, `{"node", "generation",
+  "state"}`. `POST /v1/databases` creates it, owned by `--node-id` at
+  generation 1, only if it is absent; if another node already holds the id the
+  create fails with `409` and `database id already exists on another node`.
+  Ids are therefore unique across all nodes sharing the bucket. A create that
+  fails after writing the record removes it again. Deleting a database keeps
+  the record; purging it removes it with the rest of `dbs/<id>/`, which frees
+  the id. Databases created before this record existed have none.
 
 Level-0 files and the snapshot that starts a new chain are uploaded only if
 their key is not already in the bucket, so a file written by another node is
 never overwritten. When a level-0 key is taken, the server starts a new chain;
 when a new chain's snapshot key is taken, it retries once above the highest
 stored file. The bucket must support conditional writes: S3 `If-None-Match`
-(S3-compatible stores must support it too), GCS and Azure.
+and `If-Match` (S3-compatible stores must support them too), GCS and Azure.
+The `file://` backend emulates the conditional update of `owner.json` with a
+lock file next to it (`owner.json.lock`); it is meant for tests and a single
+host, not for buckets shared over a network file system.
 
-The meta database is uploaded to `meta/meta.db` about once a minute when it
-changed, and once more at shutdown.
+The meta database is uploaded to `nodes/<node-id>/meta.db` about once a minute
+when it changed, and once more at shutdown.
+
+The server holds an exclusive lock on `<data-dir>/.lock` while it runs. A second
+server on the same data directory fails to start.
 
 Litestream can restore a database straight from the bucket:
 
@@ -551,10 +580,10 @@ If the node and its disk are lost, rebuild an empty data directory from the
 bucket:
 
 ```sh
-sqlite-server recover --backup-url URL --data-dir DIR [--engine-lib PATH] [--deleted-retention 168h]
+sqlite-server recover --node-id ID --backup-url URL --data-dir DIR [--engine-lib PATH] [--deleted-retention 168h]
 ```
 
-It refuses to run if `DIR/meta.db` exists. It downloads the meta database and reconciles it with the manifests: it adds
+It refuses to run if `DIR/meta.db` exists. It downloads the meta database of `--node-id` (required) and reconciles it with the manifests: it adds
 databases that only have a manifest (created after the last meta upload), and
 for the others keeps whichever of the metadata row and the manifest is newer
 (limits and deleted state). It then restores the latest backup of every

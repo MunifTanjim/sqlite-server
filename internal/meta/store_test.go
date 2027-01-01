@@ -37,6 +37,17 @@ func TestCreateGetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCreateStoresOwnerGeneration(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if err := s.CreateDatabase(ctx, Database{ID: "a1", TenantID: "t1", CreatedAt: time.Now(), OwnerGeneration: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetDatabase(ctx, "a1"); err != nil || got.OwnerGeneration != 3 {
+		t.Fatalf("owner_generation %d, %v; want 3", got.OwnerGeneration, err)
+	}
+}
+
 func TestDuplicateID(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
@@ -516,7 +527,11 @@ func clearCurrent(t *testing.T, s *Store, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClearManifestPending(ctx, id, d.UpdatedAt); err != nil {
+	_, gen, err := s.ManifestPending(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, id, d.UpdatedAt, gen); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -569,11 +584,15 @@ func TestClearManifestPendingOnlyForWrittenVersion(t *testing.T) {
 	if _, err := s.UpdateLimits(ctx, "a", Limits{MaxSizeBytes: &n}, t2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClearManifestPending(ctx, "a", t1); err != nil {
+	_, gen, err := s.ManifestPending(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "a", t1, gen); err != nil {
 		t.Fatal(err)
 	}
 	wantPending(t, s, "a")
-	if err := s.ClearManifestPending(ctx, "a", t2); err != nil {
+	if err := s.ClearManifestPending(ctx, "a", t2, gen); err != nil {
 		t.Fatal(err)
 	}
 	wantPending(t, s)
@@ -581,7 +600,11 @@ func TestClearManifestPendingOnlyForWrittenVersion(t *testing.T) {
 	if err := s.MarkManifestPending(ctx, "gone"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ClearManifestPending(ctx, "gone", time.Time{}); err != nil {
+	_, gen, err = s.ManifestPending(ctx, "gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "gone", time.Time{}, gen); err != nil {
 		t.Fatal(err)
 	}
 	wantPending(t, s)
@@ -590,17 +613,17 @@ func TestClearManifestPendingOnlyForWrittenVersion(t *testing.T) {
 func TestManifestPending(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
-	if p, err := s.ManifestPending(ctx, "a"); err != nil || p {
+	if p, _, err := s.ManifestPending(ctx, "a"); err != nil || p {
 		t.Fatalf("unknown: %v, %v", p, err)
 	}
 	if err := s.CreateDatabase(ctx, Database{ID: "a", TenantID: "t", CreatedAt: time.UnixMilli(1000), MaxSizeBytes: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+	if p, _, err := s.ManifestPending(ctx, "a"); err != nil || !p {
 		t.Fatalf("after create: %v, %v", p, err)
 	}
 	clearCurrent(t, s, "a")
-	if p, err := s.ManifestPending(ctx, "a"); err != nil || p {
+	if p, _, err := s.ManifestPending(ctx, "a"); err != nil || p {
 		t.Fatalf("after clear: %v, %v", p, err)
 	}
 }
@@ -762,7 +785,7 @@ func TestMarkOffloaded(t *testing.T) {
 	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 42, Checksum: -7}); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+	if p, _, err := s.ManifestPending(ctx, "a"); err != nil || !p {
 		t.Fatalf("manifest pending after mark: %v, %v", p, err)
 	}
 	d, err := s.GetDatabase(ctx, "a")
@@ -820,7 +843,7 @@ func TestMarkRestored(t *testing.T) {
 	if err != nil || d.State != StateActive || d.Offload != nil {
 		t.Fatalf("got %+v, %v", d, err)
 	}
-	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+	if p, _, err := s.ManifestPending(ctx, "a"); err != nil || !p {
 		t.Fatalf("manifest pending after restore: %v, %v", p, err)
 	}
 	// Only an offloaded row is restored.
@@ -885,5 +908,119 @@ func TestCountOwned(t *testing.T) {
 	}
 	if owned != 2 || offloaded != 1 {
 		t.Fatalf("owned %d offloaded %d, want 2 and 1", owned, offloaded)
+	}
+}
+
+func TestTokenChangesSetManifestPending(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	clearCurrent(t, s, "a")
+	wantPending(t, s)
+
+	if err := s.CreateToken(ctx, Token{JTI: "j1", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(2000)}); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	if err := s.RevokeToken(ctx, "j1", time.UnixMilli(3000)); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	if err := s.DeleteToken(ctx, "j1"); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+
+	if err := s.RevokeToken(ctx, "zzz", time.UnixMilli(3000)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoke unknown: %v", err)
+	}
+	if err := s.DeleteToken(ctx, "zzz"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete unknown: %v", err)
+	}
+	wantPending(t, s)
+}
+
+// A flag set after the writer read the generation must survive the clear,
+// even when the database row itself did not change.
+func TestClearManifestPendingKeepsLaterFlag(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	_, gen, err := s.ManifestPending(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateToken(ctx, Token{JTI: "j1", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(2000)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000), gen); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+	clearCurrent(t, s, "a")
+	wantPending(t, s)
+}
+
+func TestDeleteToken(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.CreateToken(ctx, Token{JTI: "j1", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(2000)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetToken(ctx, "j1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteToken(ctx, "j1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetToken(ctx, "j1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get after delete: %v, want ErrNotFound", err)
+	}
+}
+
+func TestListTokens(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	mustCreate(t, s, "b", 1000)
+	exp := time.UnixMilli(2500)
+	for _, tk := range []Token{
+		{JTI: "j2", DatabaseID: "a", Access: "ro", CreatedAt: time.UnixMilli(3000)},
+		{JTI: "j1", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(2000), ExpiresAt: &exp},
+		{JTI: "j3", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(3000)},
+		{JTI: "jb", DatabaseID: "b", Access: "rw", CreatedAt: time.UnixMilli(2000)},
+	} {
+		if err := s.CreateToken(ctx, tk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RevokeToken(ctx, "j3", time.UnixMilli(4000)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListTokens(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jtis []string
+	for _, tk := range got {
+		jtis = append(jtis, tk.JTI)
+	}
+	if !slices.Equal(jtis, []string{"j1", "j2", "j3"}) {
+		t.Fatalf("jtis %v, want expired and revoked included, in creation order", jtis)
+	}
+	if got[0].ExpiresAt == nil || !got[0].ExpiresAt.Equal(exp) || got[0].Access != "rw" || !got[0].CreatedAt.Equal(time.UnixMilli(2000)) {
+		t.Fatalf("j1 %+v", got[0])
+	}
+	if got[2].RevokedAt == nil || !got[2].RevokedAt.Equal(time.UnixMilli(4000)) {
+		t.Fatalf("j3 %+v", got[2])
+	}
+	if got, err := s.ListTokens(ctx, "none"); err != nil || len(got) != 0 {
+		t.Fatalf("unknown db: %v, %v", got, err)
 	}
 }

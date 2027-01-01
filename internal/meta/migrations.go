@@ -62,9 +62,15 @@ ALTER TABLE databases ADD COLUMN offload_txid INTEGER;
 ALTER TABLE databases ADD COLUMN offload_checksum INTEGER;
 `
 
+// schemaV9 adds manifest_gen, a counter every flagging of the manifest
+// increments, so a manifest writer clears only the flag it observed.
+const schemaV9 = `
+ALTER TABLE backups ADD COLUMN manifest_gen INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

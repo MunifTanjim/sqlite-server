@@ -122,6 +122,9 @@ func NewService(o Options) *Service {
 	return &Service{o: o, reps: map[string]*runner{}, dead: map[string]*runner{}}
 }
 
+// Store returns the backup store.
+func (s *Service) Store() Store { return s.o.Store }
+
 func (s *Service) dbPath(id string) string {
 	return filepath.Join(s.o.DataDir, "dbs", id, "data.db")
 }

@@ -22,7 +22,7 @@ type putCounter struct {
 }
 
 func (s *putCounter) Put(ctx context.Context, key string, r io.Reader) error {
-	if key == MetaKey {
+	if key == MetaKey("n1") {
 		s.metaPuts.Add(1)
 	}
 	return s.Store.Put(ctx, key, r)
@@ -31,7 +31,7 @@ func (s *putCounter) Put(ctx context.Context, key string, r io.Reader) error {
 func TestMetaBackupUploadsOnChange(t *testing.T) {
 	h := newHarness(t, nil)
 	cs := &putCounter{Store: h.store}
-	mb := &MetaBackup{Store: cs, Meta: h.meta, MetaPath: h.metaPath, Interval: 20 * time.Millisecond}
+	mb := &MetaBackup{Store: cs, NodeID: "n1", Meta: h.meta, MetaPath: h.metaPath, Interval: 20 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); mb.Run(ctx) }()
@@ -61,12 +61,12 @@ func TestMetaBackupUploadsOnChange(t *testing.T) {
 	}
 }
 
-// assertMetaBackupHas downloads MetaKey, opens it and checks that it holds a
+// assertMetaBackupHas downloads MetaKey("n1"), opens it and checks that it holds a
 // database row with the given id.
 func assertMetaBackupHas(t *testing.T, st Store, id string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "meta.db")
-	if err := downloadMeta(context.Background(), st, path); err != nil {
+	if err := downloadMeta(context.Background(), st, "n1", path); err != nil {
 		t.Fatal(err)
 	}
 	ms, err := meta.Open(path)
@@ -112,7 +112,7 @@ func TestRecoverWholeNode(t *testing.T) {
 	if err := h.meta.DeleteDatabase(ctx, "del10", now.Add(-10*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	mb := &MetaBackup{Store: h.store, Meta: h.meta, MetaPath: h.metaPath}
+	mb := &MetaBackup{Store: h.store, NodeID: "n1", Meta: h.meta, MetaPath: h.metaPath}
 	if err := mb.Final(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestRecoverWholeNode(t *testing.T) {
 
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := Recover(ctx, RecoverOptions{
-		Store: h.store, Engine: h.eng, DataDir: dataDir,
+		Store: h.store, NodeID: "n1", Engine: h.eng, DataDir: dataDir,
 		DeletedRetention: 7 * 24 * time.Hour, Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -205,7 +205,7 @@ func TestRecoverPrefersNewerManifest(t *testing.T) {
 	if err := h.meta.DeleteDatabase(ctx, "b", now.Add(-5*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	mb := &MetaBackup{Store: h.store, Meta: h.meta, MetaPath: h.metaPath}
+	mb := &MetaBackup{Store: h.store, NodeID: "n1", Meta: h.meta, MetaPath: h.metaPath}
 	if err := mb.Final(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestRecoverPrefersNewerManifest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := writeManifest(ctx, h.store, ManifestOf(d)); err != nil {
+		if err := writeManifest(ctx, h.store, ManifestOf(d, nil, nil)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -236,7 +236,7 @@ func TestRecoverPrefersNewerManifest(t *testing.T) {
 
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := Recover(ctx, RecoverOptions{
-		Store: h.store, Engine: h.eng, DataDir: dataDir,
+		Store: h.store, NodeID: "n1", Engine: h.eng, DataDir: dataDir,
 		DeletedRetention: 7 * 24 * time.Hour, Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -279,7 +279,7 @@ func TestRecoverRefusesExistingMeta(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataDir, "meta.db"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Recover(context.Background(), RecoverOptions{Store: h.store, Engine: h.eng, DataDir: dataDir})
+	_, err := Recover(context.Background(), RecoverOptions{Store: h.store, NodeID: "n1", Engine: h.eng, DataDir: dataDir})
 	if err == nil {
 		t.Fatal("recover succeeded over an existing meta.db")
 	}

@@ -71,6 +71,9 @@ type Server struct {
 	bg         sync.WaitGroup
 	closeOnce  sync.Once
 	closeErr   error
+	// unlockDataDir releases the data directory lock; closeResources calls it
+	// last.
+	unlockDataDir func() error
 	// shutdownDeadline, set when Serve begins shutting down, is the deadline
 	// for the shutdown. The HTTP drain gets at most half of it; the final
 	// syncs and the usage flush share it. The backup-state flush, the final
@@ -110,12 +113,38 @@ const offloadSweepInterval = 10 * time.Minute
 // trimInterval is the most often freed engine memory is returned to the OS.
 const trimInterval = 30 * time.Second
 
+// New builds a server. It holds a lock on the data directory until
+// closeResources, or until New fails.
 func New(cfg config.Config) (*Server, error) {
 	cfg = withDefaults(cfg)
+	if cfg.BackupURL != "" && cfg.NodeID == "" {
+		return nil, errors.New("server: node-id is required with backup-url")
+	}
+	if cfg.NodeID != "" && !config.ValidNodeID(cfg.NodeID) {
+		return nil, fmt.Errorf("server: invalid node-id %q", cfg.NodeID)
+	}
+	// A missing key fails before anything is created in the data directory.
 	key, err := loadKey(cfg.KeyFile)
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("server: create %s: %w", cfg.DataDir, err)
+	}
+	unlock, err := lockDataDir(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	s, err := newLocked(cfg, key)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	s.unlockDataDir = unlock
+	return s, nil
+}
+
+func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "dbs")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("server: create %s: %w", d, err)
@@ -192,6 +221,7 @@ func New(cfg config.Config) (*Server, error) {
 		})
 		metaBackup = &backup.MetaBackup{
 			Store:    backupStore,
+			NodeID:   cfg.NodeID,
 			Meta:     store,
 			MetaPath: filepath.Join(cfg.DataDir, "meta.db"),
 		}
@@ -292,6 +322,7 @@ func New(cfg config.Config) (*Server, error) {
 
 		MaxDBSize:        cfg.MaxDBSize,
 		Backups:          backups,
+		NodeID:           cfg.NodeID,
 		Tier:             tr,
 		BackupRetention:  cfg.BackupRetention,
 		DeletedRetention: cfg.DeletedRetention,
@@ -1173,6 +1204,11 @@ func (s *Server) doCloseResources() error {
 	if s.backupStore != nil {
 		if err := s.backupStore.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("server: close backup store: %w", err))
+		}
+	}
+	if s.unlockDataDir != nil {
+		if err := s.unlockDataDir(); err != nil {
+			errs = append(errs, fmt.Errorf("server: release data directory lock: %w", err))
 		}
 	}
 	return errors.Join(errs...)

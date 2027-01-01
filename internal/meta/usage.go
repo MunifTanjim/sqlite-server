@@ -156,6 +156,65 @@ func (s *Store) ListUsage(ctx context.Context, month, tenantID string) ([]Usage,
 	return out, rows.Err()
 }
 
+// ListUsageRows returns every usage row of database dbID, all months, in
+// month order. StorageBytes is not set.
+func (s *Store) ListUsageRows(ctx context.Context, dbID string) ([]Usage, error) {
+	rows, err := s.r.QueryContext(ctx,
+		`SELECT database_id, tenant_id, month, rows_read, rows_written, quota_rows_read, quota_rows_written, active, updated_at
+		FROM usage WHERE database_id = ? ORDER BY month`, dbID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Usage
+	for rows.Next() {
+		var u Usage
+		var rr, rw, qr, qw, active, updated int64
+		if err := rows.Scan(&u.DatabaseID, &u.TenantID, &u.Month, &rr, &rw, &qr, &qw, &active, &updated); err != nil {
+			return nil, err
+		}
+		u.RowsRead, u.RowsWritten, u.QuotaRowsRead, u.QuotaRowsWritten = uint64(rr), uint64(rw), uint64(qr), uint64(qw)
+		u.Active = active != 0
+		u.UpdatedAt = toTime(updated)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// InsertUsageRows replaces the usage rows of database dbID with rows, inside
+// tx, recording them under tenantID. The DatabaseID and TenantID of rows are
+// ignored; a zero UpdatedAt is stored as 0.
+func (s *Store) InsertUsageRows(ctx context.Context, tx *sql.Tx, dbID, tenantID string, rows []Usage) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM usage WHERE database_id = ?`, dbID); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO usage (database_id, month, tenant_id, rows_read, rows_written, quota_rows_read, quota_rows_written, active, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range rows {
+		active := 0
+		if u.Active {
+			active = 1
+		}
+		var updated int64
+		if !u.UpdatedAt.IsZero() {
+			updated = ms(u.UpdatedAt)
+		}
+		if _, err := stmt.ExecContext(ctx, dbID, u.Month, tenantID,
+			int64(u.RowsRead), int64(u.RowsWritten), int64(u.QuotaRowsRead), int64(u.QuotaRowsWritten), active, updated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResetQuotaUsage zeroes the quota counters only; billing counters are kept.
 func (s *Store) ResetQuotaUsage(ctx context.Context, id, month string) error {
 	_, err := s.w.ExecContext(ctx,

@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +35,7 @@ const adminTok = "s3cret"
 
 type fix struct {
 	t     *testing.T
+	key   ed25519.PrivateKey
 	store *meta.Store
 	mgr   *dbmanager.Manager
 	reg   *hrana.Registry
@@ -65,13 +68,14 @@ func newFixWith(t *testing.T, mod func(*Deps)) *fix {
 		Manager:          mgr,
 		Registry:         reg,
 		Meter:            meter,
+		NodeID:           "node-a",
 		DeletedRetention: time.Hour,
 	}
 	if mod != nil {
 		mod(&deps)
 	}
 	h := NewHandler(deps, adminTok)
-	return &fix{t: t, store: store, mgr: mgr, reg: reg, meter: meter, h: h}
+	return &fix{t: t, key: key, store: store, mgr: mgr, reg: reg, meter: meter, h: h}
 }
 
 func (f *fix) do(method, path, body string, hdr ...string) *httptest.ResponseRecorder {
@@ -468,16 +472,111 @@ func TestBackupDisabled(t *testing.T) {
 // backupFix is a fixture whose backup service writes to a file:// store.
 func backupFix(t *testing.T, now func() time.Time) (*fix, backup.Store) {
 	t.Helper()
-	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	return nodeFix(t, t.TempDir(), "node-a", now)
+}
+
+// nodeFix is a fixture for node nodeID whose backup service writes to the
+// file:// bucket in dir.
+func nodeFix(t *testing.T, dir, nodeID string, now func() time.Time) (*fix, backup.Store) {
+	t.Helper()
+	st, err := backup.OpenStore(context.Background(), "file://"+dir, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	f := newFixWith(t, func(d *Deps) {
 		d.Backups = backup.NewService(backup.Options{Store: st, Meta: d.Store})
+		d.NodeID = nodeID
 		d.Now = now
 	})
 	return f, st
+}
+
+func TestCreateDatabaseOwnerAcrossNodes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a, st := nodeFix(t, dir, "node-a", nil)
+	b, _ := nodeFix(t, dir, "node-b", nil)
+
+	want(t, a.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	o, _, err := backup.ReadOwner(ctx, st, "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o != (backup.Owner{Node: "node-a", Generation: 1, State: backup.OwnerOwned}) {
+		t.Fatalf("owner %+v", o)
+	}
+	d, err := a.store.GetDatabase(ctx, "abc")
+	if err != nil || d.OwnerGeneration != 1 {
+		t.Fatalf("owner_generation %d, %v; want 1", d.OwnerGeneration, err)
+	}
+
+	rec := b.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
+	want(t, rec, 409)
+	if msg := decode(t, rec)["error"]; msg != "database id already exists on another node" {
+		t.Fatalf("error %q", msg)
+	}
+	if _, err := b.store.GetDatabaseIncludingDeleted(ctx, "abc"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("node-b row: %v, want none", err)
+	}
+	// A local duplicate keeps its own message.
+	rec = a.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
+	want(t, rec, 409)
+	if msg := decode(t, rec)["error"]; msg != "database already exists" {
+		t.Fatalf("local duplicate error %q", msg)
+	}
+	if o2, _, err := backup.ReadOwner(ctx, st, "abc"); err != nil || o2 != o {
+		t.Fatalf("owner after duplicates %+v, %v", o2, err)
+	}
+}
+
+// A create whose meta insert fails removes the owner record it wrote, so
+// the id stays free.
+func TestCreateDatabaseRemovesOwnerOnFailure(t *testing.T) {
+	ctx := context.Background()
+	f, st := backupFix(t, nil)
+	// A row from before ownership records: no owner.json in the bucket.
+	now := time.Now()
+	if err := f.store.CreateDatabase(ctx, meta.Database{ID: "old", TenantID: "t1", CreatedAt: now, UpdatedAt: now, MaxSizeBytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	rec := f.do("POST", "/v1/databases", `{"id":"old","tenant_id":"t1"}`)
+	want(t, rec, 409)
+	if msg := decode(t, rec)["error"]; msg != "database already exists" {
+		t.Fatalf("error %q", msg)
+	}
+	if _, _, err := backup.ReadOwner(ctx, st, "old"); !errors.Is(err, backup.ErrNotExist) {
+		t.Fatalf("owner after failed create: %v, want ErrNotExist", err)
+	}
+}
+
+// A create whose ownership record cannot be written fails and leaves no row.
+func TestCreateDatabaseOwnerWriteFails(t *testing.T) {
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	var fail atomic.Bool
+	fail.Store(true)
+	f := newFixWith(t, func(d *Deps) {
+		d.Backups = backup.NewService(backup.Options{Store: failingPutStore{st, &fail, "/owner.json"}, Meta: d.Store})
+	})
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 500)
+	if _, err := f.store.GetDatabaseIncludingDeleted(context.Background(), "abc"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("row after failed owner write: %v, want none", err)
+	}
+	fail.Store(false)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+}
+
+func TestCreateDatabaseWithoutBackupsWritesNoOwner(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	d, err := f.store.GetDatabase(context.Background(), "abc")
+	if err != nil || d.OwnerGeneration != 0 {
+		t.Fatalf("owner_generation %d, %v; want 0", d.OwnerGeneration, err)
+	}
 }
 
 func manifest(t *testing.T, st backup.Store, id string) backup.Manifest {
@@ -551,7 +650,7 @@ func TestRecoverKeepsDeleteMadeAfterMetaUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Put(ctx, backup.MetaKey, bytes.NewReader(b)); err != nil {
+	if err := st.Put(ctx, backup.MetaKey("n1"), bytes.NewReader(b)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -560,7 +659,7 @@ func TestRecoverKeepsDeleteMadeAfterMetaUpload(t *testing.T) {
 
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := backup.Recover(ctx, backup.RecoverOptions{
-		Store: st, Engine: enginetest.Engine(t), DataDir: dataDir,
+		Store: st, NodeID: "n1", Engine: enginetest.Engine(t), DataDir: dataDir,
 		DeletedRetention: time.Hour, Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -690,21 +789,34 @@ func TestDeleteManifestMatchesStoredRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, exp := manifest(t, st, "a1"), backup.ManifestOf(d); !reflect.DeepEqual(got, exp) {
+	if got, exp := manifest(t, st, "a1"), backup.ManifestOf(d, nil, nil); !reflect.DeepEqual(got, exp) {
 		t.Fatalf("manifest %+v, row manifest %+v", got, exp)
 	}
 }
 
-// blockingPutStore blocks Put and PutIfNotExist until their context ends.
+// blockingPutStore blocks manifest puts until their context ends.
 type blockingPutStore struct{ backup.Store }
 
-func (blockingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
-	<-ctx.Done()
-	return ctx.Err()
+func (s blockingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
 }
 
 func (s blockingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
-	return s.Put(ctx, key, r)
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s blockingPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s blockingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	if strings.HasSuffix(key, "/manifest.json") {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return put(ctx, key, r)
 }
 
 func TestManifestWriteIsBounded(t *testing.T) {
@@ -727,10 +839,11 @@ func TestManifestWriteIsBounded(t *testing.T) {
 	}
 }
 
-// failingPutStore fails every Put while fail is set.
+// failingPutStore fails every put of a key ending in suffix while fail is set.
 type failingPutStore struct {
 	backup.Store
-	fail *atomic.Bool
+	fail   *atomic.Bool
+	suffix string
 }
 
 func (s failingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
@@ -741,8 +854,14 @@ func (s failingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Rea
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s failingPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s failingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
-	if s.fail.Load() {
+	if s.fail.Load() && strings.HasSuffix(key, s.suffix) {
 		return errors.New("injected put failure")
 	}
 	return put(ctx, key, r)
@@ -758,7 +877,7 @@ func TestAdminManifestFailureLeavesFlag(t *testing.T) {
 	fail.Store(true)
 	var svc *backup.Service
 	f := newFixWith(t, func(d *Deps) {
-		svc = backup.NewService(backup.Options{Store: failingPutStore{st, &fail}, Meta: d.Store})
+		svc = backup.NewService(backup.Options{Store: failingPutStore{st, &fail, "/manifest.json"}, Meta: d.Store})
 		d.Backups = svc
 	})
 	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
@@ -968,5 +1087,252 @@ func TestRestoreRechecksOffloadUnderExclusive(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("restore did not return")
+	}
+}
+
+// verify reports whether tok verifies against the fixture's store.
+func (f *fix) verify(tok string) error {
+	v := &auth.Verifier{Key: f.key.Public().(ed25519.PublicKey), Store: f.store}
+	_, err := v.Verify(context.Background(), tok)
+	return err
+}
+
+func manifestToken(t *testing.T, m backup.Manifest, jti string) backup.ManifestToken {
+	t.Helper()
+	for _, tk := range m.Tokens {
+		if tk.JTI == jti {
+			return tk
+		}
+	}
+	t.Fatalf("manifest tokens %+v lack %s", m.Tokens, jti)
+	return backup.ManifestToken{}
+}
+
+func TestTokenChangesWriteManifest(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	f, st := backupFix(t, func() time.Time { return now })
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	rec := f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"ro"}`)
+	want(t, rec, 201)
+	jti := decode(t, rec)["jti"].(string)
+	if tk := manifestToken(t, manifest(t, st, "a1"), jti); tk.Access != "ro" || tk.RevokedAt != nil {
+		t.Fatalf("manifest token %+v", tk)
+	}
+	now = now.Add(time.Minute)
+	want(t, f.do("DELETE", "/v1/tokens/"+jti, ""), 204)
+	if tk := manifestToken(t, manifest(t, st, "a1"), jti); tk.RevokedAt == nil || !tk.RevokedAt.Equal(now) {
+		t.Fatalf("manifest token after revoke %+v, want revoked_at %v", tk, now)
+	}
+	if p, err := f.store.ListManifestPending(context.Background()); err != nil || len(p) != 0 {
+		t.Fatalf("pending %v, %v", p, err)
+	}
+}
+
+func failingManifestFix(t *testing.T) (*fix, backup.Store, *atomic.Bool, *backup.Service) {
+	t.Helper()
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	fail := new(atomic.Bool)
+	var svc *backup.Service
+	f := newFixWith(t, func(d *Deps) {
+		svc = backup.NewService(backup.Options{Store: failingPutStore{st, fail, "/manifest.json"}, Meta: d.Store})
+		d.Backups = svc
+	})
+	return f, st, fail, svc
+}
+
+// rejectManifestStore fails manifest puts while fail is set, after keeping
+// the body it was given in last.
+type rejectManifestStore struct {
+	backup.Store
+	fail *atomic.Bool
+	last *atomic.Pointer[backup.Manifest]
+}
+
+func (s rejectManifestStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if strings.HasSuffix(key, "/manifest.json") && s.fail.Load() {
+		var m backup.Manifest
+		if err := json.NewDecoder(r).Decode(&m); err != nil {
+			return err
+		}
+		s.last.Store(&m)
+		return errors.New("injected put failure")
+	}
+	return s.Store.Put(ctx, key, r)
+}
+
+// sign returns a token for jti signed with the fixture's key, as the issuer
+// signs it.
+func (f *fix) sign(jti, dbID, access string) string {
+	f.t.Helper()
+	c := auth.Claims{DatabaseID: dbID, Access: access}
+	c.ID = jti
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodEdDSA, c).SignedString(f.key)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return tok
+}
+
+func TestCreateTokenManifestFailure(t *testing.T) {
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	var fail atomic.Bool
+	var last atomic.Pointer[backup.Manifest]
+	f := newFixWith(t, func(d *Deps) {
+		d.Backups = backup.NewService(backup.Options{Store: rejectManifestStore{st, &fail, &last}, Meta: d.Store})
+	})
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+
+	// A token of a successful create verifies, also when signed here.
+	rec := f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`)
+	want(t, rec, 201)
+	first := decode(t, rec)["jti"].(string)
+	if err := f.verify(f.sign(first, "a1", "rw")); err != nil {
+		t.Fatalf("token of a successful create: %v", err)
+	}
+
+	fail.Store(true)
+	rec = f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`)
+	want(t, rec, 503)
+	m := decode(t, rec)
+	if m["error"] != "could not record token in backup" {
+		t.Fatal(m)
+	}
+	if _, ok := m["token"]; ok {
+		t.Fatal("failed create returned a token")
+	}
+	man := last.Load()
+	if man == nil || len(man.Tokens) != 2 {
+		t.Fatalf("rejected manifest %+v, want the new token in it", man)
+	}
+	jti := man.Tokens[0].JTI
+	if jti == first {
+		jti = man.Tokens[1].JTI
+	}
+	if err := f.verify(f.sign(jti, "a1", "rw")); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("token of a failed create: %v, want unauthenticated", err)
+	}
+	if toks, err := f.store.ListTokens(context.Background(), "a1"); err != nil || len(toks) != 1 {
+		t.Fatalf("tokens after failed create: %+v, %v", toks, err)
+	}
+}
+
+func TestRevokeTokenManifestFailure(t *testing.T) {
+	f, st, fail, svc := failingManifestFix(t)
+	ctx := context.Background()
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	rec := f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`)
+	want(t, rec, 201)
+	m := decode(t, rec)
+	tok, jti := m["token"].(string), m["jti"].(string)
+	fail.Store(true)
+	want(t, f.do("DELETE", "/v1/tokens/"+jti, ""), 503)
+	if err := f.verify(tok); err == nil {
+		t.Fatal("revoked token still verifies")
+	}
+	if p, err := f.store.ListManifestPending(ctx); err != nil || !reflect.DeepEqual(p, []string{"a1"}) {
+		t.Fatalf("pending %v, %v; want [a1]", p, err)
+	}
+	fail.Store(false)
+	if err := svc.WriteManifestOf(ctx, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if tk := manifestToken(t, manifest(t, st, "a1"), jti); tk.RevokedAt == nil {
+		t.Fatalf("manifest token %+v, want revoked", tk)
+	}
+}
+
+// Concurrent creates on one database all reach the manifest.
+func TestConcurrentTokenCreatesAllInManifest(t *testing.T) {
+	f, st := backupFix(t, nil)
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	const n = 8
+	jtis := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`)
+			if rec.Code != 201 {
+				t.Errorf("create %d: %d %s", i, rec.Code, rec.Body)
+				return
+			}
+			var m map[string]string
+			json.Unmarshal(rec.Body.Bytes(), &m)
+			jtis[i] = m["jti"]
+		}()
+	}
+	wg.Wait()
+	man := manifest(t, st, "a1")
+	if len(man.Tokens) != n {
+		t.Fatalf("manifest has %d tokens, want %d", len(man.Tokens), n)
+	}
+	for _, jti := range jtis {
+		manifestToken(t, man, jti)
+	}
+}
+
+func TestTokenOnOffloadedDatabase(t *testing.T) {
+	f, st := backupFix(t, nil)
+	ctx := context.Background()
+	want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+	if err := f.store.MarkOffloaded(ctx, "a1", meta.OffloadPoint{TXID: 9, Checksum: -3}); err != nil {
+		t.Fatal(err)
+	}
+	rec := f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`)
+	want(t, rec, 201)
+	jti := decode(t, rec)["jti"].(string)
+	m := manifest(t, st, "a1")
+	manifestToken(t, m, jti)
+	if m.OffloadTXID != 9 || m.OffloadChecksum == nil || *m.OffloadChecksum != -3 {
+		t.Fatalf("manifest after create %+v, want offload point kept", m)
+	}
+	want(t, f.do("DELETE", "/v1/tokens/"+jti, ""), 204)
+	m = manifest(t, st, "a1")
+	if tk := manifestToken(t, m, jti); tk.RevokedAt == nil {
+		t.Fatalf("token %+v, want revoked", tk)
+	}
+	if m.OffloadTXID != 9 || m.OffloadChecksum == nil || *m.OffloadChecksum != -3 {
+		t.Fatalf("manifest after revoke %+v, want offload point kept", m)
+	}
+	if d, err := f.store.GetDatabase(ctx, "a1"); err != nil || d.State != meta.StateOffloaded {
+		t.Fatalf("row %+v, %v; want still offloaded", d, err)
+	}
+}
+
+func wantNotOnNode(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	want(t, rec, http.StatusMisdirectedRequest)
+	if m := decode(t, rec); m["code"] != "database_not_on_node" {
+		t.Fatalf("body %v", m)
+	}
+}
+
+func TestTokenOnReleasedDatabase(t *testing.T) {
+	for _, backups := range []bool{false, true} {
+		var f *fix
+		if backups {
+			f, _ = backupFix(t, nil)
+		} else {
+			f = newFix(t)
+		}
+		want(t, f.do("POST", "/v1/databases", `{"id":"a1","tenant_id":"t1"}`), 201)
+		jti := decode(t, f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`))["jti"].(string)
+		if err := f.store.SetState(context.Background(), "a1", meta.StateReleased); err != nil {
+			t.Fatal(err)
+		}
+		wantNotOnNode(t, f.do("POST", "/v1/tokens", `{"database_id":"a1","access":"rw"}`))
+		wantNotOnNode(t, f.do("DELETE", "/v1/tokens/"+jti, ""))
+		if tk, err := f.store.GetToken(context.Background(), jti); err != nil || tk.RevokedAt != nil {
+			t.Fatalf("token %+v, %v; want unrevoked", tk, err)
+		}
 	}
 }

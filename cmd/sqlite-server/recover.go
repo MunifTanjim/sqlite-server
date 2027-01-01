@@ -20,6 +20,7 @@ import (
 func recoverNode(args []string) error {
 	fs := flag.NewFlagSet("recover", flag.ContinueOnError)
 	url := fs.String("backup-url", "", "backup bucket URL (required)")
+	nodeID := fs.String("node-id", "", "id of the node whose meta backup is restored (required)")
 	dataDir := fs.String("data-dir", "", "data directory to rebuild; it must not hold a meta.db (required)")
 	lib := fs.String("engine-lib", "", "path of the engine library (default lib/<os>_<arch>/ for the sqlite engine)")
 	retention := fs.Duration("deleted-retention", config.DefaultDeletedRetention, "restore databases deleted within this long")
@@ -32,6 +33,9 @@ func recoverNode(args []string) error {
 	}
 	if *url == "" || *dataDir == "" {
 		return fmt.Errorf("recover: --backup-url and --data-dir are required")
+	}
+	if !config.ValidNodeID(*nodeID) {
+		return fmt.Errorf("recover: --node-id is required and must match the node id format, got %q", *nodeID)
 	}
 	if *retention <= 0 {
 		return fmt.Errorf("recover: --deleted-retention must be positive, got %s", *retention)
@@ -60,6 +64,7 @@ func recoverNode(args []string) error {
 	rep, err := backup.Recover(ctx, backup.RecoverOptions{
 		Store:            st,
 		Engine:           capi.New(l),
+		NodeID:           *nodeID,
 		DataDir:          *dataDir,
 		DeletedRetention: *retention,
 		Now:              time.Now,

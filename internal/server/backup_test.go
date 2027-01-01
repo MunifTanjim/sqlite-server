@@ -34,6 +34,7 @@ func backupFixture(t *testing.T) *fixture {
 	url := "file://" + t.TempDir()
 	return newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = url
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 	})
 }
@@ -297,6 +298,7 @@ func TestBackupsDisabledTurso(t *testing.T) {
 		c.Engine = "turso"
 		c.EngineLib = lib
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 	})
 	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "backups are disabled with --engine turso") {
 		t.Fatalf("warning not logged: %s", buf.String())
@@ -314,6 +316,7 @@ func TestShutdownFinalSync(t *testing.T) {
 		c.DataDir = dir
 		c.KeyFile = filepath.Join(dir, "token-key.pem")
 		c.BackupURL = bucket
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour // only the final sync can ship the last write
 	}
 	f := newFixtureWith(t, mod)
@@ -495,6 +498,7 @@ func TestShutdownHonoursOneDeadline(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour // only the final sync can record a clean stop
 		c.ShutdownTimeout = timeout
 		c.UsageSink = "webhook:" + hung.URL
@@ -567,6 +571,12 @@ func (s hangingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Rea
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s hangingPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s hangingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.hang.Load() && strings.HasPrefix(key, s.prefix) {
 		<-ctx.Done()
@@ -585,6 +595,7 @@ func TestShutdownCommitsUsageWithHungStore(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = timeout
 	})
@@ -651,6 +662,7 @@ func TestFinalMetaBackupAfterDeadline(t *testing.T) {
 	backupDir := t.TempDir()
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + backupDir
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = 2 * time.Second
 	})
@@ -681,7 +693,7 @@ func TestFinalMetaBackupAfterDeadline(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Serve still running after cancel")
 	}
-	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey("n1"))))
 	if err != nil {
 		t.Fatalf("meta backup missing: %v", err)
 	}
@@ -707,6 +719,7 @@ func TestFinalMetaBackupAfterStuckStateFlush(t *testing.T) {
 	backupDir := t.TempDir()
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + backupDir
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = 2 * time.Second
 	})
@@ -735,7 +748,7 @@ func TestFinalMetaBackupAfterStuckStateFlush(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Serve still running after cancel")
 	}
-	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey("n1"))))
 	if err != nil {
 		t.Fatalf("meta backup missing: %v", err)
 	}
@@ -759,6 +772,12 @@ func (s pausedPutStore) PutIfNotExist(ctx context.Context, key string, r io.Read
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s pausedPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s pausedPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	for strings.HasPrefix(key, "dbs/") && s.paused.Load() {
 		select {
@@ -780,6 +799,7 @@ func TestWritesRefusedWhileBackupLags(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 		c.MaxUnsynced = 2 * time.Second
 	})
@@ -847,6 +867,12 @@ func (s panicPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reade
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s panicPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s panicPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if strings.HasPrefix(key, "dbs/") && s.panicking.Load() {
 		panic("injected put panic")
@@ -863,6 +889,7 @@ func TestWritesRefusedAfterReplicatorPanic(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 		c.MaxUnsynced = 500 * time.Millisecond
 	})
@@ -906,6 +933,12 @@ func (s slowSnapshotStore) PutIfNotExist(ctx context.Context, key string, r io.R
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s slowSnapshotStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s slowSnapshotStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if strings.Contains(key, fmt.Sprintf("/ltx/%d/", backup.SnapshotLevel)) && s.paused.Load() {
 		select {
@@ -933,6 +966,7 @@ func TestWritesAcceptedWhileSnapshotUploads(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 		c.BackupSnapshotInterval = time.Millisecond
 		c.MaxUnsynced = 500 * time.Millisecond

@@ -130,34 +130,39 @@ type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// markManifestPending sets the flag of id and increments its generation, so
+// a writer that read an earlier generation cannot clear this flag.
 func markManifestPending(ctx context.Context, x execer, id string) error {
 	_, err := x.ExecContext(ctx,
-		`INSERT INTO backups (database_id, updated_at, manifest_pending) VALUES (?, 0, 1)
-		ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1`, id)
+		`INSERT INTO backups (database_id, updated_at, manifest_pending, manifest_gen) VALUES (?, 0, 1, 1)
+		ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1, manifest_gen = manifest_gen + 1`, id)
 	return err
 }
 
-// ClearManifestPending clears the flag of id only if the manifest written
-// matches the current row: the databases row of id has updated_at = ms(written),
-// or no unpurged row exists for id. Callers pass the zero time when they found
-// no row. A missing backups row is not an error.
-func (s *Store) ClearManifestPending(ctx context.Context, id string, written time.Time) error {
+// ClearManifestPending clears the flag of id only if it was not set again
+// after the writer read generation gen with ManifestPending, and the manifest
+// written matches the current row: the databases row of id has updated_at =
+// ms(written), or no unpurged row exists for id. Callers pass the zero time
+// when they found no row. A missing backups row is not an error.
+func (s *Store) ClearManifestPending(ctx context.Context, id string, written time.Time, gen int64) error {
 	_, err := s.w.ExecContext(ctx,
-		`UPDATE backups SET manifest_pending = 0 WHERE database_id = ?1 AND (
+		`UPDATE backups SET manifest_pending = 0 WHERE database_id = ?1 AND manifest_gen = ?3 AND (
 			EXISTS (SELECT 1 FROM databases WHERE id = ?1 AND updated_at = ?2)
 			OR NOT EXISTS (SELECT 1 FROM databases WHERE id = ?1 AND purged_at IS NULL))`,
-		id, ms(written))
+		id, ms(written), gen)
 	return err
 }
 
-// ManifestPending reports whether id is flagged; false when it has no backups row.
-func (s *Store) ManifestPending(ctx context.Context, id string) (bool, error) {
+// ManifestPending reports whether id is flagged, and the generation of the
+// flag for ClearManifestPending. It returns false and 0 when id has no
+// backups row. A writer reads it before reading what it writes.
+func (s *Store) ManifestPending(ctx context.Context, id string) (pending bool, gen int64, err error) {
 	var p int64
-	err := s.r.QueryRowContext(ctx, `SELECT manifest_pending FROM backups WHERE database_id = ?`, id).Scan(&p)
+	err = s.r.QueryRowContext(ctx, `SELECT manifest_pending, manifest_gen FROM backups WHERE database_id = ?`, id).Scan(&p, &gen)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, 0, nil
 	}
-	return p != 0, err
+	return p != 0, gen, err
 }
 
 // ListManifestPending returns the ids flagged by MarkManifestPending, in id order.

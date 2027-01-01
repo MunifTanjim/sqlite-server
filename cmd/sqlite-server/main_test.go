@@ -29,7 +29,7 @@ func TestVersionCommand(t *testing.T) {
 
 func TestRecoverRejectsUnknownLogFormat(t *testing.T) {
 	dir := t.TempDir()
-	err := run([]string{"recover", "--backup-url", "file://" + dir, "--data-dir", dir + "/data", "--engine-lib", dir + "/missing", "--log-format", "xml"})
+	err := run([]string{"recover", "--node-id", "n1", "--backup-url", "file://" + dir, "--data-dir", dir + "/data", "--engine-lib", dir + "/missing", "--log-format", "xml"})
 	if err == nil || !strings.Contains(err.Error(), "log-format") {
 		t.Fatalf("err = %v, want a log-format error", err)
 	}

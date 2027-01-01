@@ -39,7 +39,10 @@ type Database struct {
 
 	State string // StateActive | StateOffloaded | StateReleased
 	// LastUsedAt is nil until the database is first touched.
-	LastUsedAt      *time.Time
+	LastUsedAt *time.Time
+	// OwnerGeneration is the generation of the ownership record this node
+	// holds for the database; zero without backups or for a database created
+	// before ownership records.
 	OwnerGeneration int64
 	// Offload is where the last offload left the database's backup; nil if
 	// it was never offloaded. MarkRestored clears it; SetState keeps it.
@@ -101,8 +104,32 @@ func Open(path string) (*Store, error) {
 	return &Store{r: r, w: w, states: newStateQueue(w), dbs: newRowCache[Database](cacheSize), toks: newRowCache[Token](cacheSize)}, nil
 }
 
+// OpenReadOnly opens the meta database at path for reads only, without
+// migrating it, for a copy of another node's meta database. The file must not
+// change while it is open. Writes through the returned store fail, and
+// queries that need columns newer than the file's schema fail too;
+// ListUsageRows works on any schema since the usage table was added.
+func OpenReadOnly(path string) (*Store, error) {
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Set("immutable", "1")
+	dsn := (&url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath(), RawQuery: q.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{r: db, w: db, dbs: newRowCache[Database](cacheSize), toks: newRowCache[Token](cacheSize)}, nil
+}
+
 // Close writes the queued backup states, then closes the connections.
 func (s *Store) Close() error {
+	if s.states == nil { // OpenReadOnly
+		return s.r.Close()
+	}
 	s.states.close()
 	return errors.Join(s.r.Close(), s.w.Close())
 }
@@ -146,8 +173,8 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, ms(d.CreatedAt))
+		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, updated_at, owner_generation) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, ms(d.CreatedAt), d.OwnerGeneration)
 	if isConstraint(err) {
 		return ErrExists
 	}
@@ -493,15 +520,99 @@ func requireAffected(res sql.Result, err error) error {
 	return nil
 }
 
+// CreateToken records t and flags the manifest of its database pending, since
+// the manifest lists the database's tokens.
 func (s *Store) CreateToken(ctx context.Context, t Token) error {
 	defer s.toks.remove(t.JTI)
-	_, err := s.w.ExecContext(ctx,
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		t.JTI, t.DatabaseID, t.TenantID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt))
 	if isConstraint(err) {
 		return ErrExists
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if t.DatabaseID != "" {
+		if err := markManifestPending(ctx, tx, t.DatabaseID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteToken removes the token jti and flags the manifest of its database
+// pending. It returns ErrNotFound for an unknown jti.
+func (s *Store) DeleteToken(ctx context.Context, jti string) error {
+	return s.changeToken(ctx, jti, `DELETE FROM tokens WHERE jti = ?`, jti)
+}
+
+// changeToken runs query, which changes the token jti, and flags the
+// manifest of the token's database pending in the same transaction.
+func (s *Store) changeToken(ctx context.Context, jti, query string, args ...any) error {
+	defer s.toks.remove(jti)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var dbID string
+	err = tx.QueryRowContext(ctx, `SELECT database_id FROM tokens WHERE jti = ?`, jti).Scan(&dbID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	if dbID != "" {
+		if err := markManifestPending(ctx, tx, dbID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListTokens returns every token of database dbID, revoked and expired ones
+// included, by creation time then jti.
+func (s *Store) ListTokens(ctx context.Context, dbID string) ([]Token, error) {
+	rows, err := s.r.QueryContext(ctx,
+		`SELECT `+tokenCols+` FROM tokens WHERE database_id = ? ORDER BY created_at, jti`, dbID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Token
+	for rows.Next() {
+		t, err := scanToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+const tokenCols = `jti, database_id, tenant_id, access, created_at, expires_at, revoked_at`
+
+func scanToken(r interface{ Scan(...any) error }) (Token, error) {
+	var t Token
+	var created int64
+	var exp, rev sql.NullInt64
+	if err := r.Scan(&t.JTI, &t.DatabaseID, &t.TenantID, &t.Access, &created, &exp, &rev); err != nil {
+		return Token{}, err
+	}
+	t.CreatedAt = toTime(created)
+	t.ExpiresAt = toTimePtr(exp)
+	t.RevokedAt = toTimePtr(rev)
+	return t, nil
 }
 
 func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
@@ -520,28 +631,17 @@ func (s *Store) GetToken(ctx context.Context, jti string) (Token, error) {
 }
 
 func (s *Store) queryToken(ctx context.Context, jti string) (Token, error) {
-	var t Token
-	var created int64
-	var exp, rev sql.NullInt64
-	err := s.r.QueryRowContext(ctx,
-		`SELECT jti, database_id, tenant_id, access, created_at, expires_at, revoked_at FROM tokens WHERE jti = ?`, jti).
-		Scan(&t.JTI, &t.DatabaseID, &t.TenantID, &t.Access, &created, &exp, &rev)
+	t, err := scanToken(s.r.QueryRowContext(ctx, `SELECT `+tokenCols+` FROM tokens WHERE jti = ?`, jti))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Token{}, ErrNotFound
 	}
-	if err != nil {
-		return Token{}, err
-	}
-	t.CreatedAt = toTime(created)
-	t.ExpiresAt = toTimePtr(exp)
-	t.RevokedAt = toTimePtr(rev)
-	return t, nil
+	return t, err
 }
 
+// RevokeToken sets revoked_at of the token jti and flags the manifest of its
+// database pending. It returns ErrNotFound for an unknown jti.
 func (s *Store) RevokeToken(ctx context.Context, jti string, now time.Time) error {
-	defer s.toks.remove(jti)
-	res, err := s.w.ExecContext(ctx, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
-	return requireAffected(res, err)
+	return s.changeToken(ctx, jti, `UPDATE tokens SET revoked_at = ? WHERE jti = ?`, ms(now), jti)
 }
 
 // ListAllDatabases returns every database row, deleted and purged ones

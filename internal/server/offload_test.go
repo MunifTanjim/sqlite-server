@@ -34,6 +34,7 @@ func TestRestartCleansLeftoversAndKeepsLastUse(t *testing.T) {
 		c.DataDir = dir
 		c.KeyFile = filepath.Join(dir, "token-key.pem")
 		c.BackupURL = url
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 	}
 	f := newFixtureWith(t, mod)

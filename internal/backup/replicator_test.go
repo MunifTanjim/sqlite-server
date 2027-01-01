@@ -101,6 +101,12 @@ func (s *failStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) 
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
 }
 
+func (s *failStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
 func (s *failStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if err := s.wait(ctx, "put", key); err != nil {
 		return err
@@ -1144,6 +1150,10 @@ func (panicStore) PutIfNotExist(context.Context, string, io.Reader) error {
 	panic("injected put panic")
 }
 
+func (panicStore) PutIfVersion(context.Context, string, io.Reader, string) error {
+	panic("injected put panic")
+}
+
 func TestLoopPanicStopsReplicating(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Store = panicStore{o.Store} })
 	db := h.open("a")
@@ -1164,6 +1174,10 @@ func (panicAfterReadStore) Put(ctx context.Context, key string, r io.Reader) err
 }
 
 func (s panicAfterReadStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.Put(ctx, key, r)
+}
+
+func (s panicAfterReadStore) PutIfVersion(ctx context.Context, key string, r io.Reader, _ string) error {
 	return s.Put(ctx, key, r)
 }
 
@@ -2019,6 +2033,12 @@ func (s togglePanicStore) Put(ctx context.Context, key string, r io.Reader) erro
 
 func (s togglePanicStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
 	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s togglePanicStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
 }
 
 func (s togglePanicStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {

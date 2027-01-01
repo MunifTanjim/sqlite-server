@@ -24,6 +24,9 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/tier"
 )
 
+// ownerTimeout bounds each write or delete of an ownership record.
+const ownerTimeout = 10 * time.Second
+
 const (
 	maxBodyBytes       = 1 << 20
 	defaultMaxSize     = 1 << 30
@@ -40,6 +43,8 @@ type Deps struct {
 	Meter    *metering.Meter
 	// Backups is nil when backups are disabled.
 	Backups *backup.Service
+	// NodeID names this node in ownership records; required with Backups.
+	NodeID string
 	// Tier offloads databases; nil disables the offload endpoint like
 	// disabled backups do.
 	Tier *tier.Tierer
@@ -195,9 +200,26 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = meta.NewID()
 	}
+	if !meta.ValidID(id) {
+		writeErr(w, http.StatusBadRequest, "invalid database id")
+		return
+	}
 	created := h.d.Now().UTC()
 	db := meta.Database{ID: id, TenantID: req.TenantID, CreatedAt: created, UpdatedAt: created, MaxSizeBytes: max}
-	switch err := h.d.Store.CreateDatabase(r.Context(), db); {
+	if h.d.Backups != nil {
+		// The ownership record is created first: creating it if absent is
+		// what makes the id unique across the nodes sharing the bucket.
+		if !h.createOwner(w, r, id) {
+			return
+		}
+		db.OwnerGeneration = 1
+	}
+	err := h.d.Store.CreateDatabase(r.Context(), db)
+	if err != nil && h.d.Backups != nil {
+		// Free the id again; the row that would own the record is not there.
+		h.deleteOwner(r, id)
+	}
+	switch {
 	case err == nil:
 		h.writeManifest(r, id)
 		writeJSON(w, http.StatusCreated, toJSON(db))
@@ -207,6 +229,43 @@ func (h *handler) createDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "database already exists")
 	default:
 		internalErr(w, r, err)
+	}
+}
+
+// createOwner creates the ownership record of a new database id, owned by
+// this node at generation 1. On failure it writes the response and returns
+// false.
+func (h *handler) createOwner(w http.ResponseWriter, r *http.Request, id string) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), ownerTimeout)
+	defer cancel()
+	o := backup.Owner{Node: h.d.NodeID, Generation: 1, State: backup.OwnerOwned}
+	err := backup.CreateOwner(ctx, h.d.Backups.Store(), id, o)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, backup.ErrExists) {
+		internalErr(w, r, fmt.Errorf("create owner of %s: %w", id, err))
+		return false
+	}
+	// A local row means a duplicate on this node, reported as before.
+	switch _, err := h.d.Store.GetDatabaseIncludingDeleted(r.Context(), id); {
+	case err == nil:
+		writeErr(w, http.StatusConflict, "database already exists")
+	case errors.Is(err, meta.ErrNotFound):
+		writeErr(w, http.StatusConflict, "database id already exists on another node")
+	default:
+		internalErr(w, r, err)
+	}
+	return false
+}
+
+// deleteOwner removes the ownership record a failed create wrote. A failure
+// is logged; the record then blocks the id until removed by hand.
+func (h *handler) deleteOwner(r *http.Request, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), ownerTimeout)
+	defer cancel()
+	if err := h.d.Backups.Store().Delete(ctx, backup.OwnerKey(id)); err != nil {
+		slog.Error("admin: remove owner record of failed create", "db", id, "err", err)
 	}
 }
 
@@ -348,7 +407,8 @@ func (h *handler) createToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
-	if _, err := h.d.Store.GetDatabase(r.Context(), *req.DatabaseID); err != nil {
+	d, err := h.d.Store.GetDatabase(r.Context(), *req.DatabaseID)
+	if err != nil {
 		if errors.Is(err, meta.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "database not found")
 		} else {
@@ -356,24 +416,77 @@ func (h *handler) createToken(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	c := auth.Claims{DatabaseID: *req.DatabaseID, Access: req.Access}
+	if d.State == meta.StateReleased {
+		writeNotOnNode(w)
+		return
+	}
+	c := auth.Claims{DatabaseID: d.ID, Access: req.Access}
 	tok, jti, err := h.d.Issuer.Issue(r.Context(), c, time.Duration(req.ExpiresInSeconds)*time.Second)
 	if err != nil {
 		internalErr(w, r, err)
+		return
+	}
+	// The manifest carries the token before it is handed out, so a node that
+	// adopts the database accepts it.
+	if err := h.writeTokenManifest(r, d.ID); err != nil {
+		slog.Error("admin: write manifest after token create; token removed", "db", d.ID, "err", err)
+		if derr := h.d.Store.DeleteToken(context.WithoutCancel(r.Context()), jti); derr != nil {
+			slog.Error("admin: remove token of failed create", "db", d.ID, "jti", jti, "err", derr)
+		}
+		writeErr(w, http.StatusServiceUnavailable, "could not record token in backup")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"token": tok, "jti": jti})
 }
 
 func (h *handler) revokeToken(w http.ResponseWriter, r *http.Request) {
-	switch err := h.d.Store.RevokeToken(r.Context(), r.PathValue("jti"), h.d.Now()); {
+	jti := r.PathValue("jti")
+	t, err := h.d.Store.GetToken(r.Context(), jti)
+	if err == nil {
+		var d meta.Database
+		d, err = h.d.Store.GetDatabaseIncludingDeleted(r.Context(), t.DatabaseID)
+		if err == nil && d.State == meta.StateReleased {
+			writeNotOnNode(w)
+			return
+		}
+		if errors.Is(err, meta.ErrNotFound) {
+			err = nil // a token of an unknown database is still revoked
+		}
+	}
+	if err == nil {
+		err = h.d.Store.RevokeToken(r.Context(), jti, h.d.Now())
+	}
+	switch {
 	case err == nil:
-		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "token not found")
+		return
 	default:
 		internalErr(w, r, err)
+		return
 	}
+	// The revocation is recorded and its manifest flagged; on failure the
+	// sweeper retries the write.
+	if err := h.writeTokenManifest(r, t.DatabaseID); err != nil {
+		slog.Error("admin: write manifest after token revoke; the sweeper retries", "db", t.DatabaseID, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "could not record token revocation in backup")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeTokenManifest writes the manifest of database id after a token change
+// when backups are enabled.
+func (h *handler) writeTokenManifest(r *http.Request, id string) error {
+	if h.d.Backups == nil {
+		return nil
+	}
+	return h.d.Backups.WriteManifestOf(r.Context(), id)
+}
+
+// writeNotOnNode answers a request for a database this node released.
+func writeNotOnNode(w http.ResponseWriter) {
+	writeJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "database is not on this node", "code": "database_not_on_node"})
 }
 
 var monthRE = regexp.MustCompile(`^\d{4}-(0[1-9]|1[0-2])$`)

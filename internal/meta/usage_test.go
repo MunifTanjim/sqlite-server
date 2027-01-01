@@ -1,7 +1,11 @@
 package meta
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
@@ -236,5 +240,159 @@ func TestSetStoragesSkipsDeleted(t *testing.T) {
 	}
 	if bytes != 7 || sampled != 5 {
 		t.Errorf("deleted row changed: bytes=%d sampled=%d", bytes, sampled)
+	}
+}
+
+func TestListUsageRows(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	mkDB(t, s, "b", "t1")
+	if err := s.ApplyUsage(ctx, []UsageDelta{
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-12", RowsRead: 5, RowsWritten: 2, Active: true},
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-11", RowsRead: 7},
+		{DatabaseID: "b", TenantID: "t1", Month: "2026-12", RowsRead: 1},
+	}, time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResetQuotaUsage(ctx, "a", "2026-12"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListUsageRows(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Usage{
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-11", RowsRead: 7, QuotaRowsRead: 7, UpdatedAt: time.UnixMilli(5000)},
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-12", RowsRead: 5, RowsWritten: 2, Active: true, UpdatedAt: time.UnixMilli(5000)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows\n got %+v\nwant %+v", got, want)
+	}
+	if got, err := s.ListUsageRows(ctx, "none"); err != nil || len(got) != 0 {
+		t.Fatalf("unknown: %v, %v", got, err)
+	}
+}
+
+func TestInsertUsageRowsReplaces(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	mkDB(t, s, "b", "t1")
+	if err := s.ApplyUsage(ctx, []UsageDelta{
+		{DatabaseID: "a", TenantID: "t1", Month: "2026-10", RowsRead: 99},
+		{DatabaseID: "b", TenantID: "t1", Month: "2026-10", RowsRead: 1},
+	}, time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	rows := []Usage{
+		{Month: "2026-11", RowsRead: 7, RowsWritten: 1, QuotaRowsRead: 3, QuotaRowsWritten: 0, UpdatedAt: time.UnixMilli(6000)},
+		{Month: "2026-12", RowsRead: 5, Active: true, UpdatedAt: time.UnixMilli(6000)},
+	}
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertUsageRows(ctx, tx, "a", "t2", rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListUsageRows(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Usage{
+		{DatabaseID: "a", TenantID: "t2", Month: "2026-11", RowsRead: 7, RowsWritten: 1, QuotaRowsRead: 3, UpdatedAt: time.UnixMilli(6000)},
+		{DatabaseID: "a", TenantID: "t2", Month: "2026-12", RowsRead: 5, Active: true, UpdatedAt: time.UnixMilli(6000)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows\n got %+v\nwant %+v", got, want)
+	}
+	if b, err := s.ListUsageRows(ctx, "b"); err != nil || len(b) != 1 || b[0].RowsRead != 1 {
+		t.Fatalf("other database touched: %+v, %v", b, err)
+	}
+}
+
+func TestOpenReadOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	if err := s.ApplyUsage(ctx, []UsageDelta{{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 4}}, time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(t.TempDir(), "snap.db")
+	if err := s.SnapshotTo(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	before, err := os.ReadFile(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := OpenReadOnly(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ro.ListUsageRows(ctx, "a")
+	if err != nil || len(got) != 1 || got[0].RowsRead != 4 {
+		t.Fatalf("rows %+v, %v", got, err)
+	}
+	if err := ro.ApplyUsage(ctx, []UsageDelta{{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 1}}, time.UnixMilli(6000)); err == nil {
+		t.Fatal("write through a read-only store succeeded")
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("read-only open changed the file")
+	}
+	entries, err := os.ReadDir(filepath.Dir(snap))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("files beside the snapshot: %v", entries)
+	}
+}
+
+// A meta database at an older schema, without the newest columns, still
+// yields its usage rows read-only.
+func TestOpenReadOnlyOlderSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO usage (database_id, month, tenant_id, rows_read, updated_at) VALUES ('a', '2026-12', 't1', 3, 5000)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	got, err := ro.ListUsageRows(context.Background(), "a")
+	if err != nil || len(got) != 1 || got[0].RowsRead != 3 || got[0].TenantID != "t1" {
+		t.Fatalf("rows %+v, %v", got, err)
 	}
 }

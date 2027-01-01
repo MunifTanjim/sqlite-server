@@ -38,7 +38,7 @@ sqlite-server token-key --key-file token-key.pem
 
 The key is a secret you manage: the server never generates or backs it up, and refuses to start without it. Deliver it from the secret manager to `/etc/sqlite-server/token-key.pem` (mode 0640, owner `root`, group `sqlite-server`; `setup.sh` creates the directory and does not create the key). `SQLITE_SERVER_KEY_FILE` in `env.example` points there. If the key is lost, every client token must be reissued.
 
-Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`) and `SQLITE_SERVER_BACKUP_URL`. Then:
+Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`), and for backups `SQLITE_SERVER_NODE_ID` and `SQLITE_SERVER_BACKUP_URL`. Then:
 
 ```sh
 sudo ./install.sh sqlite-server-<version>-linux-amd64.tar.gz
@@ -107,7 +107,7 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 
 ## Recover on this host
 
-If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL`, so the command below passes it from the env file. systemd loads the env file; do not `source` it in a shell.
+If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. systemd loads the env file; do not `source` it in a shell.
 
 Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is restored.
 
@@ -116,7 +116,7 @@ sudo systemctl stop sqlite-server
 sudo systemd-run --wait --pty -p User=sqlite-server -p EnvironmentFile=/etc/sqlite-server/env \
   -p RequiresMountsFor=/var/lib/sqlite-server \
   -p ReadWritePaths="/var/lib/sqlite-server /var/lib/sqlite-server-tmp" -p ProtectSystem=strict \
-  /bin/sh -c 'exec /opt/sqlite-server/current/bin/sqlite-server recover --backup-url "$SQLITE_SERVER_BACKUP_URL" --data-dir /var/lib/sqlite-server'
+  /bin/sh -c 'exec /opt/sqlite-server/current/bin/sqlite-server recover --node-id "$SQLITE_SERVER_NODE_ID" --backup-url "$SQLITE_SERVER_BACKUP_URL" --data-dir /var/lib/sqlite-server'
 sudo systemctl start sqlite-server
 ```
 

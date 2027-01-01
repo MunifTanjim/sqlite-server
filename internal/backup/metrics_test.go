@@ -75,7 +75,7 @@ func TestPendingManifestsAfterSweep(t *testing.T) {
 
 func TestMetaBackupLastSuccess(t *testing.T) {
 	h := newHarness(t, nil)
-	mb := &MetaBackup{Store: h.store, Meta: h.meta, MetaPath: h.metaPath}
+	mb := &MetaBackup{Store: h.store, NodeID: "n1", Meta: h.meta, MetaPath: h.metaPath}
 	if !mb.LastSuccess().IsZero() {
 		t.Fatalf("LastSuccess before an upload = %v", mb.LastSuccess())
 	}

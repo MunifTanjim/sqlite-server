@@ -29,7 +29,8 @@ func SetManifestTimeout(d time.Duration) (restore func()) {
 }
 
 // Manifest describes a database in its backup, so the meta database can be
-// rebuilt from the bucket alone. DeletedAt is nil for a live database.
+// rebuilt from the bucket alone, and another node can adopt the database with
+// its tokens. DeletedAt is nil for a live database.
 type Manifest struct {
 	ID               string     `json:"id"`
 	TenantID         string     `json:"tenant_id"`
@@ -44,16 +45,39 @@ type Manifest struct {
 	// the database at that TXID. Both are absent otherwise.
 	OffloadTXID     uint64 `json:"offload_txid,omitempty"`
 	OffloadChecksum *int64 `json:"offload_checksum,omitempty"`
+	// Tokens is every token of the database, revoked and expired ones
+	// included, so a revocation survives a move to another node. Manifests
+	// written before tokens were recorded have none.
+	Tokens []ManifestToken `json:"tokens"`
+	// Usage is every usage row of the database, all months. Only the
+	// manifest a release writes carries it; others omit it.
+	Usage []ManifestUsage `json:"usage,omitempty"`
 }
 
-// ManifestOf returns the manifest of a meta database row. Its times are in
-// UTC, truncated to the millisecond like the meta database stores them.
-func ManifestOf(d meta.Database) Manifest {
-	var deleted *time.Time
-	if d.DeletedAt != nil {
-		t := manifestTime(*d.DeletedAt)
-		deleted = &t
-	}
+// ManifestToken is a token record in a manifest. Database tokens carry no
+// tenant.
+type ManifestToken struct {
+	JTI       string     `json:"jti"`
+	Access    string     `json:"access"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+}
+
+// ManifestUsage is one month's usage row of a database in a manifest.
+type ManifestUsage struct {
+	Month            string `json:"month"`
+	RowsRead         uint64 `json:"rows_read"`
+	RowsWritten      uint64 `json:"rows_written"`
+	QuotaRowsRead    uint64 `json:"quota_rows_read"`
+	QuotaRowsWritten uint64 `json:"quota_rows_written"`
+	Active           bool   `json:"active"`
+}
+
+// ManifestOf returns the manifest of a meta database row with its tokens and
+// usage rows; nil usage omits usage. Its times are in UTC, truncated to the
+// millisecond like the meta database stores them.
+func ManifestOf(d meta.Database, tokens []meta.Token, usage []meta.Usage) Manifest {
 	m := Manifest{
 		ID:               d.ID,
 		TenantID:         d.TenantID,
@@ -61,14 +85,42 @@ func ManifestOf(d meta.Database) Manifest {
 		RowsReadQuota:    d.RowsReadQuota,
 		RowsWrittenQuota: d.RowsWrittenQuota,
 		CreatedAt:        manifestTime(d.CreatedAt),
-		DeletedAt:        deleted,
+		DeletedAt:        manifestTimePtr(d.DeletedAt),
 		UpdatedAt:        manifestTime(d.UpdatedAt),
+		Tokens:           make([]ManifestToken, 0, len(tokens)),
 	}
 	if d.State == meta.StateOffloaded && d.Offload != nil {
 		sum := d.Offload.Checksum
 		m.OffloadTXID, m.OffloadChecksum = d.Offload.TXID, &sum
 	}
+	for _, t := range tokens {
+		m.Tokens = append(m.Tokens, ManifestToken{
+			JTI:       t.JTI,
+			Access:    t.Access,
+			CreatedAt: manifestTime(t.CreatedAt),
+			ExpiresAt: manifestTimePtr(t.ExpiresAt),
+			RevokedAt: manifestTimePtr(t.RevokedAt),
+		})
+	}
+	for _, u := range usage {
+		m.Usage = append(m.Usage, ManifestUsage{
+			Month:            u.Month,
+			RowsRead:         u.RowsRead,
+			RowsWritten:      u.RowsWritten,
+			QuotaRowsRead:    u.QuotaRowsRead,
+			QuotaRowsWritten: u.QuotaRowsWritten,
+			Active:           u.Active,
+		})
+	}
 	return m
+}
+
+func manifestTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := manifestTime(*t)
+	return &v
 }
 
 func manifestTime(t time.Time) time.Time { return t.Truncate(time.Millisecond).UTC() }
@@ -81,30 +133,40 @@ func writeManifest(ctx context.Context, st Store, m Manifest) error {
 	return st.Put(ctx, ManifestKey(m.ID), bytes.NewReader(b))
 }
 
-// writeManifestOf writes the manifest of the current meta row of id. It
-// returns the zero time, with nothing written, when the row does not exist
-// or is purged; otherwise it returns the updated_at of the row it wrote.
-// After the write it re-reads the row: if an update landed in between, the
-// stored manifest may be older than the row, so it writes once more. Callers
-// log failures.
-func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string) (written time.Time, err error) {
+// writeManifestOf writes the manifest of the current meta row of id, with
+// its tokens, and with its usage rows when withUsage is set. It returns the
+// zero time, with nothing written, when the row does not exist or is purged;
+// otherwise it returns the updated_at of the row it wrote. It also returns
+// the generation of the manifest flag read before the row, for
+// ClearManifestPending. After the write it checks the row and the flag: if a
+// change landed in between, the stored manifest may be older than the meta
+// database, so it writes once more. Callers log failures.
+func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, withUsage bool) (written time.Time, gen int64, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
+		_, g, err := ms.ManifestPending(ctx, id)
+		if err != nil {
+			return time.Time{}, 0, fmt.Errorf("read manifest pending: %w", err)
+		}
 		d, err := manifestRow(ctx, ms, id)
 		if err != nil {
-			return time.Time{}, err
+			return time.Time{}, 0, err
 		}
 		if d == nil || d.PurgedAt != nil {
-			return time.Time{}, nil
+			return time.Time{}, g, nil
 		}
-		if attempt > 0 && d.UpdatedAt.Equal(written) {
-			return written, nil
+		if attempt > 0 && g == gen && d.UpdatedAt.Equal(written) {
+			return written, gen, nil
 		}
-		if err := putManifest(ctx, st, ManifestOf(*d)); err != nil {
-			return time.Time{}, err
+		m, err := manifestFor(ctx, ms, *d, withUsage)
+		if err != nil {
+			return time.Time{}, 0, err
 		}
-		written = d.UpdatedAt
+		if err := putManifest(ctx, st, m); err != nil {
+			return time.Time{}, 0, err
+		}
+		written, gen = d.UpdatedAt, g
 	}
-	return written, nil
+	return written, gen, nil
 }
 
 // manifestRow reads the row of id, or returns nil when it does not exist.
@@ -121,25 +183,54 @@ func manifestRow(ctx context.Context, ms *meta.Store, id string) (*meta.Database
 	return &d, nil
 }
 
+// manifestFor returns the manifest of row d with its tokens, and with its
+// usage rows when withUsage is set.
+func manifestFor(ctx context.Context, ms *meta.Store, d meta.Database, withUsage bool) (Manifest, error) {
+	ctx, cancel := context.WithTimeout(ctx, manifestTimeout)
+	defer cancel()
+	tokens, err := ms.ListTokens(ctx, d.ID)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("read tokens: %w", err)
+	}
+	var usage []meta.Usage
+	if withUsage {
+		if usage, err = ms.ListUsageRows(ctx, d.ID); err != nil {
+			return Manifest{}, fmt.Errorf("read usage: %w", err)
+		}
+	}
+	return ManifestOf(d, tokens, usage), nil
+}
+
 func putManifest(ctx context.Context, st Store, m Manifest) error {
 	ctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	defer cancel()
 	return writeManifest(ctx, st, m)
 }
 
-// WriteManifestOf writes the manifest of the current meta row of id and
-// clears its pending flag for the version written. It holds the id lock
-// throughout, so writes for one id cannot land out of order and cannot follow
-// Purge. The wait for the lock is bounded by manifestTimeout. It uploads
-// nothing when the flag is not set, or when the row does not exist or is
-// purged.
+// WriteManifestOf writes the manifest of the current meta row of id, with its
+// tokens but not its usage, and clears its pending flag for the version
+// written. It holds the id lock throughout, so writes for one id cannot land
+// out of order and cannot follow Purge; a write that finds the flag set again
+// meanwhile leaves it set, so the next write carries the change. The wait for
+// the lock is bounded by manifestTimeout. It uploads nothing when the flag is
+// not set, or when the row does not exist or is purged.
 func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
 	return s.writeManifestLocked(ctx, id, false)
+}
+
+// WriteManifestWithUsage is WriteManifestOf that writes even when the flag is
+// not set and includes every usage row of the database, as a release needs.
+func (s *Service) WriteManifestWithUsage(ctx context.Context, id string) error {
+	return s.writeManifestOpts(ctx, id, true, true)
 }
 
 // writeManifestLocked is WriteManifestOf; with force set it writes the
 // manifest even when the pending flag is not set.
 func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool) error {
+	return s.writeManifestOpts(ctx, id, force, false)
+}
+
+func (s *Service) writeManifestOpts(ctx context.Context, id string, force, withUsage bool) error {
 	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	unlock, err := s.locks.lock(lctx, id)
 	cancel()
@@ -148,7 +239,7 @@ func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool
 	}
 	defer unlock()
 	if !force {
-		pending, err := s.o.Meta.ManifestPending(ctx, id)
+		pending, _, err := s.o.Meta.ManifestPending(ctx, id)
 		if err != nil {
 			return fmt.Errorf("read manifest pending: %w", err)
 		}
@@ -156,11 +247,13 @@ func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool
 			return nil
 		}
 	}
-	written, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id)
+	// writeManifestOf reads the generation before the row and tokens, so a
+	// change that commits after that read makes the clear below a no-op.
+	written, gen, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id, withUsage)
 	if err != nil {
 		return err
 	}
-	if err := s.o.Meta.ClearManifestPending(ctx, id, written); err != nil {
+	if err := s.o.Meta.ClearManifestPending(ctx, id, written, gen); err != nil {
 		return fmt.Errorf("clear manifest pending: %w", err)
 	}
 	return nil

@@ -54,6 +54,16 @@ func (s *failingStore) PutIfNotExist(ctx context.Context, key string, r io.Reade
 	return s.Store.PutIfNotExist(ctx, key, r)
 }
 
+func (s *failingStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	if h := s.putHook.Load(); h != nil {
+		(*h)(key)
+	}
+	if s.fail.Load() {
+		return errPut
+	}
+	return s.Store.PutIfVersion(ctx, key, r, version)
+}
+
 // Get counts every call in gets and, when getHook is set, calls it first;
 // an error from the hook fails the Get.
 func (s *failingStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -64,6 +74,17 @@ func (s *failingStore) Get(ctx context.Context, key string) (io.ReadCloser, erro
 		}
 	}
 	return s.Store.Get(ctx, key)
+}
+
+// GetVersioned counts and hooks like Get.
+func (s *failingStore) GetVersioned(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	s.gets.Add(1)
+	if h := s.getHook.Load(); h != nil {
+		if err := (*h)(ctx, key); err != nil {
+			return nil, "", err
+		}
+	}
+	return s.Store.GetVersioned(ctx, key)
 }
 
 // clock is a settable time source.

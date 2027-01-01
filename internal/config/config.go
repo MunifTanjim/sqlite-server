@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,13 @@ import (
 )
 
 const minAdminTokenLen = 32
+
+const nodeIDPattern = `^[a-z0-9][a-z0-9-]{0,62}$`
+
+var nodeIDRe = regexp.MustCompile(nodeIDPattern)
+
+// ValidNodeID reports whether id is usable as a node id.
+func ValidNodeID(id string) bool { return nodeIDRe.MatchString(id) }
 
 type Config struct {
 	Listen      string
@@ -85,6 +93,9 @@ type Config struct {
 	UsageFlushInterval time.Duration
 	// StorageSampleInterval is how often the size of open databases is sampled.
 	StorageSampleInterval time.Duration
+	// NodeID names this node in the backup bucket; it is required with
+	// BackupURL.
+	NodeID string
 	// BackupURL is the bucket URL backups are written to; empty disables backups.
 	BackupURL string
 	// BackupSyncInterval is how often new WAL frames are shipped.
@@ -257,6 +268,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
 	fs.DurationVar(&c.StorageSampleInterval, "storage-sample-interval", c.StorageSampleInterval, "interval for sampling database sizes")
+	fs.StringVar(&c.NodeID, "node-id", "", "node id used in backup bucket keys (lowercase letters, digits and hyphens, at most 63 characters); required with --backup-url")
 	fs.StringVar(&c.BackupURL, "backup-url", "", "backup bucket URL (file://, s3://, gs://, azblob://); empty disables backups")
 	fs.DurationVar(&c.BackupSyncInterval, "backup-sync-interval", c.BackupSyncInterval, "interval for shipping new changes to the backup bucket")
 	fs.DurationVar(&c.MaxUnsynced, "max-unsynced", c.MaxUnsynced, "refuse a database's writes once they have waited this long for a backup sync")
@@ -379,6 +391,12 @@ func (c Config) validateLimits() error {
 		if n.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)
 		}
+	}
+	if c.BackupURL != "" && c.NodeID == "" {
+		return errors.New("config: node-id is required with backup-url")
+	}
+	if c.NodeID != "" && !ValidNodeID(c.NodeID) {
+		return fmt.Errorf("config: node-id must match %s, got %q", nodeIDPattern, c.NodeID)
 	}
 	if c.OffloadAfter < 0 {
 		return fmt.Errorf("config: offload-after must not be negative, got %s", c.OffloadAfter)

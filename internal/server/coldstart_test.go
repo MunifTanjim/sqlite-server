@@ -61,6 +61,7 @@ func newColdFixture(t *testing.T, mod func(*config.Config)) *coldFixture {
 	url := "file://" + t.TempDir()
 	cf.fixture = newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = url
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 		if mod != nil {
 			mod(c)
