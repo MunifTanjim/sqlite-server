@@ -44,8 +44,11 @@ type Status struct {
 type Service struct {
 	o Options
 
-	mu       sync.Mutex
-	reps     map[string]*runner
+	mu   sync.Mutex
+	reps map[string]*runner
+	// dead holds the runners whose loop exited without Stop, until Stop or
+	// a new Start for the id. Their databases are open without backups.
+	dead     map[string]*runner
 	deadline time.Time
 
 	// locks serializes manifest writes and Purge per database id.
@@ -74,8 +77,30 @@ type runner struct {
 	cancel context.CancelFunc // cancels the loop's in-flight sync
 	stop   chan struct{}      // closed to end the loop
 	done   chan struct{}      // closed when the loop has returned
-	// onPanic runs after the loop recovers from a panic.
+	// onPanic is run once, by fail, after a panic in the loop or in the
+	// replicator's snapshot goroutine.
 	onPanic func()
+	// failed is closed by fail to end the loop.
+	failed   chan struct{}
+	failOnce sync.Once
+	// stoppedAt is when the loop exited without Stop; nil while it runs or
+	// after a normal stop.
+	stoppedAt atomic.Pointer[time.Time]
+}
+
+// unsyncedAge is the replicator's unsynced age while the loop runs. Once the
+// loop has exited without Stop, nothing will ship new writes, so it is the
+// time since the earlier of the exit and the last clean sync.
+func (ru *runner) unsyncedAge() time.Duration {
+	at := ru.stoppedAt.Load()
+	if at == nil {
+		return ru.rep.unsyncedAge()
+	}
+	from := *at
+	if snap := ru.rep.snap.Load(); snap != nil && !snap.cleanAt.IsZero() && snap.cleanAt.Before(from) {
+		from = snap.cleanAt
+	}
+	return time.Since(from)
 }
 
 func NewService(o Options) *Service {
@@ -91,7 +116,7 @@ func NewService(o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Service{o: o, reps: map[string]*runner{}}
+	return &Service{o: o, reps: map[string]*runner{}, dead: map[string]*runner{}}
 }
 
 func (s *Service) dbPath(id string) string {
@@ -117,23 +142,32 @@ func (s *Service) Start(id string, db engine.DB) {
 		cancel: cancel,
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
+		failed: make(chan struct{}),
 	}
+	rep.onFail = ru.fail
 	// A panicked replicator is dropped, so Status stops reporting it as
 	// replicating, and its connections are closed. Stop then has nothing
 	// to do.
 	ru.onPanic = func() {
+		now := time.Now()
+		ru.stoppedAt.Store(&now)
 		s.mu.Lock()
 		if s.reps[id] == ru {
 			delete(s.reps, id)
+			s.dead[id] = ru
 		}
 		s.mu.Unlock()
 		ru.rep.mu.Lock()
 		ru.rep.closed = true
 		ru.rep.closeConns()
+		if ru.rep.snapCancel != nil {
+			ru.rep.snapCancel()
+		}
 		ru.rep.mu.Unlock()
 	}
 	s.mu.Lock()
 	s.reps[id] = ru
+	delete(s.dead, id)
 	s.mu.Unlock()
 	go ru.loop(ctx, s.o.SyncInterval)
 }
@@ -143,7 +177,7 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 	defer func() {
 		if p := recover(); p != nil {
 			slog.Error("backup: replicator panicked; replication stopped", "id", ru.rep.id, "panic", p, "stack", string(debug.Stack()))
-			ru.onPanic()
+			ru.fail()
 		}
 	}()
 	t := time.NewTicker(interval)
@@ -185,10 +219,21 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ru.stop:
 			return
+		case <-ru.failed:
+			return
 		case <-t.C:
 			attempt()
 		}
 	}
+}
+
+// fail marks the replicator dead after a panic outside the loop, as a panic
+// in the loop does, and ends the loop.
+func (ru *runner) fail() {
+	ru.failOnce.Do(func() {
+		ru.onPanic()
+		close(ru.failed)
+	})
 }
 
 // Stop ends replication of id: it makes a final sync, truncates the WAL and
@@ -204,6 +249,7 @@ func (s *Service) Stop(id string) {
 	s.mu.Lock()
 	ru := s.reps[id]
 	delete(s.reps, id)
+	delete(s.dead, id)
 	deadline := s.deadline
 	s.mu.Unlock()
 	if ru != nil {
@@ -313,4 +359,31 @@ func (s *Service) CaughtUp(id string) bool {
 	ru := s.reps[id]
 	s.mu.Unlock()
 	return ru == nil || ru.rep.caughtUp()
+}
+
+// UnsyncedAge reports how long database id may have held WAL frames that
+// are not shipped, as of the last sync or WAL check, erring high; 0 when
+// every frame is shipped or id has no replicator. After the replicator
+// stopped without Stop, it is the time since the earlier of that stop and
+// the last clean sync, until Stop or a new Start.
+func (s *Service) UnsyncedAge(id string) time.Duration {
+	return s.UnsyncedAgeFunc(id)()
+}
+
+// UnsyncedAgeFunc resolves database id's replicator once and returns a func
+// reporting UnsyncedAge without taking the service lock. The func is valid
+// while the caller holds a dbmanager handle for the database: the replicator
+// lives as long as the database is open. If id has no replicator (never
+// started, or stopped by Stop), the func always returns 0.
+func (s *Service) UnsyncedAgeFunc(id string) func() time.Duration {
+	s.mu.Lock()
+	ru := s.reps[id]
+	if ru == nil {
+		ru = s.dead[id]
+	}
+	s.mu.Unlock()
+	if ru == nil {
+		return func() time.Duration { return 0 }
+	}
+	return ru.unsyncedAge
 }

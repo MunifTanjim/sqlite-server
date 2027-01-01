@@ -15,6 +15,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
+	"github.com/MunifTanjim/sqlite-server/internal/metering"
 )
 
 func newTestStream(t *testing.T, o StreamOptions) *Stream {
@@ -1548,5 +1549,187 @@ func TestFTS5CandidateView(t *testing.T) {
 	mustOK(t, s.Handle(ctx, execReq("INSERT INTO v(v) VALUES('x')")))
 	if got := count(t, s, "SELECT count(*) FROM log"); got != "1" {
 		t.Fatalf("log rows = %s", got)
+	}
+}
+
+// lagStream returns a stream whose backups lag by *lag, with refusals counted
+// in *refused.
+func lagStream(t *testing.T, lag *time.Duration, refused *int, o StreamOptions) *Stream {
+	t.Helper()
+	o.BackupLag = func() time.Duration { return *lag }
+	o.MaxUnsynced = 2 * time.Second
+	o.OnBackupRefused = func() { *refused++ }
+	return newTestStream(t, o)
+}
+
+func TestWritesRefusedWhileBackupLags(t *testing.T) {
+	var lag time.Duration
+	var refused int
+	s := lagStream(t, &lag, &refused, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	lag = 3 * time.Second
+	r := s.Handle(ctx, execReq("INSERT INTO t VALUES(1)"))
+	wantErrCode(t, r, ErrCodeBackupUnavailable.Code)
+	if r.Error.Message != ErrCodeBackupUnavailable.Message {
+		t.Fatalf("message = %q", r.Error.Message)
+	}
+	wantErrCode(t, s.Handle(ctx, execReq("CREATE TABLE u(x)")), "BACKUP_UNAVAILABLE")
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+
+	res := mustOK(t, s.Handle(ctx, batchReq(step("INSERT INTO t VALUES (2)", nil), step("SELECT 1", nil)))).Result.(BatchResult)
+	if res.StepErrors[0] == nil || res.StepErrors[0].Code != "BACKUP_UNAVAILABLE" || res.StepResults[1] == nil {
+		t.Fatalf("batch: %+v", res)
+	}
+	var code string
+	err := s.Cursor(ctx, Batch{Steps: []BatchStep{step("INSERT INTO t VALUES (3)", nil), step("SELECT 1", nil)}}, func(e CursorEntry) error {
+		if e.Error != nil {
+			code = e.Error.Code
+		}
+		return nil
+	})
+	if err != nil || code != "BACKUP_UNAVAILABLE" {
+		t.Fatalf("cursor: err %v code %q", err, code)
+	}
+	wantErrCode(t, s.Handle(ctx, seqReq("SELECT 1; INSERT INTO t VALUES (4)")), "BACKUP_UNAVAILABLE")
+	mustOK(t, s.Handle(ctx, seqReq("SELECT 1; SELECT 2")))
+	if got := count(t, s, "SELECT count(*) FROM t"); got != "0" {
+		t.Fatalf("rows = %s, want 0", got)
+	}
+	if refused != 5 {
+		t.Fatalf("refused = %d, want 5", refused)
+	}
+
+	lag = 2*time.Second - time.Millisecond
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES(1)")))
+}
+
+func TestCommitRefusedWhileBackupLags(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []string{"COMMIT", "END", "end transaction"} {
+		for _, mode := range []string{"execute", "sequence"} {
+			t.Run(end+"/"+mode, func(t *testing.T) {
+				var lag time.Duration
+				var refused int
+				s := lagStream(t, &lag, &refused, StreamOptions{})
+				mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+				mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+				mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES(1)")))
+				lag = 3 * time.Second
+				req := execReq(end)
+				if mode == "sequence" {
+					req = seqReq("SELECT 1; " + end + "; SELECT 2")
+				}
+				wantErrCode(t, s.Handle(ctx, req), "BACKUP_UNAVAILABLE")
+				if s.InTransaction() {
+					t.Fatal("transaction still open")
+				}
+				if refused != 1 {
+					t.Fatalf("refused = %d, want 1", refused)
+				}
+				lag = 0
+				if got := count(t, s, "SELECT count(*) FROM t"); got != "0" {
+					t.Fatalf("rows = %s, want 0", got)
+				}
+			})
+		}
+	}
+}
+
+func TestRollbackAndReadsPassWhileBackupLags(t *testing.T) {
+	var lag time.Duration
+	var refused int
+	s := lagStream(t, &lag, &refused, StreamOptions{})
+	ctx := context.Background()
+	mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES(1)")))
+	lag = 3 * time.Second
+	mustOK(t, s.Handle(ctx, execReq("SELECT * FROM t")))
+	mustOK(t, s.Handle(ctx, execReq("ROLLBACK")))
+	if s.InTransaction() || refused != 0 {
+		t.Fatalf("in transaction %v, refused %d", s.InTransaction(), refused)
+	}
+	// COMMIT in autocommit is a no-op error from the engine, not a refusal.
+	r := s.Handle(ctx, execReq("COMMIT"))
+	if r.Type == "error" && r.Error.Code == "BACKUP_UNAVAILABLE" {
+		t.Fatalf("COMMIT in autocommit refused: %+v", r.Error)
+	}
+}
+
+func TestBackupLagReasons(t *testing.T) {
+	ctx := context.Background()
+	lag := 3 * time.Second
+	t.Run("readonly", func(t *testing.T) {
+		var refused int
+		s := lagStream(t, &lag, &refused, StreamOptions{ReadOnly: true})
+		wantErrCode(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")), "SQLITE_READONLY")
+	})
+	t.Run("quota and lag", func(t *testing.T) {
+		var refused int
+		m := &fakeMeter{}
+		m.set(metering.Status{WriteBlocked: true})
+		s := lagStream(t, &lag, &refused, StreamOptions{DBID: "db1", Meter: m})
+		wantErrCode(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")), "BACKUP_UNAVAILABLE")
+	})
+	t.Run("quota only", func(t *testing.T) {
+		var refused int
+		var none time.Duration
+		m := &fakeMeter{}
+		m.set(metering.Status{WriteBlocked: true})
+		s := lagStream(t, &none, &refused, StreamOptions{DBID: "db1", Meter: m})
+		wantErrCode(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")), "QUOTA_EXCEEDED")
+	})
+	t.Run("backups off", func(t *testing.T) {
+		s := newTestStream(t, StreamOptions{})
+		mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+	})
+}
+
+// RELEASE is refused without running and without rolling back: the
+// transaction stays open and commits once backups catch up.
+func TestReleaseRefusedWhileBackupLags(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"execute", "sequence"} {
+		t.Run(mode, func(t *testing.T) {
+			var lag time.Duration
+			var refused int
+			s := lagStream(t, &lag, &refused, StreamOptions{})
+			mustOK(t, s.Handle(ctx, execReq("CREATE TABLE t(x)")))
+			mustOK(t, s.Handle(ctx, execReq("SAVEPOINT sp")))
+			mustOK(t, s.Handle(ctx, execReq("INSERT INTO t VALUES(1)")))
+			lag = 3 * time.Second
+			req := execReq("RELEASE sp")
+			if mode == "sequence" {
+				req = seqReq("SELECT 1; RELEASE sp; SELECT 2")
+			}
+			wantErrCode(t, s.Handle(ctx, req), "BACKUP_UNAVAILABLE")
+			if !s.InTransaction() || refused != 1 {
+				t.Fatalf("in transaction %v, refused %d", s.InTransaction(), refused)
+			}
+			lag = 0
+			mustOK(t, s.Handle(ctx, execReq("RELEASE sp")))
+			if s.InTransaction() {
+				t.Fatal("RELEASE did not commit")
+			}
+			if got := count(t, s, "SELECT count(*) FROM t"); got != "1" {
+				t.Fatalf("rows = %s, want 1", got)
+			}
+		})
+	}
+}
+
+// A read-only stream cannot have written, so its COMMIT is not gated.
+func TestReadOnlyCommitPassesWhileBackupLags(t *testing.T) {
+	ctx := context.Background()
+	var lag time.Duration
+	var refused int
+	s := lagStream(t, &lag, &refused, StreamOptions{ReadOnly: true})
+	mustOK(t, s.Handle(ctx, execReq("BEGIN")))
+	mustOK(t, s.Handle(ctx, execReq("SELECT 1")))
+	lag = 3 * time.Second
+	mustOK(t, s.Handle(ctx, execReq("COMMIT")))
+	if s.InTransaction() || refused != 0 {
+		t.Fatalf("in transaction %v, refused %d", s.InTransaction(), refused)
 	}
 }

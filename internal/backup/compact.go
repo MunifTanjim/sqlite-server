@@ -150,8 +150,15 @@ func compactRun(ctx context.Context, s Store, id string, run []timedFile) (err e
 		readers = append(readers, rc)
 	}
 	pr, pw := io.Pipe()
-	defer pr.Close()
+	done := make(chan struct{})
+	// Registered after the readers' Close, so it runs first: the compactor
+	// is unblocked and has returned before its readers are closed.
+	defer func() {
+		pr.CloseWithError(errUploadEnded)
+		<-done
+	}()
 	go func() {
+		defer close(done)
 		comp, err := ltx.NewCompactor(pw, readers)
 		if err == nil {
 			comp.HeaderFlags = ltx.HeaderFlagNoChecksum

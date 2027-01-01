@@ -656,3 +656,39 @@ func TestRequestTimeoutInTransactionKeepsBaton(t *testing.T) {
 	}
 	eventuallyIdle(t, f)
 }
+
+// A stream checks the backup lag of the database instance it was opened on:
+// the handle it holds keeps that instance open for the stream's life, so a
+// later request's target does not replace the stream's lag func.
+func TestHandlerBackupLagBoundToStream(t *testing.T) {
+	var refused int
+	f := newHFix(t, HandlerOptions{MaxUnsynced: 2 * time.Second, OnBackupRefused: func() { refused++ }}, time.Minute)
+	var lag time.Duration
+	var resolved int
+	do := func(fn func() time.Duration, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		hd, err := f.m.Acquire(context.Background(), "db1", engine.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolve := func() func() time.Duration { resolved++; return fn }
+		req := httptest.NewRequest("POST", "/v3/pipeline", strings.NewReader(body))
+		req = req.WithContext(WithTarget(req.Context(), Target{DBID: "db1", Handle: hd, BackupLag: resolve}))
+		rec := httptest.NewRecorder()
+		f.h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := do(func() time.Duration { return lag }, pipeBody("", exec("CREATE TABLE t(x)"), exec("BEGIN")))
+	baton := decodePipe(t, rec).Baton
+	if baton == nil {
+		t.Fatalf("no baton: %s", rec.Body)
+	}
+	lag = 3 * time.Second
+	rec = do(func() time.Duration { return 0 }, pipeBody(*baton, exec("INSERT INTO t VALUES (1)"), `{"type":"close"}`))
+	if !strings.Contains(rec.Body.String(), `"code":"BACKUP_UNAVAILABLE"`) || refused != 1 {
+		t.Fatalf("refused %d, body %s", refused, rec.Body)
+	}
+	if resolved != 1 {
+		t.Fatalf("lag func resolved %d times, want once, for the new stream", resolved)
+	}
+}

@@ -224,6 +224,7 @@ func New(cfg config.Config) (*Server, error) {
 			StatementTimeout:  cfg.StatementTimeout,
 			RequestTimeout:    cfg.RequestTimeout,
 			OnQuotaRejected:   mx.RejectQuota,
+			MaxUnsynced:       cfg.MaxUnsynced,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		tenants:  newDBLimiter(cfg.MaxConcurrentPerTenant),
@@ -460,6 +461,9 @@ func withDefaults(cfg config.Config) config.Config {
 	if cfg.BackupSnapshotInterval <= 0 {
 		cfg.BackupSnapshotInterval = config.DefaultBackupSnapshotInterval
 	}
+	if cfg.MaxUnsynced <= 0 {
+		cfg.MaxUnsynced = config.DefaultMaxUnsynced
+	}
 	if cfg.KeyFile == "" {
 		cfg.KeyFile = filepath.Join(cfg.DataDir, "token-key.pem")
 	}
@@ -660,7 +664,14 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	r2 := r.Clone(hrana.WithTarget(ctx, hrana.Target{DBID: id, Tenant: tenant, ReadOnly: grant.ReadOnly, Handle: h, Meter: s.meter}))
+	target := hrana.Target{DBID: id, Tenant: tenant, ReadOnly: grant.ReadOnly, Handle: h, Meter: s.meter}
+	if s.backups != nil {
+		// Called by the handler only for a new stream, while h holds the
+		// database open, so the func reports the lag of the instance h
+		// references.
+		target.BackupLag = func() func() time.Duration { return s.backups.UnsyncedAgeFunc(id) }
+	}
+	r2 := r.Clone(hrana.WithTarget(ctx, target))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
 	s.hrana.ServeHTTP(sw, r2)
 	if r.Method == http.MethodPost && sw.ok() && isStreamPath(rest) {

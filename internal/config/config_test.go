@@ -129,7 +129,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--max-txn-age", "--max-stream-age", "--read-timeout", "--http-idle-timeout", "--statement-timeout", "--request-timeout",
 		"--usage-flush-interval", "--storage-sample-interval",
-		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention",
+		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention", "--max-unsynced",
 	} {
 		for _, v := range []string{"0s", "-1s"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -188,18 +188,18 @@ func TestBackupDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.BackupURL != "" || c.BackupSyncInterval != time.Second || c.BackupSnapshotInterval != 24*time.Hour ||
-		c.BackupRetention != 168*time.Hour || c.DeletedRetention != 168*time.Hour {
+		c.BackupRetention != 168*time.Hour || c.DeletedRetention != 168*time.Hour || c.MaxUnsynced != 2*time.Second {
 		t.Fatalf("unexpected backup defaults: %+v", c)
 	}
 }
 
 func TestBackupFlagsAndEnv(t *testing.T) {
 	c, err := Load([]string{"--admin-token", tok, "--backup-sync-interval", "2s"},
-		envOf(map[string]string{"SQLITE_SERVER_BACKUP_URL": "file:///b", "SQLITE_SERVER_BACKUP_RETENTION": "48h"}))
+		envOf(map[string]string{"SQLITE_SERVER_BACKUP_URL": "file:///b", "SQLITE_SERVER_BACKUP_RETENTION": "48h", "SQLITE_SERVER_MAX_UNSYNCED": "5s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour || c.BackupSyncInterval != 2*time.Second {
+	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour || c.BackupSyncInterval != 2*time.Second || c.MaxUnsynced != 5*time.Second {
 		t.Fatalf("got %+v", c)
 	}
 }
@@ -284,5 +284,15 @@ func TestLogFormat(t *testing.T) {
 	}
 	if _, err := Load([]string{"--admin-token", tok, "--log-format", "xml"}, envOf(nil)); err == nil {
 		t.Fatal("expected an error for --log-format xml")
+	}
+}
+
+func TestMaxUnsyncedBelowTwoSyncIntervals(t *testing.T) {
+	_, err := Load([]string{"--admin-token", tok, "--max-unsynced", "3s", "--backup-sync-interval", "2s"}, envOf(nil))
+	if err == nil || !strings.Contains(err.Error(), "max-unsynced") || !strings.Contains(err.Error(), "backup-sync-interval") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := Load([]string{"--admin-token", tok, "--max-unsynced", "4s", "--backup-sync-interval", "2s"}, envOf(nil)); err != nil {
+		t.Fatal(err)
 	}
 }

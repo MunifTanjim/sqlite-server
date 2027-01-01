@@ -33,6 +33,9 @@ type HandlerOptions struct {
 	RequestTimeout time.Duration
 	// OnQuotaRejected is passed to each stream.
 	OnQuotaRejected func(kind string)
+	// MaxUnsynced and OnBackupRefused are passed to each stream.
+	MaxUnsynced     time.Duration
+	OnBackupRefused func()
 }
 
 type handler struct {
@@ -155,7 +158,11 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter, OnQuotaRejected: h.opts.OnQuotaRejected})
+	var backupLag func() time.Duration
+	if t.BackupLag != nil {
+		backupLag = t.BackupLag()
+	}
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter, OnQuotaRejected: h.opts.OnQuotaRejected, BackupLag: backupLag, MaxUnsynced: h.opts.MaxUnsynced, OnBackupRefused: h.opts.OnBackupRefused})
 	if err != nil {
 		// query_only may be in an unknown state.
 		discardConn(conn)

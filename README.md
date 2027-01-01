@@ -360,6 +360,10 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
 - `--backup-url`: bucket URL: `file://`, `s3://`, `gs://` or `azblob://`. Empty
   (the default) disables backups.
 - `--backup-sync-interval` (default `1s`): how often new changes are uploaded.
+- `--max-unsynced` (default `2s`): how long a database's changes may wait for
+  an upload before its writes are refused (see below). It must be at least
+  twice `--backup-sync-interval`, since a delayed upload shows only after two
+  sync intervals.
 - `--backup-snapshot-interval` (default `24h`): how often a full snapshot is taken.
 - `--backup-retention` (default `168h`): how far back point-in-time restore
   reaches. It must be at least `--backup-snapshot-interval`.
@@ -368,6 +372,30 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
 - `--backup-upload-concurrency` (default `64`): the most backup uploads in
   flight at once. Lower it if memory is tight. Each in-flight upload buffers
   data in memory, up to a per-backend limit (see below).
+
+When a database's uploads fall behind (the bucket is unreachable or slow), its
+writes are paused once its oldest unuploaded change is `--max-unsynced` old,
+so a node lost during an outage loses roughly that window of changes at most.
+The age is counted from the start of the last upload that left nothing
+pending, so it errs high. While an upload is overdue, the server checks the
+WAL file for new changes at most every 100 ms, so it can notice a new change
+up to 100 ms late. A periodic snapshot uploads in the background while changes
+keep uploading, so it does not pause writes, and no checkpoint runs until it
+ends. The snapshot that starts a new backup chain (first open, after a
+restore, or when the WAL cannot be continued) is not restorable until it
+lands, so writes made during it count as not uploaded and pause if it takes
+longer than `--max-unsynced`. While writes are paused, a statement that writes
+fails with code `BACKUP_UNAVAILABLE` and message `writes are paused until
+backups resume; retry`, without running. `COMMIT` or `END` inside a
+transaction rolls the transaction back and fails with the same error, so
+nothing commits while paused; this also applies to a transaction that only
+read, except on a read-only token. `RELEASE` inside a transaction fails with
+the same error without running and leaves the transaction open. Reads and
+`ROLLBACK` keep working. Writes resume on their own once an upload catches up.
+The error is retryable; with both a write quota block and paused backups,
+writes fail with `BACKUP_UNAVAILABLE`. If a database's replicator stops
+unexpectedly (it logs `backup: replicator panicked`), its writes are paused
+the same way until the database is closed and reopened.
 
 Upload memory depends on the object size and the bucket backend (gocloud.dev
 v0.50.0 defaults):

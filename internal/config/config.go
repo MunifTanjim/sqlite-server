@@ -89,6 +89,9 @@ type Config struct {
 	BackupURL string
 	// BackupSyncInterval is how often new WAL frames are shipped.
 	BackupSyncInterval time.Duration
+	// MaxUnsynced is how long a database's writes may wait for a backup sync
+	// before its writes are refused.
+	MaxUnsynced time.Duration
 	// BackupSnapshotInterval is how often a full snapshot is taken.
 	BackupSnapshotInterval time.Duration
 	// BackupRetention is how far back point-in-time restore reaches.
@@ -130,6 +133,7 @@ const (
 	DefaultStorageSampleInterval      = 5 * time.Minute
 
 	DefaultBackupSyncInterval     = time.Second
+	DefaultMaxUnsynced            = 2 * time.Second
 	DefaultBackupSnapshotInterval = 24 * time.Hour
 	DefaultBackupRetention        = 168 * time.Hour
 
@@ -183,6 +187,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 		StorageSampleInterval: DefaultStorageSampleInterval,
 
 		BackupSyncInterval:      DefaultBackupSyncInterval,
+		MaxUnsynced:             DefaultMaxUnsynced,
 		BackupSnapshotInterval:  DefaultBackupSnapshotInterval,
 		BackupRetention:         DefaultBackupRetention,
 		BackupUploadConcurrency: DefaultBackupUploadConcurrency,
@@ -232,6 +237,7 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.StorageSampleInterval, "storage-sample-interval", c.StorageSampleInterval, "interval for sampling database sizes")
 	fs.StringVar(&c.BackupURL, "backup-url", "", "backup bucket URL (file://, s3://, gs://, azblob://); empty disables backups")
 	fs.DurationVar(&c.BackupSyncInterval, "backup-sync-interval", c.BackupSyncInterval, "interval for shipping new changes to the backup bucket")
+	fs.DurationVar(&c.MaxUnsynced, "max-unsynced", c.MaxUnsynced, "refuse a database's writes once they have waited this long for a backup sync")
 	fs.DurationVar(&c.BackupSnapshotInterval, "backup-snapshot-interval", c.BackupSnapshotInterval, "interval between full backup snapshots")
 	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
 	fs.IntVar(&c.BackupUploadConcurrency, "backup-upload-concurrency", c.BackupUploadConcurrency, "maximum backup uploads in flight")
@@ -295,6 +301,7 @@ func (c Config) validateLimits() error {
 		{"usage-flush-interval", c.UsageFlushInterval},
 		{"storage-sample-interval", c.StorageSampleInterval},
 		{"backup-sync-interval", c.BackupSyncInterval},
+		{"max-unsynced", c.MaxUnsynced},
 		{"backup-snapshot-interval", c.BackupSnapshotInterval},
 		{"backup-retention", c.BackupRetention},
 		{"deleted-retention", c.DeletedRetention},
@@ -302,6 +309,10 @@ func (c Config) validateLimits() error {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)
 		}
+	}
+	// A delayed sync shows in the unsynced age only after two sync intervals.
+	if c.MaxUnsynced < 2*c.BackupSyncInterval {
+		return fmt.Errorf("config: max-unsynced must be at least twice backup-sync-interval, got %s and %s", c.MaxUnsynced, c.BackupSyncInterval)
 	}
 	if c.BackupRetention < c.BackupSnapshotInterval {
 		return errors.New("config: backup-retention must be at least backup-snapshot-interval")
