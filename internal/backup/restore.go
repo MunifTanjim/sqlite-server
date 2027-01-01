@@ -46,6 +46,16 @@ type RestoreOptions struct {
 	SkipIntegrityCheck bool
 	// Concurrency is the number of range requests in flight; 0 means 1.
 	Concurrency int
+	// OnPhase, when set, is called with the duration of each phase as it
+	// ends: "download" (planning and fetching), "verify" (integrity check
+	// and checksums) and "swap" (replacing data.db).
+	OnPhase func(phase string, d time.Duration)
+}
+
+func (o RestoreOptions) phase(name string, start time.Time) {
+	if o.OnPhase != nil {
+		o.OnPhase(name, time.Since(start))
+	}
 }
 
 // restorePartSize is the size of one range request. Smaller objects are
@@ -187,9 +197,11 @@ func RestoreDBWith(ctx context.Context, st Store, eng engine.Engine, dataDir, id
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	start := time.Now()
 	if err := sr.swap(); err != nil {
 		return RestoreResult{}, err
 	}
+	o.phase("swap", start)
 	return sr.result, nil
 }
 
@@ -202,6 +214,7 @@ type stagedRestore struct {
 // stageRestore writes the backup of id as of at to a staging file next to
 // data.db and verifies it.
 func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time, o RestoreOptions) (*stagedRestore, error) {
+	start := time.Now()
 	steps, err := planRestore(ctx, st, id, at)
 	if err != nil {
 		return nil, err
@@ -226,6 +239,8 @@ func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id 
 	if err != nil {
 		return nil, err
 	}
+	o.phase("download", start)
+	start = time.Now()
 	if !o.SkipIntegrityCheck {
 		if err := checkIntegrity(ctx, eng, sr.staging); err != nil {
 			return nil, err
@@ -242,6 +257,7 @@ func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id 
 	if err != nil {
 		return nil, err
 	}
+	o.phase("verify", start)
 	last := steps[len(steps)-1].info
 	sr.result = RestoreResult{TXID: last.MaxTXID, Timestamp: last.Timestamp, PostApplyChecksum: sum}
 	ok = true

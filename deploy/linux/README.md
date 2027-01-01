@@ -75,7 +75,9 @@ Remove old releases with `rm -r /opt/sqlite-server/releases/<version>` (not the 
 
 ## Backups and bucket access
 
-Set `SQLITE_SERVER_BACKUP_URL` to an `s3://`, `gs://` or `azblob://` URL (`env.example` has examples, including S3-compatible endpoints). Prefer the identity of the machine (an instance role or service account attached to the VM) over stored keys: then no credentials appear in the env file. If you must use keys, put them in the env file (mode 0640, `root:sqlite-server`) and restrict them to the one bucket. A `GOOGLE_APPLICATION_CREDENTIALS` key file must be readable by the server: mode 0640, `root:sqlite-server`. The identity needs permission to read, write, list and delete objects under the URL.
+Set `SQLITE_SERVER_BACKUP_URL` to an `s3://`, `gs://` or `azblob://` URL (`env.example` has examples, including S3-compatible endpoints). Prefer the identity of the machine (an instance role or service account attached to the VM) over stored keys: then no credentials appear in the env file. If you must use keys, put them in the env file (mode 0640, `root:sqlite-server`) and restrict them to the one bucket. A `GOOGLE_APPLICATION_CREDENTIALS` key file must be readable by the server: mode 0640, `root:sqlite-server`. The identity needs permission to read, write, list and delete objects under the URL; conditional writes need no extra permission. The bucket must support conditional writes (S3 `If-None-Match` and `If-Match`, GCS generation match, Azure ETag); `file://` URLs are for tests and a single process only.
+
+A database whose backups lag by more than `SQLITE_SERVER_MAX_UNSYNCED` (default 2s) refuses writes with the Hrana error `BACKUP_UNAVAILABLE` until the bucket recovers. Reads keep working and `/readyz` returns 200 with `{"status":"degraded"}`. Databases idle for `SQLITE_SERVER_OFFLOAD_AFTER` (default 168h) move to the bucket only and are restored on their next request; a restore needs about 1x the database's size of free space on the data disk. See "Multi-node" and "Tiering" in the root README.
 
 ## Metrics
 
@@ -109,9 +111,9 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 
 If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` rebuilds only the meta database: it marks every database this node owns as offloaded, and each is restored from the bucket on its first request, so it finishes quickly and the first request to each database is slower. It downloads no database files and writes nothing to the bucket.
 
-When recovering onto a replacement host, first power off the old VM through your cloud API and confirm it is terminated. A node that is still running can keep writing backups of its databases, and a later restore can then be corrupt. Use the old node's id (`SQLITE_SERVER_NODE_ID`) on the replacement.
+**When recovering onto a replacement host, the old VM must be confirmed terminated first**: power it off through your cloud API and check that it is gone. A node that is still running can keep writing backups of its databases, and a later restore can then be corrupt. Use the old node's id (`SQLITE_SERVER_NODE_ID`) on the replacement.
 
-`recover` needs an empty data directory (no `meta.db`), takes the data directory lock (so stop the unit first), and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. systemd loads the env file; do not `source` it in a shell.
+`recover` needs an empty data directory (no `meta.db`), takes the data directory lock (so stop the unit first), requires `--node-id`, and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. It takes no `--engine-lib`. systemd loads the env file; do not `source` it in a shell.
 
 Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is recovered.
 

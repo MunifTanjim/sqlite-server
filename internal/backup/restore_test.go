@@ -727,3 +727,58 @@ func TestRestoreDBWithPartErrorCancelsOthers(t *testing.T) {
 	}
 	noRestoreLeftovers(t, dir)
 }
+
+func TestRestoreDBWithReportsPhases(t *testing.T) {
+	eng := enginetest.Engine(t)
+	st := cpStore(t)
+	backUpLargeDB(t, eng, st, "a")
+
+	var phases []string
+	_, err := RestoreDBWith(context.Background(), st, eng, t.TempDir(), "a", nil, RestoreOptions{
+		SkipIntegrityCheck: true,
+		OnPhase: func(phase string, d time.Duration) {
+			if d < 0 {
+				t.Errorf("phase %s took %s", phase, d)
+			}
+			phases = append(phases, phase)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"download", "verify", "swap"}; !reflect.DeepEqual(phases, want) {
+		t.Fatalf("phases = %v, want %v", phases, want)
+	}
+}
+
+func TestPutSnapshotFileRoundTrips(t *testing.T) {
+	eng := enginetest.Engine(t)
+	src := filepath.Join(t.TempDir(), "src.db")
+	db, err := eng.Open(src, engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('x'), ('y')")
+	c.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st := cpStore(t)
+	if err := PutSnapshotFile(context.Background(), st, "bench", src); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if _, err := RestoreDB(context.Background(), st, eng, dataDir, "bench", nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "dbs", "bench", "data.db")
+	if n := queryInt(t, openRestored(t, eng, path), "SELECT count(*) FROM t"); n != 2 {
+		t.Fatalf("rows = %d", n)
+	}
+}
