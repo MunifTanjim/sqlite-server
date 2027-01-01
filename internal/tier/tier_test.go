@@ -32,6 +32,28 @@ type failingStore struct {
 	putHook atomic.Pointer[func(key string)]
 	// failSuffix, when set, fails every put of a key ending in it.
 	failSuffix atomic.Pointer[string]
+	// readsFrom, when set, serves every read and list instead.
+	readsFrom atomic.Pointer[backup.Store]
+}
+
+// reads returns the store reads go to.
+func (s *failingStore) reads() backup.Store {
+	if p := s.readsFrom.Load(); p != nil {
+		return *p
+	}
+	return s.Store
+}
+
+func (s *failingStore) GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
+	return s.reads().GetRange(ctx, key, off, n)
+}
+
+func (s *failingStore) List(ctx context.Context, prefix string) ([]backup.ObjectInfo, error) {
+	return s.reads().List(ctx, prefix)
+}
+
+func (s *failingStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	return s.reads().ListDirs(ctx, prefix)
 }
 
 // failing reports whether a put of key fails.
@@ -83,7 +105,7 @@ func (s *failingStore) Get(ctx context.Context, key string) (io.ReadCloser, erro
 			return nil, err
 		}
 	}
-	return s.Store.Get(ctx, key)
+	return s.reads().Get(ctx, key)
 }
 
 // GetVersioned counts and hooks like Get.
@@ -94,7 +116,7 @@ func (s *failingStore) GetVersioned(ctx context.Context, key string) (io.ReadClo
 			return nil, "", err
 		}
 	}
-	return s.Store.GetVersioned(ctx, key)
+	return s.reads().GetVersioned(ctx, key)
 }
 
 // clock is a settable time source.
@@ -148,7 +170,7 @@ func newFixture(t *testing.T, mod func(*Options)) *fixture {
 		clock: &clock{t: time.Now()},
 	}
 	f.backups = backup.NewService(backup.Options{
-		Store: f.store, Meta: ms, Engine: eng, DataDir: f.dataDir,
+		Store: f.store, Meta: ms, Engine: eng, DataDir: f.dataDir, NodeID: testNode,
 		SyncInterval: 10 * time.Millisecond, SnapshotInterval: time.Hour, Retention: time.Hour,
 	})
 	f.reg, err = hrana.NewRegistry(hrana.RegistryOptions{Secret: []byte(strings.Repeat("s", 32)), IdleTimeout: time.Minute})
@@ -749,10 +771,10 @@ func TestSweepOffloadSkipsDatabaseUsedAfterListing(t *testing.T) {
 	}
 }
 
-// TestSweepSkipsDatabaseOpenedDuringPrepare drives the check under
-// Exclusive: a client opens the database while the sweep's offload has it
-// open to bring it to a clean stop, so the sweep leaves it and its last use
-// advances.
+// TestSweepSkipsDatabaseOpenedDuringPrepare: a client opens the database
+// while the sweep's offload has it open to bring it to a clean stop, so the
+// sweep leaves it open, without draining it, and its last use advances when
+// it closes.
 func TestSweepSkipsDatabaseOpenedDuringPrepare(t *testing.T) {
 	f := newFixture(t, nil)
 	f.uncleanStop("a")
@@ -777,6 +799,10 @@ func TestSweepSkipsDatabaseOpenedDuringPrepare(t *testing.T) {
 	if d := f.row("a"); d.State != meta.StateActive || !f.hasDir("a") {
 		t.Fatalf("state %s, dir %v", d.State, f.hasDir("a"))
 	}
+	if !f.mgr.ClientOpen("a") {
+		t.Fatal("the sweep closed a database a client opened")
+	}
+	f.closeDB("a")
 	if err := f.tier.FlushTouches(f.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -920,4 +946,45 @@ func TestOffloadFailureCountExclusions(t *testing.T) {
 			t.Fatalf("cancellation counted: %+v", st)
 		}
 	})
+}
+
+// A sweep's offload of a database a client opened after the listing skips
+// it instead of closing the client's streams; an admin offload is forced.
+func TestSweepOffloadSkipsDatabaseOpenedSinceListing(t *testing.T) {
+	f := newFixture(t, nil)
+	f.withRows("a", 1)
+	// The database was idle when listed; a client opens it before the
+	// offload closes it. The idle bound lies after the client's touch, so
+	// only the open shows the use.
+	idleBefore := f.clock.now().Add(time.Hour)
+	h := f.acquire("a")
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+		defer cancel()
+		done <- f.tier.offload(ctx, "a", idleBefore)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("offload: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("offload waited for the client's handle")
+	}
+	if d := f.row("a"); d.State != meta.StateActive {
+		t.Fatalf("row %+v", d)
+	}
+	if n := f.count(h); n != 1 {
+		t.Fatalf("client read %d rows", n)
+	}
+	h.Release()
+	// With no client open, the same offload runs.
+	f.closeDB("a")
+	if err := f.tier.offload(f.ctx, "a", idleBefore); err != nil {
+		t.Fatal(err)
+	}
+	if d := f.row("a"); d.State != meta.StateOffloaded {
+		t.Fatalf("row %+v, want offloaded", d)
+	}
 }

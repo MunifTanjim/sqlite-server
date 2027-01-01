@@ -55,6 +55,16 @@ func (t *Tierer) Ensure(ctx context.Context, id string) error {
 	}
 }
 
+// NeedsEnsure is the per-request part of Ensure that needs no row read, for
+// a caller that read the row of id with state. It retries a failed
+// ownership check as Ensure does, and reports whether the caller must call
+// Ensure: the row is offloaded, or a cold start of id is still in progress
+// (it marks the row active before it lets the database open).
+func (t *Tierer) NeedsEnsure(id, state string) bool {
+	t.recheckOwner(id)
+	return state == meta.StateOffloaded || t.coldStarting(id)
+}
+
 // Exclude runs fn while no cold start of id can start, for an operation that
 // changes the row, such as a delete, without holding Manager.Exclusive. It
 // returns ErrColdStartPending without running fn while a cold start of id is
@@ -169,7 +179,7 @@ func (t *Tierer) restoreOffloaded(ctx context.Context, d meta.Database) error {
 	id := d.ID
 	dir := dbmanager.DBDir(t.o.DataDir, id)
 	fail := func(err error) error {
-		if rerr := removeDir(dir); rerr != nil {
+		if rerr := backup.RemoveDir(dir); rerr != nil {
 			slog.Error("tier: remove the files of a failed cold start; the next start removes them", "db", id, "error", rerr)
 		}
 		return err
@@ -220,17 +230,14 @@ const (
 // the newest backup, and cold starts of id fail until another admin restore
 // succeeds.
 func (t *Tierer) MarkRestored(ctx context.Context, id string) error {
-	var err error
-	for i := 0; i < markRestoredAttempts; i++ {
-		if i > 0 {
-			time.Sleep(markRestoredRetryDelay)
-		}
-		if err = t.o.Store.MarkRestored(ctx, id); err == nil {
-			return nil
-		}
+	err := backup.Retry(markRestoredAttempts, markRestoredRetryDelay, func() error {
+		return t.o.Store.MarkRestored(ctx, id)
+	})
+	if err == nil {
+		return nil
 	}
 	slog.Error("tier: restored an offloaded database but could not mark it active; files removed, cold starts fail until another restore", "db", id, "error", err)
-	if rerr := removeDir(dbmanager.DBDir(t.o.DataDir, id)); rerr != nil {
+	if rerr := backup.RemoveDir(dbmanager.DBDir(t.o.DataDir, id)); rerr != nil {
 		slog.Error("tier: remove the files of an offloaded database; the next start removes them", "db", id, "error", rerr)
 	}
 	return fmt.Errorf("mark restored database active: %w", err)

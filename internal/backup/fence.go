@@ -20,12 +20,14 @@ var ErrFenced = errors.New("backup: database backup belongs to another node")
 // released row at startup. Ownership records are written through Store,
 // which is not fenced.
 func (s *Service) Fence(id string) {
-	s.mu.Lock()
+	s.fenceMu.Lock()
 	if s.fenced == nil {
 		s.fenced = map[string]bool{}
 	}
 	s.fenced[id] = true
-	s.mu.Unlock()
+	s.fenceMu.Unlock()
+	// After the fence is set: a pass queued before it is cancelled here,
+	// and queueMaintenance sees the fence from now on.
 	s.cancelMaintenance(id)
 }
 
@@ -36,8 +38,10 @@ func (s *Service) Fence(id string) {
 // instead of after its retry back-off. Callers that decide from reads of
 // the row use UnfenceIf.
 func (s *Service) Unfence(id string) {
-	s.mu.Lock()
+	s.fenceMu.Lock()
 	delete(s.fenced, id)
+	s.fenceMu.Unlock()
+	s.mu.Lock()
 	ru := s.reps[id]
 	s.mu.Unlock()
 	if ru != nil {
@@ -114,17 +118,17 @@ func (s *Service) SetOwnerCheck(fn func(ctx context.Context, id string) error) {
 // stays fenced.
 func (s *Service) checkOwner(ctx context.Context, id string) {
 	s.mu.Lock()
-	fn, fenced := s.ownerCheck, s.fenced[id]
+	fn := s.ownerCheck
 	s.mu.Unlock()
-	if fn != nil && fenced {
+	if fn != nil && s.Fenced(id) {
 		_ = fn(ctx, id)
 	}
 }
 
 // Fenced reports whether id is fenced.
 func (s *Service) Fenced(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.fenceMu.RLock()
+	defer s.fenceMu.RUnlock()
 	return s.fenced[id]
 }
 

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/httperr"
 )
 
 const (
@@ -70,15 +72,9 @@ func (h *handler) requestContext(r *http.Request) (context.Context, context.Canc
 	return context.WithTimeout(r.Context(), h.opts.RequestTimeout)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
-}
+func writeJSON(w http.ResponseWriter, status int, v any) { httperr.JSON(w, status, v) }
 
-func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
-}
+func writeErr(w http.ResponseWriter, status int, msg string) { httperr.Write(w, status, msg) }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t, hasTarget := targetFrom(r.Context())

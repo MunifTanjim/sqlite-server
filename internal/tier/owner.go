@@ -14,7 +14,8 @@ import (
 var (
 	// ErrNotOnNode means the ownership check found database id owned by
 	// another node, or its record released or gone; the row is now a
-	// released tombstone with no local files. Clients get 421.
+	// released tombstone. Clients get 421. Its local files are removed,
+	// except when the record was gone (see Tierer.tombstone).
 	ErrNotOnNode = errors.New("tier: database is not on this node")
 	// ErrOwnerUnchecked means the ownership record could not be read, so the
 	// database stays fenced: it may be read, but nothing of it is uploaded
@@ -45,12 +46,25 @@ type ownerVerdict int
 
 const (
 	verdictOurs ownerVerdict = iota
-	// verdictElsewhere: another node, a later generation, or gone although
-	// the row was created with a record.
+	// verdictElsewhere: another node or a later generation.
 	verdictElsewhere
+	// verdictGone: the record and the manifest are gone although the row
+	// was created with a record (see ownedElsewhere).
+	verdictGone
 	// verdictReleased: released by this node while the row is not.
 	verdictReleased
 )
+
+// how returns the tombstone reason of a verdict that takes the database.
+func (v ownerVerdict) how() elsewhere {
+	switch v {
+	case verdictElsewhere:
+		return elsewhereForeign
+	case verdictGone:
+		return elsewhereGone
+	}
+	return notElsewhere
+}
 
 // CheckOwner runs the ownership check of database id unless it passed in
 // this process. Every database is fenced at startup (see
@@ -119,16 +133,11 @@ func (t *Tierer) verifyOwner(ctx context.Context, d meta.Database, held bool) er
 		return t.liftFence(ctx, d.ID, gen)
 	}
 	if held {
-		return t.tombstone(ctx, d, v == verdictElsewhere, ErrNotOnNode)
+		return t.tombstone(ctx, d, v.how(), ErrNotOnNode)
 	}
 	// It may be open: close it, then decide again with the row read under
 	// Exclusive.
-	drain := func() {
-		if t.o.Registry != nil {
-			t.o.Registry.CloseDB(d.ID)
-		}
-	}
-	err = t.o.Manager.ExclusiveDraining(ctx, d.ID, drain, func() error {
+	err = t.o.Manager.ExclusiveDraining(ctx, d.ID, t.drain(d.ID), func() error {
 		d, err := t.o.Store.GetDatabaseIncludingDeleted(ctx, d.ID)
 		if err != nil {
 			return err
@@ -211,8 +220,15 @@ func (t *Tierer) ownerVerdict(ctx context.Context, d meta.Database) (v ownerVerd
 				return 0, 0, err
 			}
 			return verdictOurs, 1, nil
-		case t.ownedElsewhere(o, found, d):
+		}
+		how, err := t.ownedElsewhere(ctx, o, found, d)
+		switch {
+		case err != nil:
+			return 0, 0, err
+		case how == elsewhereForeign:
 			return verdictElsewhere, 0, nil
+		case how == elsewhereGone:
+			return verdictGone, 0, nil
 		case o.State == backup.OwnerReleased:
 			return verdictReleased, 0, nil
 		}
@@ -311,5 +327,5 @@ func (t *Tierer) TombstoneHeld(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return t.tombstone(ctx, d, true, ErrNotOnNode)
+	return t.tombstone(ctx, d, elsewhereForeign, ErrNotOnNode)
 }

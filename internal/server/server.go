@@ -220,6 +220,7 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 			Meta:              store,
 			Engine:            eng,
 			DataDir:           cfg.DataDir,
+			NodeID:            cfg.NodeID,
 			SyncInterval:      cfg.BackupSyncInterval,
 			SnapshotInterval:  cfg.BackupSnapshotInterval,
 			Retention:         cfg.BackupRetention,
@@ -234,10 +235,21 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 		}
 	}
 	if backups != nil {
+		// A bucket without this node's marker while meta.db holds databases
+		// created with ownership records is the wrong bucket, or one this
+		// node cannot see: every ownership record would look absent.
+		if err := backups.StartNodeMarker(context.Background()); err != nil {
+			backups.Close()
+			backupStore.Close()
+			reg.Close()
+			store.Close()
+			return nil, fmt.Errorf("server: %w", err)
+		}
 		// Before anything can open a database or write to the bucket, and
 		// apart from the file cleanup below, which may fail. Each database
 		// stays fenced until its ownership is checked in this process.
 		if err := backups.FenceAtStart(context.Background()); err != nil {
+			backups.Close()
 			backupStore.Close()
 			reg.Close()
 			store.Close()
@@ -457,13 +469,7 @@ func (s *Server) registerTieringMetrics() {
 	m.GaugeFunc("sqlite_server_databases_offloaded", "Live databases offloaded to the bucket; cached for up to 10s.",
 		func() float64 { return float64(s.nodeCounts().Offloaded) })
 	m.GaugeFunc("sqlite_server_oldest_unsynced_write_age_seconds", "Largest age of unshipped WAL frames over open databases.",
-		func() float64 {
-			var oldest time.Duration
-			for _, id := range s.manager.OpenIDs() {
-				oldest = max(oldest, s.backups.UnsyncedAge(id))
-			}
-			return oldest.Seconds()
-		})
+		func() float64 { return s.backups.OldestUnsyncedAge(s.manager.OpenIDs()).Seconds() })
 }
 
 // prepareEngineTempDir checks that dir is a writable directory and points the
@@ -789,12 +795,13 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Restored before the slots are taken, so requests waiting for the
-	// same cold start do not run out of slot wait. For a local database,
-	// Ensure only retries an ownership check that could not read the
-	// record.
-	if err := s.coldStart(ctx, id); err != nil {
-		s.writeColdStartErr(w, id, err)
-		return
+	// same cold start do not run out of slot wait. A row offloaded after
+	// this read is refused by Acquire and handled below.
+	if s.tier.NeedsEnsure(id, db.State) {
+		if err := s.coldStart(ctx, id); err != nil {
+			s.writeColdStartErr(w, id, err)
+			return
+		}
 	}
 	// The slots are held until the hrana handler returns, so they cover the
 	// whole response, including a streamed cursor.
@@ -822,13 +829,11 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	defer releaseSlots()
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrUnavailable) {
-			w.Header().Set("Retry-After", "1")
-			writeErr(w, http.StatusServiceUnavailable, "database is being restored")
+			httperr.Unavailable(w, 1, "database is being restored")
 			return
 		}
 		if errors.Is(err, tier.ErrOffloaded) {
-			w.Header().Set("Retry-After", "1")
-			writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
+			httperr.Unavailable(w, 1, "database is being restored from backup")
 			return
 		}
 		if errors.Is(err, dbmanager.ErrClosed) {
@@ -914,8 +919,7 @@ func (s *Server) writeColdStartErr(w http.ResponseWriter, id string, err error) 
 		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
 	case errors.Is(err, tier.ErrOwnerUnchecked):
 		slog.Warn("client: cold start refused; ownership not checked", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "database could not be restored from backup")
+		httperr.Unavailable(w, 5, "database could not be restored from backup")
 	case errors.Is(err, tier.ErrBackupsDisabled):
 		writeErr(w, http.StatusServiceUnavailable, "database is offloaded and backups are disabled")
 	case errors.Is(err, backup.ErrNoBackup):
@@ -924,15 +928,12 @@ func (s *Server) writeColdStartErr(w http.ResponseWriter, id string, err error) 
 		slog.Error("client: offloaded database has no backup; it cannot be restored", "db", id)
 		writeErr(w, http.StatusServiceUnavailable, "database has no backup")
 	case errors.Is(err, tier.ErrColdStartPending):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
+		httperr.Unavailable(w, 1, "database is being restored from backup")
 	case errors.Is(err, tier.ErrBusy), errors.Is(err, dbmanager.ErrUnavailable):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+		httperr.Unavailable(w, 1, "database is busy")
 	default:
 		slog.Warn("client: cold start failed", "db", id, "err", err)
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database could not be restored from backup")
+		httperr.Unavailable(w, 1, "database could not be restored from backup")
 	}
 }
 
@@ -1078,12 +1079,7 @@ func (s *Server) backupsLagging() bool {
 	if s.backups == nil {
 		return false
 	}
-	for _, id := range s.manager.OpenIDs() {
-		if s.backups.Fenced(id) || s.backups.UnsyncedAge(id) >= s.cfg.MaxUnsynced {
-			return true
-		}
-	}
-	return false
+	return s.backups.AnyLagging(s.manager.OpenIDs(), s.cfg.MaxUnsynced)
 }
 
 // Serve serves the client and admin APIs on the given listeners until ctx is

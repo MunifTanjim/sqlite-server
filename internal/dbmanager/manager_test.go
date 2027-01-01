@@ -832,6 +832,31 @@ func TestOpenIDs(t *testing.T) {
 	eventually(t, "b gone", func() bool { return slices.Equal(m.OpenIDs(), []string{"a"}) })
 }
 
+func TestClientOpen(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	hi, err := m.AcquireInternal(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ClientOpen("a") {
+		t.Fatal("an internal open counts as a client's")
+	}
+	hc, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc.Release()
+	hi.Release()
+	if !m.ClientOpen("a") {
+		t.Fatal("a client's open not reported while the database stays open")
+	}
+	if m.ClientOpen("b") {
+		t.Fatal("unknown database reported open")
+	}
+}
+
 type eventLog struct {
 	mu sync.Mutex
 	ev []string

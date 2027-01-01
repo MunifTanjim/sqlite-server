@@ -58,6 +58,12 @@ var (
 	readerBusyTimeout = 5 * time.Second
 )
 
+// nextBackoff returns the back-off after cur: double it, within retryMin and
+// retryMax.
+func nextBackoff(cur time.Duration) time.Duration {
+	return min(max(cur*2, retryMin), retryMax)
+}
+
 // Replicator ships the changes of one open database to the store.
 type Replicator interface {
 	// Sync uploads the commits made since the last sync, checkpoints when
@@ -892,7 +898,7 @@ func (r *walReplicator) recordSnapshot(ctx context.Context, txid uint64, ts time
 			return false, 0, nil
 		}
 	}
-	r.snapBackoff = min(max(r.snapBackoff*2, retryMin), retryMax)
+	r.snapBackoff = nextBackoff(r.snapBackoff)
 	r.snapNotBefore = time.Now().Add(r.snapBackoff)
 	return false, r.snapBackoff, err
 }
@@ -908,12 +914,8 @@ func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID ui
 	}
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: maxTXID, Timestamp: ts}
 	err = r.putLTX(ctx, LTXKey(r.id, SnapshotLevel, 1, maxTXID), info, create, func(yield func(uint32, []byte) error) error {
-		ps, c, err := ReadSnapshot(r.dbPath, r.walPath, upTo, yield)
-		if err != nil {
+		if err := readSnapshotAs(r.dbPath, r.walPath, upTo, pageSize, commit, yield); err != nil {
 			return err
-		}
-		if ps != pageSize || c != commit {
-			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
 		}
 		if upTo == (WALPos{}) {
 			return nil

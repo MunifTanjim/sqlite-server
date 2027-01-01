@@ -43,6 +43,23 @@ func newFixture(t *testing.T) *fixture { return newFixtureWith(t, nil) }
 
 func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 	t.Helper()
+	cfg := fixtureConfig(t, mod)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.closeResources() })
+	key, err := auth.LoadPrivateKey(cfg.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+}
+
+// fixtureConfig returns the config newFixtureWith starts a server with, and
+// writes its signing key.
+func fixtureConfig(t *testing.T, mod func(*config.Config)) config.Config {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
@@ -62,16 +79,7 @@ func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 		mod(&cfg)
 	}
 	writeTestKey(t, cfg.KeyFile)
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.closeResources() })
-	key, err := auth.LoadPrivateKey(cfg.KeyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+	return cfg
 }
 
 // writeTestKey creates the signing key at path unless one exists: the server

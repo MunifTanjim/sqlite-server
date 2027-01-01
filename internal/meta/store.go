@@ -18,6 +18,9 @@ var (
 	// ErrChanged is returned by MarkReleased when the row or its tokens
 	// changed after the caller read the manifest generation.
 	ErrChanged = errors.New("changed")
+	// ErrReleased is returned by DeleteDatabase for a released database,
+	// which another node owns.
+	ErrReleased = errors.New("database is released")
 )
 
 // Database states. An offloaded database lives only in the backup bucket; a
@@ -52,8 +55,12 @@ type Database struct {
 	// released row holds the point it was released at here.
 	Offload *OffloadPoint
 	// OwnedElsewhere is set on a released row that became a tombstone
-	// because its ownership record named another node, not by a release.
+	// because its ownership record named another node, or was gone, not by
+	// a release.
 	OwnedElsewhere bool
+	// OwnerAbsent is set, with OwnedElsewhere, on a tombstone whose
+	// ownership record (and manifest) was gone; its local files are kept.
+	OwnerAbsent bool
 	// PurgeStartedAt is set by MarkPurging before a purge deletes the
 	// backup, and stays until the row is purged; nil otherwise.
 	PurgeStartedAt *time.Time
@@ -197,7 +204,7 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	return tx.Commit()
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum, owned_elsewhere, purge_started_at`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum, owned_elsewhere, purge_started_at, owner_absent`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
@@ -205,7 +212,7 @@ func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var deleted, sampled, purged, lastUsed, offTXID, offSum, purging sql.NullInt64
 	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
 		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged, &updated,
-		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum, &d.OwnedElsewhere, &purging); err != nil {
+		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum, &d.OwnedElsewhere, &purging, &d.OwnerAbsent); err != nil {
 		return Database{}, err
 	}
 	if offTXID.Valid && offSum.Valid {
@@ -244,6 +251,34 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// queryStrings runs query, which selects one text column, and returns the
+// values in row order.
+func queryStrings(ctx context.Context, q querier, query string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var vals []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		vals = append(vals, v)
+	}
+	return vals, rows.Err()
+}
+
+// tokenJTIs returns the jti of every token row of database id.
+func tokenJTIs(ctx context.Context, q querier, id string) ([]string, error) {
+	return queryStrings(ctx, q, `SELECT jti FROM tokens WHERE database_id = ?`, id)
+}
+
 func getDatabase(ctx context.Context, q rowQuerier, id string) (Database, error) {
 	d, err := scanDatabase(q.QueryRowContext(ctx,
 		`SELECT `+dbCols+` FROM databases WHERE id = ? AND deleted_at IS NULL`, id))
@@ -279,7 +314,9 @@ func (s *Store) ListDatabases(ctx context.Context, tenantID string) ([]Database,
 
 // DeleteDatabase sets deleted_at of the live database id to now. It sets
 // updated_at to now, or to one millisecond past the stored value if that is
-// not earlier.
+// not earlier. It returns ErrReleased, changing nothing, for a released
+// database: it is another node's, and a deleted tombstone would answer as
+// unknown instead of elsewhere.
 func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) error {
 	defer s.dbs.remove(id)
 	tx, err := s.w.BeginTx(ctx, nil)
@@ -288,9 +325,16 @@ func (s *Store) DeleteDatabase(ctx context.Context, id string, now time.Time) er
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE databases SET deleted_at = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND deleted_at IS NULL`,
+		`UPDATE databases SET deleted_at = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND deleted_at IS NULL AND state != 'released'`,
 		ms(now), ms(now), id)
-	if err := requireAffected(res, err); err != nil {
+	if err := requireAffected(res, err); errors.Is(err, ErrNotFound) {
+		var state string
+		serr := tx.QueryRowContext(ctx, `SELECT state FROM databases WHERE id = ? AND deleted_at IS NULL`, id).Scan(&state)
+		if serr == nil && state == StateReleased {
+			return ErrReleased
+		}
+		return err
+	} else if err != nil {
 		return err
 	}
 	if err := markManifestPending(ctx, tx, id); err != nil {
@@ -353,22 +397,9 @@ func (s *Store) UndeleteDatabase(ctx context.Context, id string, notBefore, now 
 // ListPurgeable returns the ids of databases deleted before deletedBefore
 // that are not yet purged, in id order.
 func (s *Store) ListPurgeable(ctx context.Context, deletedBefore time.Time) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx,
+	return queryStrings(ctx, s.r,
 		`SELECT id FROM databases WHERE deleted_at IS NOT NULL AND deleted_at < ? AND purged_at IS NULL AND state != 'released' ORDER BY id`,
 		ms(deletedBefore))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 // SetState sets the state of database id, deleted or not.
@@ -454,7 +485,7 @@ func (s *Store) MarkReleased(ctx context.Context, id string, p *OffloadPoint, ge
 	}
 	txid, sum := pointArgs(p)
 	res, err := tx.ExecContext(ctx,
-		`UPDATE databases SET state = 'released', offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0
+		`UPDATE databases SET state = 'released', offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0, owner_absent = 0
 		WHERE id = ? AND state IN ('active', 'offloaded') AND deleted_at IS NULL AND purged_at IS NULL`,
 		txid, sum, id)
 	if err := requireAffected(res, err); err != nil {
@@ -469,12 +500,14 @@ func (s *Store) MarkReleased(ctx context.Context, id string, p *OffloadPoint, ge
 // MarkTombstone turns database id, deleted or not, into a released
 // tombstone without a release point. ownedElsewhere records that its
 // ownership record names another node, so this node never writes that record.
-// It returns ErrNotFound for an unknown id.
-func (s *Store) MarkTombstone(ctx context.Context, id string, ownedElsewhere bool) error {
+// ownerAbsent records instead that the ownership record is gone although the
+// database was created with one; the row is then marked owned elsewhere too,
+// and its local files are kept. It returns ErrNotFound for an unknown id.
+func (s *Store) MarkTombstone(ctx context.Context, id string, ownedElsewhere, ownerAbsent bool) error {
 	defer s.dbs.remove(id)
 	res, err := s.w.ExecContext(ctx,
-		`UPDATE databases SET state = 'released', offload_txid = NULL, offload_checksum = NULL, owned_elsewhere = ? WHERE id = ?`,
-		ownedElsewhere, id)
+		`UPDATE databases SET state = 'released', offload_txid = NULL, offload_checksum = NULL, owned_elsewhere = ?, owner_absent = ? WHERE id = ?`,
+		ownedElsewhere || ownerAbsent, ownerAbsent, id)
 	return requireAffected(res, err)
 }
 
@@ -489,21 +522,8 @@ func (s *Store) RemoveDatabase(ctx context.Context, id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var jtis []string
-	rows, err := tx.QueryContext(ctx, `SELECT jti FROM tokens WHERE database_id = ?`, id)
+	jtis, err := tokenJTIs(ctx, tx, id)
 	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var jti string
-		if err := rows.Scan(&jti); err != nil {
-			rows.Close()
-			return err
-		}
-		jtis = append(jtis, jti)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	defer s.toks.remove(jtis...)
@@ -604,27 +624,14 @@ func (s *Store) Adopt(ctx context.Context, d Database, toks []Token, usage []Usa
 			storage_bytes = 0, storage_sampled_at = NULL, purged_at = NULL, updated_at = excluded.updated_at,
 			state = 'offloaded', last_used_at = NULL, owner_generation = excluded.owner_generation,
 			offload_txid = excluded.offload_txid, offload_checksum = excluded.offload_checksum, owned_elsewhere = 0,
-			purge_started_at = NULL`,
+			purge_started_at = NULL, owner_absent = 0`,
 		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota,
 		ms(d.UpdatedAt), d.OwnerGeneration, txid, sum); err != nil {
 		return err
 	}
 	// Every token row of id, old and new, leaves the token cache.
-	var jtis []string
-	rows, err := tx.QueryContext(ctx, `SELECT jti FROM tokens WHERE database_id = ?`, d.ID)
+	jtis, err := tokenJTIs(ctx, tx, d.ID)
 	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var jti string
-		if err := rows.Scan(&jti); err != nil {
-			rows.Close()
-			return err
-		}
-		jtis = append(jtis, jti)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, t := range toks {
@@ -698,61 +705,24 @@ func (s *Store) TouchLastUsedMany(ctx context.Context, touches map[string]time.T
 // ListOffloadCandidates returns up to limit ids of live active databases
 // whose last use, or creation if never used, is before idleBefore, oldest first.
 func (s *Store) ListOffloadCandidates(ctx context.Context, idleBefore time.Time, limit int) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx,
+	return queryStrings(ctx, s.r,
 		`SELECT id FROM databases WHERE deleted_at IS NULL AND state = 'active' AND COALESCE(last_used_at, created_at) < ?
 		ORDER BY COALESCE(last_used_at, created_at), id LIMIT ?`,
 		ms(idleBefore), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-// ListReleased returns the ids of released databases, deleted or not, in id
-// order.
-func (s *Store) ListReleased(ctx context.Context) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT id FROM databases WHERE state = 'released' ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 // ListUnpurged returns the ids of databases that are not purged, deleted or
 // not, in any state, in id order.
 func (s *Store) ListUnpurged(ctx context.Context) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT id FROM databases WHERE purged_at IS NULL ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return queryStrings(ctx, s.r, `SELECT id FROM databases WHERE purged_at IS NULL ORDER BY id`)
+}
+
+// HasOwnedDatabases reports whether any row, in any state, was created or
+// adopted with an ownership record (owner_generation 1 or more).
+func (s *Store) HasOwnedDatabases(ctx context.Context) (bool, error) {
+	var ok bool
+	err := s.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM databases WHERE owner_generation >= 1)`).Scan(&ok)
+	return ok, err
 }
 
 // NodeCounts is the number of live databases in each ownership state.

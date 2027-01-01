@@ -2,7 +2,9 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sync"
@@ -20,6 +22,10 @@ type Options struct {
 	Engine engine.Engine
 	// DataDir holds databases at DataDir/dbs/<id>/data.db.
 	DataDir string
+	// NodeID names this node in the bucket: its marker (see
+	// StartNodeMarker) is at NodeMarkerKey(NodeID). Without it there is no
+	// marker and no background bucket probe.
+	NodeID string
 	// SyncInterval defaults to 1s, SnapshotInterval to 24h, Retention to 168h.
 	SyncInterval, SnapshotInterval, Retention time.Duration
 	// Now defaults to time.Now.
@@ -57,8 +63,11 @@ type Service struct {
 	// raw is the store as given; o.Store wraps it in a fencedStore.
 	raw Store
 	// fenced holds the ids whose backups this node must not write; see Fence.
-	// Guarded by mu.
-	fenced map[string]bool
+	// Guarded by fenceMu, its own lock so the per-statement check does not
+	// contend with mu. fenceMu may be taken while holding mu, never the
+	// reverse.
+	fenceMu sync.RWMutex
+	fenced  map[string]bool
 	// ownerCheck is set by SetOwnerCheck. Guarded by mu.
 	ownerCheck func(ctx context.Context, id string) error
 
@@ -80,6 +89,23 @@ type Service struct {
 	maintStop   context.CancelFunc
 	maintOnce   sync.Once
 	maintWG     sync.WaitGroup
+
+	// Node marker; see node.go. markerMu serializes checks and guards
+	// markerOwned and markerStarted.
+	markerMu      sync.Mutex
+	markerOK      atomic.Bool
+	markerOwned   bool
+	markerStarted bool
+	// instance and startedAt are what this process writes to the marker.
+	instance  string
+	startedAt time.Time
+
+	// The bucket probe; see probeLoop. probeKicks counts the runners it
+	// kicked, for tests.
+	probeStop  chan struct{}
+	probeDone  chan struct{}
+	probeKicks atomic.Int64
+	closeOnce  sync.Once
 }
 
 // runner is a replicator and its sync loop.
@@ -99,6 +125,12 @@ type runner struct {
 	// stoppedAt is when the loop exited without Stop; nil while it runs or
 	// after a normal stop.
 	stoppedAt atomic.Pointer[time.Time]
+	// failing is set while the last sync failed for a reason other than a
+	// fence; the bucket probe kicks such runners when the bucket answers.
+	failing atomic.Bool
+	// probeKicked is set when the probe kicked the runner and cleared by a
+	// successful sync; see kickIfBucketAnswers.
+	probeKicked atomic.Bool
 }
 
 // unsyncedAge is the replicator's unsynced age while the loop runs. Once the
@@ -129,11 +161,18 @@ func NewService(o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	s := &Service{o: o, raw: o.Store, reps: map[string]*runner{}, dead: map[string]*runner{}}
+	s := &Service{
+		o: o, raw: o.Store, reps: map[string]*runner{}, dead: map[string]*runner{},
+		instance: newInstanceID(), startedAt: o.Now(),
+	}
 	if o.Store != nil {
 		// Replicators, maintenance, snapshots and manifests all write
 		// through o.Store, so a fence covers them all.
 		s.o.Store = fencedStore{Store: o.Store, s: s}
+	}
+	if o.Store != nil && o.NodeID != "" {
+		s.probeStop, s.probeDone = make(chan struct{}), make(chan struct{})
+		go s.probeLoop()
 	}
 	return s
 }
@@ -208,16 +247,24 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 	defer t.Stop()
 	var backoff time.Duration
 	var notBefore time.Time
+	timeout := passTimeout(interval)
 	attempt := func() {
 		if time.Now().Before(notBefore) {
 			return
 		}
-		err := ru.rep.Sync(ctx)
+		// A store call that hangs (a connection that stops without a
+		// reset) fails here and takes the retry path, instead of keeping
+		// the database's writes refused.
+		sctx, scancel := context.WithTimeout(ctx, max(timeout, snapshotAllowance(ru.rep.dbPath)))
+		err := ru.rep.Sync(sctx)
+		scancel()
+		ru.failing.Store(err != nil && ctx.Err() == nil && !errors.Is(err, ErrFenced))
 		if err == nil {
+			ru.probeKicked.Store(false)
 			backoff = 0
 			// Maintenance must not hold up Stop's final sync, so it is
 			// cancelled as soon as the runner is told to stop.
-			mctx, mcancel := context.WithCancel(ctx)
+			mctx, mcancel := context.WithTimeout(ctx, timeout)
 			go func() {
 				select {
 				case <-ru.stop:
@@ -226,13 +273,16 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 				}
 			}()
 			ru.rep.maintain(mctx, false)
+			if errors.Is(mctx.Err(), context.DeadlineExceeded) {
+				slog.Warn("backup: maintenance timed out; retried later", "id", ru.rep.id, "timeout", timeout)
+			}
 			mcancel()
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		backoff = min(max(backoff*2, retryMin), retryMax)
+		backoff = nextBackoff(backoff)
 		notBefore = time.Now().Add(backoff)
 		slog.Warn("backup: sync failed", "id", ru.rep.id, "error", err, "retry_in", backoff)
 		ru.rep.recordError(ctx, err)
@@ -252,6 +302,32 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 			attempt()
 		}
 	}
+}
+
+// minPassTimeout is the least time one sync or maintenance pass of the
+// loop may take; see passTimeout. A variable so tests can shorten it.
+var minPassTimeout = 30 * time.Second
+
+// passTimeout bounds one sync or maintenance pass of a loop syncing every
+// interval: 10 intervals, at least minPassTimeout.
+func passTimeout(interval time.Duration) time.Duration {
+	return max(10*interval, minPassTimeout)
+}
+
+// minSnapshotRate is the slowest upload rate a sync's timeout allows for a
+// full snapshot of the database.
+const minSnapshotRate = 8 << 20 // bytes per second
+
+// snapshotAllowance is the time a sync that starts a new chain needs to
+// upload a snapshot of the database file at path at minSnapshotRate. A sync
+// after an unclean stop uploads one, and a timeout shorter than the upload
+// would cut it off on every retry.
+func snapshotAllowance(path string) time.Duration {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return time.Duration(fi.Size()/minSnapshotRate) * time.Second
 }
 
 // fail marks the replicator dead after a panic outside the loop, as a panic
@@ -345,6 +421,12 @@ func (s *Service) Close() error {
 	}
 	wg.Wait()
 	s.closeMaintenance()
+	s.closeOnce.Do(func() {
+		if s.probeStop != nil {
+			close(s.probeStop)
+			<-s.probeDone
+		}
+	})
 	return nil
 }
 
@@ -395,6 +477,57 @@ func (s *Service) CaughtUp(id string) bool {
 // the last clean sync, until Stop or a new Start.
 func (s *Service) UnsyncedAge(id string) time.Duration {
 	return s.UnsyncedAgeFunc(id)()
+}
+
+// OldestUnsyncedAge returns the largest UnsyncedAge over ids, taking the
+// service lock once.
+func (s *Service) OldestUnsyncedAge(ids []string) time.Duration {
+	var oldest time.Duration
+	for _, age := range s.unsyncedAgeFuncs(ids) {
+		oldest = max(oldest, age())
+	}
+	return oldest
+}
+
+// AnyLagging reports whether any of ids is fenced or has an UnsyncedAge of
+// maxUnsynced or more, taking each service lock once.
+func (s *Service) AnyLagging(ids []string, maxUnsynced time.Duration) bool {
+	s.fenceMu.RLock()
+	for _, id := range ids {
+		if s.fenced[id] {
+			s.fenceMu.RUnlock()
+			return true
+		}
+	}
+	s.fenceMu.RUnlock()
+	if maxUnsynced <= 0 {
+		// An id without a replicator has an UnsyncedAge of 0.
+		return len(ids) > 0
+	}
+	for _, age := range s.unsyncedAgeFuncs(ids) {
+		if age() >= maxUnsynced {
+			return true
+		}
+	}
+	return false
+}
+
+// unsyncedAgeFuncs is UnsyncedAgeFunc for each of ids that has a
+// replicator, under one acquisition of the service lock.
+func (s *Service) unsyncedAgeFuncs(ids []string) []func() time.Duration {
+	fns := make([]func() time.Duration, 0, len(ids))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		ru := s.reps[id]
+		if ru == nil {
+			ru = s.dead[id]
+		}
+		if ru != nil {
+			fns = append(fns, ru.unsyncedAge)
+		}
+	}
+	return fns
 }
 
 // UnsyncedAgeFunc resolves database id's replicator once and returns a func

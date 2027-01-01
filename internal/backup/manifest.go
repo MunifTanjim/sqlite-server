@@ -158,24 +158,24 @@ func writeManifest(ctx context.Context, st Store, m Manifest) error {
 	return st.Put(ctx, ManifestKey(m.ID), bytes.NewReader(b))
 }
 
-// writeManifestOf writes the manifest of the current meta row of id, with
-// its tokens, and with its usage rows when withUsage is set. It returns the
-// zero time, with nothing written, when the row does not exist or is purged;
-// otherwise it returns the updated_at of the row it wrote. It also returns
-// the generation of the manifest flag read before the row, for
-// ClearManifestPending. After the write it checks the row and the flag: if a
-// change landed in between, the stored manifest may be older than the meta
-// database, so it writes once more. For a released row it writes nothing and
-// returns ErrReleased. Callers log failures.
-func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, withUsage bool) (written time.Time, gen int64, err error) {
+// writeManifestOf writes the manifest of row d of id (nil when it does not
+// exist), with its tokens. g is the generation of the manifest flag, read
+// before d. It returns the zero time, with nothing written, when the row
+// does not exist or is purged; otherwise it returns the updated_at of the
+// row it wrote. It also returns the generation of the flag read before the
+// row it wrote, for ClearManifestPending. After the write it reads the flag
+// and the row again: if a change landed in between, the stored manifest may
+// be older than the meta database, so it writes once more. For a released
+// row it writes nothing and returns ErrReleased. Callers log failures.
+func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, g int64, d *meta.Database) (written time.Time, gen int64, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		_, g, err := ms.ManifestPending(ctx, id)
-		if err != nil {
-			return time.Time{}, 0, fmt.Errorf("read manifest pending: %w", err)
-		}
-		d, err := manifestRow(ctx, ms, id)
-		if err != nil {
-			return time.Time{}, 0, err
+		if attempt > 0 {
+			if _, g, err = ms.ManifestPending(ctx, id); err != nil {
+				return time.Time{}, 0, fmt.Errorf("read manifest pending: %w", err)
+			}
+			if d, err = manifestRow(ctx, ms, id); err != nil {
+				return time.Time{}, 0, err
+			}
 		}
 		if d == nil || d.PurgedAt != nil {
 			return time.Time{}, g, nil
@@ -186,7 +186,7 @@ func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, w
 		if attempt > 0 && g == gen && d.UpdatedAt.Equal(written) {
 			return written, gen, nil
 		}
-		m, err := manifestFor(ctx, ms, *d, withUsage)
+		m, err := manifestFor(ctx, ms, *d, false)
 		if err != nil {
 			return time.Time{}, 0, err
 		}
@@ -251,49 +251,39 @@ func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
 // writeManifestLocked is WriteManifestOf; with force set it writes the
 // manifest even when the pending flag is not set.
 func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool) error {
-	return s.writeManifestOpts(ctx, id, force, false)
-}
-
-func (s *Service) writeManifestOpts(ctx context.Context, id string, force, withUsage bool) error {
 	// Before the lock: the check may tombstone the database, which closes it.
 	s.checkOwner(ctx, id)
-	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
-	unlock, err := s.locks.lock(lctx, id)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("wait for manifest lock: %w", err)
-	}
-	defer unlock()
-	// A released row is refused even without a pending flag, so a token
-	// change that committed after the release is reported, never taken for
-	// written.
-	d, err := manifestRow(ctx, s.o.Meta, id)
-	if err != nil {
-		return err
-	}
-	if d != nil && d.State == meta.StateReleased {
-		return ErrReleased
-	}
-	if !force {
-		pending, _, err := s.o.Meta.ManifestPending(ctx, id)
+	return s.Locked(ctx, id, func() error {
+		// The generation is read before the row and tokens, so a change
+		// that commits after that read makes the clear below a no-op.
+		pending, g, err := s.o.Meta.ManifestPending(ctx, id)
 		if err != nil {
 			return fmt.Errorf("read manifest pending: %w", err)
 		}
-		if !pending {
+		// A released row is refused even without a pending flag, so a token
+		// change that committed after the release is reported, never taken
+		// for written.
+		d, err := manifestRow(ctx, s.o.Meta, id)
+		if err != nil {
+			return err
+		}
+		if d != nil && d.State == meta.StateReleased {
+			return ErrReleased
+		}
+		if !force && !pending {
 			return nil
 		}
-	}
-	// writeManifestOf reads the generation before the row and tokens, so a
-	// change that commits after that read makes the clear below a no-op.
-	written, gen, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id, withUsage)
-	if err != nil {
-		// ErrReleased keeps the flag: the change it marks is in no manifest.
-		return err
-	}
-	if err := s.o.Meta.ClearManifestPending(ctx, id, written, gen); err != nil {
-		return fmt.Errorf("clear manifest pending: %w", err)
-	}
-	return nil
+		written, gen, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id, g, d)
+		if err != nil {
+			// ErrReleased keeps the flag: the change it marks is in no
+			// manifest.
+			return err
+		}
+		if err := s.o.Meta.ClearManifestPending(ctx, id, written, gen); err != nil {
+			return fmt.Errorf("clear manifest pending: %w", err)
+		}
+		return nil
+	})
 }
 
 // Release writes the release manifest of id, with its tokens, every usage
@@ -320,27 +310,22 @@ func (s *Service) Release(ctx context.Context, id string, p *meta.OffloadPoint) 
 	}
 	// Close-time maintenance would write to the bucket after the release.
 	s.cancelMaintenance(id)
-	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
-	unlock, err := s.locks.lock(lctx, id)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("wait for manifest lock: %w", err)
-	}
-	defer unlock()
-	put := false
-	err = s.release(ctx, id, p, &put)
-	if err == nil {
-		s.Fence(id)
-		return nil
-	}
-	if put {
-		// The stored manifest may be the release manifest of a row that
-		// stays here.
-		if ferr := s.o.Meta.MarkManifestPending(context.WithoutCancel(ctx), id); ferr != nil {
-			slog.Error("backup: flag manifest after a failed release", "id", id, "error", ferr)
+	return s.Locked(ctx, id, func() error {
+		put := false
+		err := s.release(ctx, id, p, &put)
+		if err == nil {
+			s.Fence(id)
+			return nil
 		}
-	}
-	return err
+		if put {
+			// The stored manifest may be the release manifest of a row that
+			// stays here.
+			if ferr := s.o.Meta.MarkManifestPending(context.WithoutCancel(ctx), id); ferr != nil {
+				slog.Error("backup: flag manifest after a failed release", "id", id, "error", ferr)
+			}
+		}
+		return err
+	})
 }
 
 // release is Release under the id lock; put is set once a manifest put was

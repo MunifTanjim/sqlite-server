@@ -81,16 +81,23 @@ func TestPurgeKeepsReleasedBucketPrefix(t *testing.T) {
 	}
 	f.mustSQL("rel", "CREATE TABLE t (v)")
 	f.waitSynced("rel")
-	if code, m := f.adminReq("POST", "/v1/databases/rel/release", ""); code != 200 {
-		t.Fatalf("release: %d %v", code, m)
+	// A released tombstone that is also deleted, past retention: deleted,
+	// then found owned elsewhere by an ownership check (a delete of a
+	// released row is refused).
+	if err := f.s.store.DeleteDatabase(ctx, "rel", time.Now().Add(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	f.s.registry.CloseDB("rel")
+	if err := f.s.manager.Remove("rel"); err != nil {
+		t.Fatal(err)
+	}
+	f.s.backups.Fence("rel")
+	if err := f.s.store.MarkTombstone(ctx, "rel", true, false); err != nil {
+		t.Fatal(err)
 	}
 	before := f.bucketKeys("rel")
 	if len(before) == 0 {
-		t.Fatal("no backup objects after release")
-	}
-	// A released tombstone that is also deleted, past retention.
-	if err := f.s.store.DeleteDatabase(ctx, "rel", time.Now().Add(-48*time.Hour)); err != nil {
-		t.Fatal(err)
+		t.Fatal("no backup objects")
 	}
 	f.s.purgeOnce(ctx, time.Now().Add(f.s.cfg.DeletedRetention))
 	if after := f.bucketKeys("rel"); strings.Join(after, ",") != strings.Join(before, ",") {

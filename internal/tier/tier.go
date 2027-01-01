@@ -310,12 +310,14 @@ func (t *Tierer) offload(ctx context.Context, id string, idleBefore time.Time) e
 	if err := t.prepareOffload(ctx, d); err != nil {
 		return t.countOffloadFailure(ctx, err)
 	}
-	drain := func() {
-		if t.o.Registry != nil {
-			t.o.Registry.CloseDB(id)
-		}
+	// The drain below closes every stream of the database. A sweep must
+	// not cut off a client that opened it after the listing: such a
+	// database is in use, not idle. (An admin offload is forced.)
+	if !idleBefore.IsZero() && (t.o.Manager.ClientOpen(id) || t.usedSince(d, idleBefore)) {
+		slog.Info("tier: database opened since the sweep listed it; not offloaded", "db", id)
+		return nil
 	}
-	return t.o.Manager.ExclusiveDraining(ctx, id, drain, func() error {
+	return t.o.Manager.ExclusiveDraining(ctx, id, t.drain(id), func() error {
 		// Read again: the row may have changed while the database closed.
 		d, err := t.o.Store.GetDatabaseIncludingDeleted(ctx, id)
 		if err != nil {
@@ -412,6 +414,22 @@ func (t *Tierer) usedSince(d meta.Database, at time.Time) bool {
 	return d.LastUsedAt != nil && !d.LastUsedAt.Before(at)
 }
 
+// snapshotClosed snapshots the closed database id at its current TXID and
+// returns the point the snapshot holds. SnapshotClosed reads the stored copy
+// back and fails unless its checksum equals the local file's, which cannot
+// change while the caller holds id exclusively.
+func (t *Tierer) snapshotClosed(ctx context.Context, id string) (meta.OffloadPoint, error) {
+	path := filepath.Join(dbmanager.DBDir(t.o.DataDir, id), "data.db")
+	if !hasFile(path) {
+		return meta.OffloadPoint{}, fmt.Errorf("tier: %s has no local file", id)
+	}
+	txid, sum, err := t.o.Backups.SnapshotClosed(ctx, id)
+	if err != nil {
+		return meta.OffloadPoint{}, err
+	}
+	return meta.OffloadPoint{TXID: txid, Checksum: sum}, nil
+}
+
 // offloadClosed runs the offload steps on the closed database id.
 func (t *Tierer) offloadClosed(ctx context.Context, id string) error {
 	// A database not checked since the start may belong to another node:
@@ -419,25 +437,11 @@ func (t *Tierer) offloadClosed(ctx context.Context, id string) error {
 	if err := t.CheckOwnerHeld(ctx, id); err != nil {
 		return err
 	}
-	dir := dbmanager.DBDir(t.o.DataDir, id)
-	path := filepath.Join(dir, "data.db")
-	if !hasFile(path) {
-		return fmt.Errorf("tier: %s has no local file", id)
-	}
-	// Snapshot at the current TXID; the stored copy is read back and its
-	// checksum returned.
-	txid, sum, err := t.o.Backups.SnapshotClosed(ctx, id)
+	p, err := t.snapshotClosed(ctx, id)
 	if err != nil {
 		return err
 	}
-	local, err := backup.FileChecksum(path)
-	if err != nil {
-		return err
-	}
-	if local != sum {
-		return fmt.Errorf("tier: snapshot of %s has checksum %d, local file %d", id, sum, local)
-	}
-	p := meta.OffloadPoint{TXID: txid, Checksum: sum}
+	txid := p.TXID
 	if err := t.o.Backups.WriteOffloadManifest(ctx, id, p); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
@@ -457,7 +461,7 @@ func (t *Tierer) offloadClosed(ctx context.Context, id string) error {
 	}
 	// The row is offloaded: a failure from here on leaves files that
 	// CleanLeftovers deletes at the next start.
-	if err := removeDir(dir); err != nil {
+	if err := backup.RemoveDir(dbmanager.DBDir(t.o.DataDir, id)); err != nil {
 		slog.Error("tier: database offloaded; local files not removed, the next start removes them", "db", id, "error", err)
 	}
 	// MarkOffloaded flagged the manifest; the sweeper retries on failure.
@@ -467,23 +471,6 @@ func (t *Tierer) offloadClosed(ctx context.Context, id string) error {
 	t.offloads.Add(1)
 	slog.Info("tier: database offloaded", "db", id, "txid", txid)
 	return nil
-}
-
-// removeDir deletes dir and makes the removal durable.
-func removeDir(dir string) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(dir))
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }
 
 // Sweep offloads, Concurrency at a time, up to sweepLimit active databases
@@ -562,26 +549,66 @@ func (t *Tierer) sweepOne(ctx context.Context, id string, idleBefore time.Time) 
 	return false
 }
 
+// drain returns the drain function for an exclusive hold of id: it closes
+// the database's client sessions.
+func (t *Tierer) drain(id string) func() {
+	return func() {
+		if t.o.Registry != nil {
+			t.o.Registry.CloseDB(id)
+		}
+	}
+}
+
+// localDBDirs returns the names in the directory of database directories
+// under dataDir, none when it does not exist.
+func localDBDirs(dataDir string) (map[string]bool, error) {
+	entries, err := os.ReadDir(filepath.Join(dataDir, "dbs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	return names, nil
+}
+
 // CleanLeftovers runs at startup, before the server serves. It deletes the
 // local files of offloaded and released databases, left by a crash between
 // marking the row and removing them, and the temporary files of crashed
 // restores in every database directory. It never deletes the files of an
-// active row.
+// active row, nor those of a tombstone whose ownership record was gone
+// (meta.Database.OwnerAbsent): those stay for an operator.
 func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 	dbs, err := t.o.Store.ListAllDatabases(ctx)
 	if err != nil {
 		return fmt.Errorf("tier: list databases: %w", err)
 	}
+	// One listing of the database directories instead of a stat per row;
+	// if it fails for another reason than a missing directory, each row is
+	// stat'ed as before.
+	local, lerr := localDBDirs(t.o.DataDir)
 	var errs []error
 	for _, d := range dbs {
 		if d.State != meta.StateOffloaded && d.State != meta.StateReleased {
 			continue
 		}
 		dir := dbmanager.DBDir(t.o.DataDir, d.ID)
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if lerr == nil {
+			if !local[d.ID] {
+				continue
+			}
+		} else if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if err := removeDir(dir); err != nil {
+		if d.State == meta.StateReleased && d.OwnerAbsent {
+			slog.Warn("tier: kept the local files of a database whose ownership record was gone; remove them by hand once checked", "db", d.ID, "dir", dir)
+			continue
+		}
+		if err := backup.RemoveDir(dir); err != nil {
 			errs = append(errs, fmt.Errorf("remove %s: %w", dir, err))
 			continue
 		}
@@ -604,7 +631,7 @@ func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 		slog.Info("tier: removed a restore leftover", "path", p)
 	}
 	for dir := range dirs {
-		if err := syncDir(dir); err != nil {
+		if err := backup.SyncDir(dir); err != nil {
 			errs = append(errs, err)
 		}
 	}

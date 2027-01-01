@@ -120,6 +120,25 @@ func TestDeleteAndNotFound(t *testing.T) {
 	}
 }
 
+// A released row is another node's: delete refuses it and changes nothing.
+func TestDeleteRefusesReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	if err := s.CreateDatabase(ctx, Database{ID: "a1", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkTombstone(ctx, "a1", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDatabase(ctx, "a1", time.Now()); !errors.Is(err, ErrReleased) {
+		t.Fatalf("delete of a released row: %v, want ErrReleased", err)
+	}
+	d, err := s.GetDatabaseIncludingDeleted(ctx, "a1")
+	if err != nil || d.DeletedAt != nil || d.State != StateReleased {
+		t.Fatalf("row %+v, %v", d, err)
+	}
+}
+
 func TestGetInvalidID(t *testing.T) {
 	s := openTest(t)
 	if _, err := s.GetDatabase(context.Background(), "../x"); !errors.Is(err, ErrNotFound) {
@@ -1096,14 +1115,14 @@ func TestMarkTombstone(t *testing.T) {
 	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 4, Checksum: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkTombstone(ctx, "a", true); err != nil {
+	if err := s.MarkTombstone(ctx, "a", true, false); err != nil {
 		t.Fatal(err)
 	}
 	d, err := s.GetDatabase(ctx, "a")
 	if err != nil || d.State != StateReleased || !d.OwnedElsewhere || d.Offload != nil {
 		t.Fatalf("got %+v, %v", d, err)
 	}
-	if err := s.MarkTombstone(ctx, "missing", true); !errors.Is(err, ErrNotFound) {
+	if err := s.MarkTombstone(ctx, "missing", true, false); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing: %v", err)
 	}
 	// A release by this node is not owned elsewhere.
@@ -1116,7 +1135,7 @@ func TestMarkTombstone(t *testing.T) {
 		t.Fatalf("got %+v", d)
 	}
 	mustCreate(t, s, "c", 1000)
-	if err := s.MarkTombstone(ctx, "c", false); err != nil {
+	if err := s.MarkTombstone(ctx, "c", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if d, _ := s.GetDatabase(ctx, "c"); d.State != StateReleased || d.OwnedElsewhere {
@@ -1137,21 +1156,6 @@ func TestListManifestPendingSkipsReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPending(t, s, "a")
-}
-
-func TestListReleased(t *testing.T) {
-	s := openTest(t)
-	ctx := context.Background()
-	for _, id := range []string{"a", "r1", "r2"} {
-		mustCreate(t, s, id, 1000)
-	}
-	s.SetState(ctx, "r2", StateReleased)
-	s.DeleteDatabase(ctx, "r1", time.UnixMilli(2000))
-	s.MarkTombstone(ctx, "r1", true)
-	ids, err := s.ListReleased(ctx)
-	if err != nil || !slices.Equal(ids, []string{"r1", "r2"}) {
-		t.Fatalf("got %v, %v", ids, err)
-	}
 }
 
 func TestAdopt(t *testing.T) {
@@ -1192,7 +1196,7 @@ func TestAdopt(t *testing.T) {
 
 	// Replacing a tombstone: the old tokens and usage go, the flag resets,
 	// and a forced adopt stores no point.
-	if err := s.MarkTombstone(ctx, "a", true); err != nil {
+	if err := s.MarkTombstone(ctx, "a", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetToken(ctx, "j1"); err != nil { // cached
@@ -1238,7 +1242,7 @@ func TestSetOwnerGenerationAndListUnpurged(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustCreate(t, s, "c", 1000)
-	if err := s.MarkTombstone(ctx, "c", true); err != nil {
+	if err := s.MarkTombstone(ctx, "c", true, false); err != nil {
 		t.Fatal(err)
 	}
 	ids, err := s.ListUnpurged(ctx)
@@ -1297,7 +1301,7 @@ func TestMarkRecoveredOffloaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustCreate(t, s, "rel", 1000)
-	s.MarkTombstone(ctx, "rel", true)
+	s.MarkTombstone(ctx, "rel", true, false)
 	mustCreate(t, s, "pur", 1000)
 	s.DeleteDatabase(ctx, "pur", time.UnixMilli(2000))
 	s.MarkPurged(ctx, "pur", time.UnixMilli(3000))

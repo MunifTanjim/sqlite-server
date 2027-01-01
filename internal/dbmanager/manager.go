@@ -791,6 +791,15 @@ func (m *Manager) OpenIDs() []string {
 	return ids
 }
 
+// ClientOpen reports whether database id is open and Acquire (not
+// AcquireInternal) returned a handle to it since it opened.
+func (m *Manager) ClientOpen(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.entries[id]
+	return e != nil && !e.removed && e.used
+}
+
 // Close stops the janitor and closes all unreferenced databases. Databases
 // with outstanding handles close when their last handle is released.
 func (m *Manager) Close() error {

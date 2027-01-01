@@ -17,14 +17,7 @@ func PutSnapshotFile(ctx context.Context, st Store, id, dbPath string) error {
 	}
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: 1, Timestamp: time.Now()}
 	err = putLTX(ctx, st, id, LTXKey(id, SnapshotLevel, 1, 1), info, true, func(yield func(uint32, []byte) error) error {
-		ps, c, err := ReadSnapshot(dbPath, "", WALPos{}, yield)
-		if err != nil {
-			return err
-		}
-		if ps != pageSize || c != commit {
-			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
-		}
-		return nil
+		return readSnapshotAs(dbPath, "", WALPos{}, pageSize, commit, yield)
 	})
 	if err != nil {
 		return fmt.Errorf("upload snapshot: %w", err)

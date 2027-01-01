@@ -1,6 +1,8 @@
 package tier
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -100,21 +102,112 @@ func TestFirstOpenOwnerReleasedHere(t *testing.T) {
 	f.wantTombstone("a", false)
 }
 
-// A missing record of a database created with one: its owner purged it.
+// putManifest stores a manifest of id built from its row.
+func (f *fixture) putManifest(id string) {
+	f.t.Helper()
+	b, err := json.Marshal(backup.ManifestOf(f.row(id), nil, nil))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.store.Store.Put(f.ctx, backup.ManifestKey(id), bytes.NewReader(b)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// purgeShaped deletes the ownership record and manifest of id, as the purge
+// of another node leaves them.
+func (f *fixture) purgeShaped(id string) {
+	f.t.Helper()
+	for _, k := range []string{backup.OwnerKey(id), backup.ManifestKey(id)} {
+		if err := f.store.Store.Delete(f.ctx, k); err != nil && !errors.Is(err, backup.ErrNotExist) {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// wantGoneTombstone checks that id is a tombstone for a gone record that
+// kept its local files.
+func (f *fixture) wantGoneTombstone(id string) {
+	f.t.Helper()
+	d := f.row(id)
+	if d.State != meta.StateReleased || !d.OwnedElsewhere || !d.OwnerAbsent {
+		f.t.Fatalf("row %+v, want a tombstone for a gone record", d)
+	}
+	if !f.hasDir(id) {
+		f.t.Fatal("tombstone for a gone record lost its local files")
+	}
+	if !f.backups.Fenced(id) {
+		f.t.Fatal("tombstone not fenced")
+	}
+}
+
+// wantUncheckedOpen checks that id opens for reads, fenced, with its row and
+// files as they were.
+func (f *fixture) wantUncheckedOpen(id string, before meta.Database) {
+	f.t.Helper()
+	h, err := f.mgr.Acquire(f.ctx, id, openOpts)
+	if err != nil {
+		f.t.Fatalf("acquire: %v, want an unchecked open", err)
+	}
+	if n := f.count(h); n != 1 {
+		f.t.Fatalf("read %d rows", n)
+	}
+	h.Release()
+	if !f.backups.Fenced(id) {
+		f.t.Fatal("not fenced")
+	}
+	if d := f.row(id); d.State != before.State || d.OwnedElsewhere || d.OwnerAbsent || d.OwnerGeneration != before.OwnerGeneration {
+		f.t.Fatalf("row %+v, was %+v", d, before)
+	}
+	if !f.hasDir(id) {
+		f.t.Fatal("local files removed")
+	}
+}
+
+// A missing record and manifest of a database created with a record: its
+// owner purged it. The row becomes a tombstone but keeps its local files.
 func TestFirstOpenMissingOwner(t *testing.T) {
 	f := releaseFixture(t)
 	f.owned("a", 1)
-	if err := f.store.Delete(f.ctx, backup.OwnerKey("a")); err != nil {
-		t.Fatal(err)
-	}
+	f.purgeShaped("a")
 	f.restartFence("a")
 	if _, err := f.mgr.Acquire(f.ctx, "a", openOpts); !errors.Is(err, ErrNotOnNode) {
 		t.Fatalf("acquire: %v", err)
 	}
-	f.wantTombstone("a", true)
+	f.wantGoneTombstone("a")
 	if _, _, err := backup.ReadOwner(f.ctx, f.store, "a"); !errors.Is(err, backup.ErrNotExist) {
 		t.Fatalf("record recreated: %v", err)
 	}
+	// A later start keeps the files too.
+	if err := f.tier.CleanLeftovers(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hasDir("a") {
+		t.Fatal("CleanLeftovers removed the files of a gone record's tombstone")
+	}
+}
+
+// A missing record while the manifest is still there is not a purge: the
+// ownership stays unchecked.
+func TestFirstOpenMissingOwnerWithManifest(t *testing.T) {
+	f := releaseFixture(t)
+	f.owned("a", 1)
+	f.putManifest("a")
+	if err := f.store.Store.Delete(f.ctx, backup.OwnerKey("a")); err != nil {
+		t.Fatal(err)
+	}
+	f.restartFence("a")
+	f.wantUncheckedOpen("a", f.row("a"))
+}
+
+// Without the node marker read in this process, a missing record is never
+// taken for a purge.
+func TestFirstOpenMissingOwnerWithoutMarker(t *testing.T) {
+	f := newFixture(t, func(o *Options) { o.NodeID = testNode })
+	f.owned("a", 1)
+	f.purgeShaped("a")
+	f.restartFence("a")
+	f.wantUncheckedOpen("a", f.row("a"))
 }
 
 // A database from before ownership records gets one; if another writer

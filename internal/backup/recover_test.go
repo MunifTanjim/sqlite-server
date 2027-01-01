@@ -1,7 +1,9 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -207,7 +209,7 @@ func TestRecoverNodeScoped(t *testing.T) {
 	exp := now.Add(time.Hour)
 
 	// Rows in n1's meta backup.
-	for _, id := range []string{"own", "off", "gone", "rel", "bumped", "del1", "del10", "purgedrec", "purging", "mdel", "mundel", "readopted", "relnoman"} {
+	for _, id := range []string{"own", "off", "gone", "rel", "bumped", "del1", "del10", "purgedrec", "purging", "mdel", "mundel", "readopted", "relnoman", "lostrec"} {
 		f.create(id, 1)
 		f.backUp(id)
 		f.owner(id, "n1", 1, OwnerOwned)
@@ -216,7 +218,7 @@ func TestRecoverNodeScoped(t *testing.T) {
 	f.backUp("legacy")
 	f.create("relmeta", 1)
 	f.owner("relmeta", "n2", 2, OwnerOwned)
-	if err := h.meta.MarkTombstone(ctx, "relmeta", false); err != nil {
+	if err := h.meta.MarkTombstone(ctx, "relmeta", false, false); err != nil {
 		t.Fatal(err)
 	}
 	f.create("purged", 1)
@@ -246,7 +248,7 @@ func TestRecoverNodeScoped(t *testing.T) {
 	}
 	// Released by n1 before the meta backup; both are adopted back after it.
 	for _, id := range []string{"readopted", "relnoman"} {
-		if err := h.meta.MarkTombstone(ctx, id, false); err != nil {
+		if err := h.meta.MarkTombstone(ctx, id, false, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -262,11 +264,18 @@ func TestRecoverNodeScoped(t *testing.T) {
 	f.owner("gone", "n2", 2, OwnerOwned) // forced adopt by n2
 	f.owner("rel", "n1", 1, OwnerReleased)
 	f.owner("bumped", "n1", 3, OwnerOwned) // released, then adopted back
-	for _, id := range []string{"purgedrec", "purging"} {
+	for _, id := range []string{"purgedrec", "purging", "lostrec"} {
 		if err := h.store.Delete(ctx, OwnerKey(id)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// lostrec lost its record but kept its manifest: nothing confirms a
+	// purge, so it is recovered as n1's, not tombstoned.
+	lost, err := h.meta.GetDatabase(ctx, "lostrec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manifest(ManifestOf(lost, nil, nil))
 	ownRow, err := h.meta.GetDatabase(ctx, "own")
 	if err != nil {
 		t.Fatal(err)
@@ -322,6 +331,7 @@ func TestRecoverNodeScoped(t *testing.T) {
 	f.manifest(ManifestOf(meta.Database{ID: "latedel", TenantID: "t", CreatedAt: gone, DeletedAt: &gone, UpdatedAt: gone}, nil, nil))
 	f.owner("latedel", "n1", 1, OwnerOwned)
 
+	putNodeMarker(t, h.store, "n1")
 	rs := &recordStore{Store: h.store}
 	dataDir := filepath.Join(t.TempDir(), "newnode")
 	rep, err := Recover(ctx, RecoverOptions{
@@ -338,19 +348,19 @@ func TestRecoverNodeScoped(t *testing.T) {
 			t.Fatalf("%s = %v, want %v", name, got, want)
 		}
 	}
-	check("offloaded", rep.Offloaded, []string{"bumped", "del1", "late", "latenousage", "legacy", "mdel", "mundel", "off", "own", "readopted"})
+	check("offloaded", rep.Offloaded, []string{"bumped", "del1", "late", "latenousage", "legacy", "lostrec", "mdel", "mundel", "off", "own", "readopted"})
 	check("released", rep.Released, []string{"gone", "purgedrec", "rel", "relmeta", "relnoman"})
 	check("added", rep.Added, []string{"late", "latenousage", "readopted"})
 	check("skipped", rep.Skipped, []string{"del10", "latedel", "nomanifest", "purged", "purging"})
 	check("reconciled", rep.Reconciled, 3)
 
-	// Recover reads only the meta backup, ownership records and manifests,
+	// Recover reads only the node marker, the meta backup, ownership records and manifests,
 	// and writes nothing to the bucket.
 	if len(rs.writes) != 0 {
 		t.Fatalf("recover wrote to the bucket: %v", rs.writes)
 	}
 	for _, k := range rs.gets {
-		if k != MetaKey("n1") && !strings.HasSuffix(k, "/owner.json") && !strings.HasSuffix(k, "/manifest.json") {
+		if k != MetaKey("n1") && k != NodeMarkerKey("n1") && !strings.HasSuffix(k, "/owner.json") && !strings.HasSuffix(k, "/manifest.json") {
 			t.Fatalf("recover read %s", k)
 		}
 	}
@@ -400,9 +410,12 @@ func TestRecoverNodeScoped(t *testing.T) {
 		}
 	}
 	for id, elsewhere := range map[string]bool{"gone": true, "purgedrec": true, "rel": false, "relmeta": false} {
-		if d := row(id); d.State != meta.StateReleased || d.OwnedElsewhere != elsewhere {
+		if d := row(id); d.State != meta.StateReleased || d.OwnedElsewhere != elsewhere || d.OwnerAbsent != (id == "purgedrec") {
 			t.Fatalf("%s: released row = %+v, want owned elsewhere %v", id, d, elsewhere)
 		}
+	}
+	if d := row("lostrec"); d.State != meta.StateOffloaded || d.OwnerGeneration != 1 {
+		t.Fatalf("lostrec = %+v", d)
 	}
 	if d := row("del10"); d.State != meta.StateActive || d.DeletedAt == nil {
 		t.Fatalf("del10 = %+v", d)
@@ -489,6 +502,7 @@ func TestRecoverWithoutMetaBackup(t *testing.T) {
 	}
 	f.owner("a", "n1", 1, OwnerOwned)
 	f.owner("b", "n2", 1, OwnerOwned)
+	putNodeMarker(t, h.store, "n1")
 	rep, err := Recover(ctx, RecoverOptions{Store: h.store, NodeID: "n1", DataDir: filepath.Join(t.TempDir(), "d"), DeletedRetention: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -541,5 +555,71 @@ func TestRecoverRefusesExistingMeta(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dataDir, "meta.db")); string(b) != "x" {
 		t.Fatalf("existing meta.db was modified: %q", b)
+	}
+}
+
+// putNodeMarker stores the marker of node, as its first start does.
+func putNodeMarker(t *testing.T, st Store, node string) []byte {
+	t.Helper()
+	b, err := json.Marshal(NodeMarker{Node: node, Instance: "old-host", StartedAt: time.Now().Add(-48 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutIfNotExist(context.Background(), NodeMarkerKey(node), bytes.NewReader(b)); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Recover finds the old node's marker and leaves it as it is.
+func TestRecoverKeepsNodeMarker(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	f := recoverFixture{h: h, now: time.Now().Truncate(time.Millisecond)}
+	f.create("a", 1)
+	f.backUp("a")
+	f.owner("a", "n1", 1, OwnerOwned)
+	f.metaBackup()
+	want := putNodeMarker(t, h.store, "n1")
+	rs := &recordStore{Store: h.store}
+	if _, err := Recover(ctx, RecoverOptions{Store: rs, NodeID: "n1", DataDir: filepath.Join(t.TempDir(), "d"), DeletedRetention: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.writes) != 0 {
+		t.Fatalf("recover wrote %v", rs.writes)
+	}
+	rc, err := h.store.Get(ctx, NodeMarkerKey("n1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, _ := io.ReadAll(rc)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("marker %s, want %s", got, want)
+	}
+}
+
+// A bucket without the node's marker, while what Recover builds holds
+// databases created with ownership records, is refused: the server would
+// refuse to start on it.
+func TestRecoverRefusesBucketWithoutNodeMarker(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	f := recoverFixture{h: h, now: time.Now().Truncate(time.Millisecond)}
+	f.create("a", 1)
+	f.backUp("a")
+	f.owner("a", "n1", 1, OwnerOwned)
+	f.metaBackup()
+	dataDir := filepath.Join(t.TempDir(), "d")
+	_, err := Recover(ctx, RecoverOptions{Store: h.store, NodeID: "n1", DataDir: dataDir, DeletedRetention: time.Hour})
+	if !errors.Is(err, ErrNoNodeMarker) {
+		t.Fatalf("recover: %v, want ErrNoNodeMarker", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "meta.db")); !os.IsNotExist(err) {
+		t.Fatalf("refused recover left a meta.db: %v", err)
+	}
+	// A node with nothing to recover needs no marker.
+	if _, err := Recover(ctx, RecoverOptions{Store: h.store, NodeID: "n9", DataDir: filepath.Join(t.TempDir(), "e"), DeletedRetention: time.Hour}); err != nil {
+		t.Fatalf("recover of an empty node: %v", err)
 	}
 }

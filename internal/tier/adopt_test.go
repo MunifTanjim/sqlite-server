@@ -206,7 +206,7 @@ func TestAdoptReplacesTombstone(t *testing.T) {
 	if _, err := f.tier.Release(f.ctx, "a", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.meta.MarkTombstone(f.ctx, "a", true); err != nil {
+	if err := f.meta.MarkTombstone(f.ctx, "a", true, false); err != nil {
 		t.Fatal(err)
 	}
 	f.setOwner("a", backup.Owner{Node: "node-b", Generation: 3, State: backup.OwnerReleased})

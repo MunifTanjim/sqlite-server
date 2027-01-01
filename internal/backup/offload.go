@@ -100,14 +100,7 @@ func (s *Service) SnapshotClosed(ctx context.Context, id string) (txid uint64, c
 	put := func(txid uint64, create bool) error {
 		info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: txid, Timestamp: ts}
 		return putLTX(ctx, s.o.Store, id, LTXKey(id, SnapshotLevel, 1, txid), info, create, func(yield func(uint32, []byte) error) error {
-			ps, c, err := ReadSnapshot(path, walPath, WALPos{}, yield)
-			if err != nil {
-				return err
-			}
-			if ps != pageSize || c != commit {
-				return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
-			}
-			return nil
+			return readSnapshotAs(path, walPath, WALPos{}, pageSize, commit, yield)
 		})
 	}
 	if newChain {
@@ -218,29 +211,24 @@ func storedSnapshotChecksum(ctx context.Context, st Store, key string, txid uint
 // WriteManifestOf, and leaves the pending flag as it is. It returns
 // ErrReleased, writing nothing, for a released row.
 func (s *Service) WriteOffloadManifest(ctx context.Context, id string, p meta.OffloadPoint) error {
-	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
-	unlock, err := s.locks.lock(lctx, id)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("wait for manifest lock: %w", err)
-	}
-	defer unlock()
-	d, err := manifestRow(ctx, s.o.Meta, id)
-	if err != nil {
-		return err
-	}
-	if d == nil || d.PurgedAt != nil {
-		return meta.ErrNotFound
-	}
-	if d.State == meta.StateReleased {
-		return ErrReleased
-	}
-	m, err := manifestFor(ctx, s.o.Meta, *d, false)
-	if err != nil {
-		return err
-	}
-	m.OffloadTXID = p.TXID
-	sum := p.Checksum
-	m.OffloadChecksum = &sum
-	return putManifest(ctx, s.o.Store, m)
+	return s.Locked(ctx, id, func() error {
+		d, err := manifestRow(ctx, s.o.Meta, id)
+		if err != nil {
+			return err
+		}
+		if d == nil || d.PurgedAt != nil {
+			return meta.ErrNotFound
+		}
+		if d.State == meta.StateReleased {
+			return ErrReleased
+		}
+		m, err := manifestFor(ctx, s.o.Meta, *d, false)
+		if err != nil {
+			return err
+		}
+		m.OffloadTXID = p.TXID
+		sum := p.Checksum
+		m.OffloadChecksum = &sum
+		return putManifest(ctx, s.o.Store, m)
+	})
 }

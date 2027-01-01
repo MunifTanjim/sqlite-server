@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 )
 
 // ErrConflict is returned by PutIfVersion and UpdateOwner when the object
@@ -33,20 +32,7 @@ func OwnerKey(id string) string { return DBRoot(id) + "/owner.json" }
 // ReadOwner returns the ownership record of id and the version of the
 // object it was read from. It returns ErrNotExist when there is none.
 func ReadOwner(ctx context.Context, st Store, id string) (Owner, string, error) {
-	rc, version, err := st.GetVersioned(ctx, OwnerKey(id))
-	if err != nil {
-		return Owner{}, "", err
-	}
-	defer rc.Close()
-	b, err := io.ReadAll(rc)
-	if err != nil {
-		return Owner{}, "", fmt.Errorf("read owner of %s: %w", id, err)
-	}
-	var o Owner
-	if err := json.Unmarshal(b, &o); err != nil {
-		return Owner{}, "", fmt.Errorf("decode owner of %s: %w", id, err)
-	}
-	return o, version, nil
+	return getJSON[Owner](ctx, st, OwnerKey(id), "owner of "+id)
 }
 
 // CreateOwner stores the first ownership record of id. It returns ErrExists,

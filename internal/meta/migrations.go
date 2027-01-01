@@ -51,10 +51,15 @@ SELECT id, 0, 1 FROM databases WHERE purged_at IS NULL
 ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1;
 `
 
+// schemaV7 adds the tiering and ownership columns. last_used_at of existing
+// rows is set to the migration time (in milliseconds): the first offload
+// sweep after an upgrade would otherwise take every database for idle since
+// its creation.
 const schemaV7 = `
 ALTER TABLE databases ADD COLUMN state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','offloaded','released'));
 ALTER TABLE databases ADD COLUMN last_used_at INTEGER;
 ALTER TABLE databases ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;
+UPDATE databases SET last_used_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE last_used_at IS NULL;
 `
 
 const schemaV8 = `
@@ -82,9 +87,17 @@ const schemaV11 = `
 ALTER TABLE databases ADD COLUMN purge_started_at INTEGER;
 `
 
+// schemaV12 adds owner_absent, set with owned_elsewhere on a released row
+// that became a tombstone because its ownership record was gone (and its
+// manifest too) although the database was created with one. Such a row
+// keeps its local files for an operator; see tier.Tierer.CleanLeftovers.
+const schemaV12 = `
+ALTER TABLE databases ADD COLUMN owner_absent INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

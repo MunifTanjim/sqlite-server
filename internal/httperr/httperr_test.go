@@ -23,3 +23,11 @@ func TestWrite(t *testing.T) {
 		t.Fatalf("%d %q", rec.Code, rec.Body)
 	}
 }
+
+func TestUnavailable(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Unavailable(rec, 5, "busy")
+	if rec.Code != 503 || rec.Header().Get("Retry-After") != "5" || rec.Body.String() != `{"error":"busy"}`+"\n" {
+		t.Fatalf("%d %v %q", rec.Code, rec.Header(), rec.Body)
+	}
+}

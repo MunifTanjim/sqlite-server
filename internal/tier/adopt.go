@@ -85,14 +85,9 @@ func (t *Tierer) Adopt(ctx context.Context, id string, force bool, nodeUsage Nod
 	// even by the final sync of the close below.
 	wasFenced := t.o.Backups.Fenced(id)
 	t.o.Backups.Fence(id)
-	drain := func() {
-		if t.o.Registry != nil {
-			t.o.Registry.CloseDB(id)
-		}
-	}
 	var gen int64
 	var wrote bool
-	err = t.o.Manager.ExclusiveDraining(ctx, id, drain, func() error {
+	err = t.o.Manager.ExclusiveDraining(ctx, id, t.drain(id), func() error {
 		var err error
 		gen, wrote, err = t.adoptHeld(ctx, id, force, nodeUsage)
 		return err
@@ -185,7 +180,7 @@ func (t *Tierer) adoptHeld(ctx context.Context, id string, force bool, nodeUsage
 	}
 	// Usage is read before the record is written, so a failure changes
 	// nothing.
-	usage := manifestUsage(m)
+	usage := m.UsageRows()
 	if oldNode != "" {
 		if nodeUsage == nil {
 			return 0, false, fmt.Errorf("%w: no node usage source", ErrBucketUnavailable)
@@ -215,11 +210,7 @@ func (t *Tierer) adoptHeld(ctx context.Context, id string, force bool, nodeUsage
 		MaxSizeBytes: m.MaxSizeBytes, RowsReadQuota: m.RowsReadQuota, RowsWrittenQuota: m.RowsWrittenQuota,
 		State: meta.StateOffloaded, OwnerGeneration: gen, Offload: point,
 	}
-	toks := make([]meta.Token, 0, len(m.Tokens))
-	for _, mt := range m.Tokens {
-		toks = append(toks, meta.Token{JTI: mt.JTI, DatabaseID: id, Access: mt.Access, CreatedAt: mt.CreatedAt, ExpiresAt: mt.ExpiresAt, RevokedAt: mt.RevokedAt})
-	}
-	if err := t.o.Store.Adopt(wctx, d, toks, usage); err != nil {
+	if err := t.o.Store.Adopt(wctx, d, backup.ManifestTokens(m), usage); err != nil {
 		// Still fenced; a retry finds the record naming this node.
 		return 0, true, fmt.Errorf("record adopted database: %w", err)
 	}
@@ -269,15 +260,4 @@ func (t *Tierer) readManifest(ctx context.Context, id string) (backup.Manifest, 
 		return m, fmt.Errorf("%w: manifest of %s names %q", ErrBucketUnavailable, id, m.ID)
 	}
 	return m, nil
-}
-
-func manifestUsage(m backup.Manifest) []meta.Usage {
-	out := make([]meta.Usage, 0, len(m.Usage))
-	for _, u := range m.Usage {
-		out = append(out, meta.Usage{
-			Month: u.Month, RowsRead: u.RowsRead, RowsWritten: u.RowsWritten,
-			QuotaRowsRead: u.QuotaRowsRead, QuotaRowsWritten: u.QuotaRowsWritten, Active: u.Active,
-		})
-	}
-	return out
 }

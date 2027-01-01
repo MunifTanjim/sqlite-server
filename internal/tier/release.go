@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/backup"
@@ -81,8 +80,12 @@ func (t *Tierer) Release(ctx context.Context, id string, flush func(context.Cont
 		if err != nil {
 			return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, err)
 		}
+		how, err := t.ownedElsewhere(ctx, o, found, d)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, err)
+		}
 		switch {
-		case t.ownedElsewhere(o, found, d):
+		case how != notElsewhere:
 			// The close below must not sync to the prefix either.
 			t.o.Backups.Fence(id)
 		case found && o.State == backup.OwnerReleased:
@@ -99,13 +102,8 @@ func (t *Tierer) Release(ctx context.Context, id string, flush func(context.Cont
 			}
 		}
 	}
-	drain := func() {
-		if t.o.Registry != nil {
-			t.o.Registry.CloseDB(id)
-		}
-	}
 	var txid uint64
-	err = t.o.Manager.ExclusiveDraining(ctx, id, drain, func() error {
+	err = t.o.Manager.ExclusiveDraining(ctx, id, t.drain(id), func() error {
 		// Read again: the row may have changed while the database closed.
 		d, err := t.o.Store.GetDatabaseIncludingDeleted(ctx, id)
 		if err != nil {
@@ -139,12 +137,16 @@ func (t *Tierer) releaseClosed(ctx context.Context, d meta.Database, flush func(
 		// A fence an earlier read set stays.
 		return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, err)
 	}
+	how, err := t.ownedElsewhere(ctx, o, found, d)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrOwnerUnavailable, err)
+	}
 	switch {
-	case t.ownedElsewhere(o, found, d):
-		return 0, t.tombstone(ctx, d, true, ErrOwnedElsewhere)
+	case how != notElsewhere:
+		return 0, t.tombstone(ctx, d, how, ErrOwnedElsewhere)
 	case found && o.State == backup.OwnerReleased:
 		// Never return to writing: another node may adopt it any time.
-		return 0, t.tombstone(ctx, d, false, ErrOwnerReleased)
+		return 0, t.tombstone(ctx, d, notElsewhere, ErrOwnerReleased)
 	}
 	// An earlier read may have fenced it; this one, under Exclusive, gives
 	// the row (active or offloaded, never released) to this node.
@@ -152,22 +154,11 @@ func (t *Tierer) releaseClosed(ctx context.Context, d meta.Database, flush func(
 	var p *meta.OffloadPoint
 	switch d.State {
 	case meta.StateActive:
-		path := filepath.Join(dbmanager.DBDir(t.o.DataDir, id), "data.db")
-		if !hasFile(path) {
-			return 0, fmt.Errorf("%w: %s has no local file", ErrBackupFailed, id)
-		}
-		txid, sum, err := t.o.Backups.SnapshotClosed(ctx, id)
+		sp, err := t.snapshotClosed(ctx, id)
 		if err != nil {
 			return 0, fmt.Errorf("%w: %w", ErrBackupFailed, err)
 		}
-		local, err := backup.FileChecksum(path)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %w", ErrBackupFailed, err)
-		}
-		if local != sum {
-			return 0, fmt.Errorf("%w: snapshot of %s has checksum %d, local file %d", ErrBackupFailed, id, sum, local)
-		}
-		p = &meta.OffloadPoint{TXID: txid, Checksum: sum}
+		p = &sp
 	case meta.StateOffloaded:
 		// The bucket holds the snapshot at the offload point.
 		p = d.Offload
@@ -190,16 +181,14 @@ func (t *Tierer) releaseClosed(ctx context.Context, d meta.Database, flush func(
 	// can still land later, and the record would then say released while
 	// this node writes. A failure leaves the row released and fenced; a
 	// retry finishes the release.
-	settled, err := t.settleOwner(wctx, d)
+	taken, err := t.settleReleased(wctx, d)
 	switch {
-	case settled:
-	case errors.Is(err, ErrOwnedElsewhere):
-		if merr := t.o.Store.MarkTombstone(wctx, id, true); merr != nil {
-			slog.Error("tier: record a released row as owned by another node", "db", id, "error", merr)
+	case taken:
+		if err != nil {
+			slog.Error("tier: record a released row as owned by another node", "db", id, "error", err)
 		}
-		t.removeFiles(id)
-		return 0, err
-	default:
+		return 0, ErrOwnedElsewhere
+	case err != nil:
 		slog.Error("tier: release of the row recorded, ownership record not written; a retry finishes it", "db", id, "error", err)
 		return 0, err
 	}
@@ -216,24 +205,38 @@ func (t *Tierer) releaseClosed(ctx context.Context, d meta.Database, flush func(
 func (t *Tierer) finishRelease(ctx context.Context, d meta.Database) (uint64, error) {
 	t.o.Backups.Fence(d.ID)
 	if d.OwnedElsewhere {
-		t.removeFiles(d.ID)
+		if !d.OwnerAbsent {
+			t.removeFiles(d.ID)
+		}
 		return 0, ErrOwnedElsewhere
 	}
 	wctx := context.WithoutCancel(ctx)
-	settled, err := t.settleOwner(wctx, d)
+	taken, err := t.settleReleased(wctx, d)
 	switch {
-	case settled:
-	case errors.Is(err, ErrOwnedElsewhere):
-		if merr := t.o.Store.MarkTombstone(wctx, d.ID, true); merr != nil {
-			return 0, fmt.Errorf("mark owned elsewhere: %w", merr)
-		}
-		t.removeFiles(d.ID)
-		return 0, err
-	default:
+	case taken && err != nil:
+		return 0, fmt.Errorf("mark owned elsewhere: %w", err)
+	case taken:
+		return 0, ErrOwnedElsewhere
+	case err != nil:
 		return 0, err
 	}
 	t.removeFiles(d.ID)
 	return pointTXID(d.Offload), nil
+}
+
+// settleReleased runs settleOwner for the released row d. When the record
+// takes d from this node, it records the row as owned elsewhere and returns
+// taken true, with err the error of that recording. Otherwise err is
+// settleOwner's error, nil when the record says released.
+func (t *Tierer) settleReleased(ctx context.Context, d meta.Database) (taken bool, err error) {
+	settled, err := t.settleOwner(ctx, d)
+	switch {
+	case settled:
+		return false, nil
+	case errors.Is(err, ErrOwnedElsewhere):
+		return true, t.markReleasedElsewhere(ctx, d.ID, err)
+	}
+	return false, err
 }
 
 // settleOwner makes the ownership record of d say released by this node.
@@ -245,14 +248,20 @@ func (t *Tierer) settleOwner(ctx context.Context, d meta.Database) (settled bool
 	var werr error
 	for attempt := 0; attempt < ownerAttempts; attempt++ {
 		o, version, found, err := t.readOwner(ctx, d.ID)
+		var how elsewhere
+		if err == nil {
+			how, err = t.ownedElsewhere(ctx, o, found, d)
+		}
 		switch {
 		case err != nil:
 			if werr != nil {
 				err = fmt.Errorf("%w (after write error: %v)", err, werr)
 			}
 			return false, fmt.Errorf("%w: %w", ErrReleaseNotRecorded, err)
-		case t.ownedElsewhere(o, found, d):
+		case how == elsewhereForeign:
 			return false, ErrOwnedElsewhere
+		case how == elsewhereGone:
+			return false, errRecordGone
 		case found && o.State == backup.OwnerReleased:
 			return true, nil
 		}
@@ -294,35 +303,107 @@ func (t *Tierer) readOwnerWithin(ctx context.Context, id string, timeout time.Du
 	return o, version, err == nil, err
 }
 
+// elsewhere is how a record takes a database from this node.
+type elsewhere int
+
+const (
+	notElsewhere elsewhere = iota
+	// elsewhereForeign: the record names another node or a later
+	// generation.
+	elsewhereForeign
+	// elsewhereGone: the record and the manifest are gone, as a purge
+	// leaves them, although the database was created with a record.
+	elsewhereGone
+)
+
+// errAbsenceUnconfirmed means the ownership record of a database created
+// with one is absent, but nothing confirms that it is gone: the node marker
+// was not read in this process, or the manifest is still there.
+var errAbsenceUnconfirmed = errors.New("tier: ownership record is absent but its absence is not confirmed")
+
+// errRecordGone is ErrOwnedElsewhere for a record that is gone; see
+// elsewhereGone.
+var errRecordGone = fmt.Errorf("%w (ownership record gone)", ErrOwnedElsewhere)
+
 // ownedElsewhere reports whether the record o (found or not) takes d from
-// this node: it names another node or a later generation, or it is gone
-// although d was created with one (generation 1 or later), which means the
-// node that owned the database purged it. Databases from before ownership
-// records (generation 0) never had one, so their missing record is created.
-func (t *Tierer) ownedElsewhere(o backup.Owner, found bool, d meta.Database) bool {
-	if !found {
-		return d.OwnerGeneration > 0
+// this node. A record that names another node or a later generation does.
+// A missing record of a database from before ownership records
+// (generation 0) does not: it is created. A missing record of a database
+// created with one (generation 1 or later) means the node that owned it
+// purged it only when all of these hold: the read found the object absent
+// (not a bucket error), the node marker was read in this process, and the
+// database's manifest is gone too, as a purge leaves it. Otherwise it
+// returns an error wrapping errAbsenceUnconfirmed, and the caller treats
+// ownership as unchecked.
+func (t *Tierer) ownedElsewhere(ctx context.Context, o backup.Owner, found bool, d meta.Database) (elsewhere, error) {
+	if found {
+		if o.Node != t.o.NodeID || o.Generation > d.OwnerGeneration {
+			return elsewhereForeign, nil
+		}
+		return notElsewhere, nil
 	}
-	return o.Node != t.o.NodeID || o.Generation > d.OwnerGeneration
+	if d.OwnerGeneration == 0 {
+		return notElsewhere, nil
+	}
+	if !t.o.Backups.NodeMarkerVerified() {
+		return notElsewhere, fmt.Errorf("%w: the node marker was not read in this process", errAbsenceUnconfirmed)
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownerTimeout)
+	defer cancel()
+	_, err := backup.ReadManifest(ctx, t.o.Backups.Store(), d.ID)
+	switch {
+	case errors.Is(err, backup.ErrNotExist):
+		return elsewhereGone, nil
+	case err != nil:
+		return notElsewhere, fmt.Errorf("%w: read manifest: %w", errAbsenceUnconfirmed, err)
+	}
+	return notElsewhere, fmt.Errorf("%w: the manifest is still in the bucket", errAbsenceUnconfirmed)
 }
 
 // tombstone turns d into a released row without writing to the bucket,
-// fences its id, removes its local files and returns ret. ownedElsewhere is
-// recorded in the row, so later releases never write the record.
-func (t *Tierer) tombstone(ctx context.Context, d meta.Database, ownedElsewhere bool, ret error) error {
+// fences its id and returns ret. how records why: a record that says
+// released by this node (notElsewhere), names another node
+// (elsewhereForeign) or is gone (elsewhereGone). The last two mark the row
+// owned elsewhere, so later releases never write the record. The local
+// files are removed, except for a gone record: an absence can still be
+// wrong (a bucket that lost objects, an operator's mistake), and the files
+// may hold writes no backup has, so they stay on disk for an operator.
+func (t *Tierer) tombstone(ctx context.Context, d meta.Database, how elsewhere, ret error) error {
 	t.o.Backups.Fence(d.ID)
 	// Under the id lock, so a fence decision of the ownership check cannot
 	// interleave (see liftFence).
 	wctx := context.WithoutCancel(ctx)
 	if err := t.o.Backups.Locked(wctx, d.ID, func() error {
 		t.o.Backups.Fence(d.ID)
-		return t.o.Store.MarkTombstone(wctx, d.ID, ownedElsewhere)
+		return t.o.Store.MarkTombstone(wctx, d.ID, how != notElsewhere, how == elsewhereGone)
 	}); err != nil {
 		return fmt.Errorf("mark released: %w", err)
+	}
+	if how == elsewhereGone {
+		slog.Warn("tier: ownership record and manifest are gone; kept as a released tombstone, local files kept for an operator",
+			"db", d.ID, "dir", dbmanager.DBDir(t.o.DataDir, d.ID))
+		return ret
 	}
 	slog.Warn("tier: database is not this node's; kept as a released tombstone", "db", d.ID, "reason", ret)
 	t.removeFiles(d.ID)
 	return ret
+}
+
+// markReleasedElsewhere records the released row id as owned elsewhere
+// after settleOwner returned err (wrapping ErrOwnedElsewhere), and removes
+// its local files unless the record was gone.
+func (t *Tierer) markReleasedElsewhere(ctx context.Context, id string, err error) error {
+	how := elsewhereForeign
+	if errors.Is(err, errRecordGone) {
+		how = elsewhereGone
+	}
+	if merr := t.o.Store.MarkTombstone(ctx, id, true, how == elsewhereGone); merr != nil {
+		return merr
+	}
+	if how == elsewhereForeign {
+		t.removeFiles(id)
+	}
+	return nil
 }
 
 // removeFiles deletes the local files of a released database. A failure is
@@ -332,7 +413,7 @@ func (t *Tierer) removeFiles(id string) {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	if err := removeDir(dir); err != nil {
+	if err := backup.RemoveDir(dir); err != nil {
 		slog.Error("tier: local files of a released database not removed; the next start removes them", "db", id, "error", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	azblobblob "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -32,7 +34,9 @@ import (
 	"gocloud.dev/gcerrors"
 )
 
-// ErrNotExist is returned by Get and GetRange for a missing key.
+// ErrNotExist is returned by Get and GetRange for a missing key. It means
+// only that the bucket answered that the object is absent: a missing,
+// forbidden or moved bucket is a plain error (see objectMissing).
 var ErrNotExist = errors.New("backup: object does not exist")
 
 // ErrExists is returned by PutIfNotExist when the key is already stored.
@@ -110,11 +114,11 @@ type bucketStore struct {
 }
 
 func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
-	return s.put(ctx, key, r, nil, mapErr)
+	return s.put(ctx, key, r, nil, s.mapErr)
 }
 
 func (s *bucketStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
-	return s.put(ctx, key, r, &blob.WriterOptions{IfNotExist: true}, mapErr)
+	return s.put(ctx, key, r, &blob.WriterOptions{IfNotExist: true}, s.mapErr)
 }
 
 func (s *bucketStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
@@ -127,7 +131,7 @@ func (s *bucketStore) PutIfVersion(ctx context.Context, key string, r io.Reader,
 	opts := &blob.WriterOptions{BeforeWrite: func(as func(any) bool) error {
 		return applyVersionCondition(as, version)
 	}}
-	return s.put(ctx, key, r, opts, mapCondErr)
+	return s.put(ctx, key, r, opts, s.mapCondErr)
 }
 
 func (s *bucketStore) put(ctx context.Context, key string, r io.Reader, opts *blob.WriterOptions, mapE func(error) error) error {
@@ -160,7 +164,7 @@ func (s *bucketStore) put(ctx context.Context, key string, r io.Reader, opts *bl
 
 func (s *bucketStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	r, err := s.b.NewReader(ctx, key, nil)
-	return r, mapErr(err)
+	return r, s.mapErr(err)
 }
 
 func (s *bucketStore) GetVersioned(ctx context.Context, key string) (io.ReadCloser, string, error) {
@@ -173,7 +177,7 @@ func (s *bucketStore) GetVersioned(ctx context.Context, key string) (io.ReadClos
 	}
 	r, err := s.b.NewReader(ctx, key, nil)
 	if err != nil {
-		return nil, "", mapErr(err)
+		return nil, "", s.mapErr(err)
 	}
 	// The version comes from the response that carries the bytes, so it
 	// cannot belong to a later write.
@@ -282,7 +286,7 @@ func (s *bucketStore) putIfVersionFile(ctx context.Context, key string, r io.Rea
 	if md5Hex(cur) != version {
 		return fmt.Errorf("%w: %s", ErrConflict, key)
 	}
-	return s.put(ctx, key, r, nil, mapErr)
+	return s.put(ctx, key, r, nil, s.mapErr)
 }
 
 // readFile reads key from a file:// bucket and returns its file path too.
@@ -296,7 +300,7 @@ func (s *bucketStore) readFile(ctx context.Context, key string) ([]byte, string,
 		return nil
 	}})
 	if err != nil {
-		return nil, "", mapErr(err)
+		return nil, "", s.mapErr(err)
 	}
 	defer r.Close()
 	b, err := io.ReadAll(r)
@@ -365,7 +369,7 @@ func md5Hex(b []byte) string {
 
 func (s *bucketStore) GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
 	r, err := s.b.NewRangeReader(ctx, key, off, n, nil)
-	return r, mapErr(err)
+	return r, s.mapErr(err)
 }
 
 func (s *bucketStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
@@ -405,7 +409,7 @@ func (s *bucketStore) ListDirs(ctx context.Context, prefix string) ([]string, er
 }
 
 func (s *bucketStore) Delete(ctx context.Context, key string) error {
-	return mapErr(s.b.Delete(ctx, key))
+	return s.mapErr(s.b.Delete(ctx, key))
 }
 
 func (s *bucketStore) DeletePrefix(ctx context.Context, prefix string) error {
@@ -414,7 +418,7 @@ func (s *bucketStore) DeletePrefix(ctx context.Context, prefix string) error {
 		return err
 	}
 	for _, o := range objs {
-		if err := s.b.Delete(ctx, o.Key); err != nil && gcerrors.Code(err) != gcerrors.NotFound {
+		if err := s.mapErr(s.b.Delete(ctx, o.Key)); err != nil && !errors.Is(err, ErrNotExist) {
 			return err
 		}
 	}
@@ -423,13 +427,18 @@ func (s *bucketStore) DeletePrefix(ctx context.Context, prefix string) error {
 
 func (s *bucketStore) Close() error { return s.b.Close() }
 
-func mapErr(err error) error {
+// mapErr maps a bucket error: an absent object to ErrNotExist, a failed
+// create-only write to ErrExists.
+func (s *bucketStore) mapErr(err error) error {
 	if err == nil {
 		return nil
 	}
 	switch gcerrors.Code(err) {
 	case gcerrors.NotFound:
-		return fmt.Errorf("%w: %w", ErrNotExist, err)
+		if s.objectMissing(err) {
+			return fmt.Errorf("%w: %w", ErrNotExist, err)
+		}
+		return bucketErr(err)
 	case gcerrors.FailedPrecondition:
 		return fmt.Errorf("%w: %w", ErrExists, err)
 	}
@@ -439,17 +448,84 @@ func mapErr(err error) error {
 // mapCondErr maps the errors of a PutIfVersion: a failed precondition (HTTP
 // 412, Azure ConditionNotMet), a deleted object, or a concurrent conditional
 // write on S3 mean the object is no longer at the version.
-func mapCondErr(err error) error {
+func (s *bucketStore) mapCondErr(err error) error {
 	if err == nil {
 		return nil
 	}
 	switch gcerrors.Code(err) {
-	case gcerrors.FailedPrecondition, gcerrors.NotFound:
+	case gcerrors.FailedPrecondition:
 		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case gcerrors.NotFound:
+		if s.objectMissing(err) {
+			return fmt.Errorf("%w: %w", ErrConflict, err)
+		}
+		return bucketErr(err)
 	}
 	var ae smithy.APIError
 	if errors.As(err, &ae) && ae.ErrorCode() == "ConditionalRequestConflict" {
 		return fmt.Errorf("%w: %w", ErrConflict, err)
 	}
 	return err
+}
+
+// objectMissing reports whether err, which the driver coded NotFound, says
+// that the object is absent. The drivers also code NotFound a missing
+// bucket, a GCS 403, an S3 301 (bucket in another region), a missing Azure
+// container and an unknown Azure account; those must not read as "no
+// object", since an absent ownership record can take a database from this
+// node. Only the object-level shapes count: GCS ErrObjectNotExist (not
+// ErrBucketNotExist), S3 NoSuchKey, Azure BlobNotFound. A file:// bucket
+// reports only missing files.
+//
+// A GCS XML read of an object in a missing bucket also returns
+// ErrObjectNotExist; the node marker (nodes/<node-id>/node.json) covers
+// that case.
+func (s *bucketStore) objectMissing(err error) bool {
+	if s.file {
+		return true
+	}
+	return objectMissing(err)
+}
+
+func objectMissing(err error) bool {
+	if errors.Is(err, storage.ErrBucketNotExist) {
+		return false
+	}
+	if errors.Is(err, storage.ErrObjectNotExist) {
+		return true
+	}
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		return ae.ErrorCode() == "NoSuchKey"
+	}
+	var re *azcore.ResponseError
+	if errors.As(err, &re) {
+		return re.ErrorCode == string(bloberror.BlobNotFound)
+	}
+	return false
+}
+
+// bucketErr wraps a NotFound-coded error that is not an absent object.
+func bucketErr(err error) error {
+	return fmt.Errorf("backup: bucket not reachable (missing, forbidden, in another region, or wrong credentials): %w", err)
+}
+
+// getJSON reads the object at key, decodes it as JSON into a T and returns
+// it with the object's version. what names the object in errors.
+func getJSON[T any](ctx context.Context, st Store, key, what string) (T, string, error) {
+	var v T
+	rc, version, err := st.GetVersioned(ctx, key)
+	if err != nil {
+		return v, "", err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		return v, "", fmt.Errorf("read %s: %w", what, err)
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		var zero T
+		return zero, "", fmt.Errorf("decode %s: %w", what, err)
+	}
+	return v, version, nil
 }

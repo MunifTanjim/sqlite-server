@@ -557,7 +557,8 @@ func TestCreateDatabaseRemovesOwnerOnFailure(t *testing.T) {
 	}
 }
 
-// A create whose ownership record cannot be written fails and leaves no row.
+// A create whose ownership record cannot be written fails with a retryable
+// 503 and leaves no row.
 func TestCreateDatabaseOwnerWriteFails(t *testing.T) {
 	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
 	if err != nil {
@@ -569,7 +570,14 @@ func TestCreateDatabaseOwnerWriteFails(t *testing.T) {
 	f := newFixWith(t, func(d *Deps) {
 		d.Backups = backup.NewService(svcOpts(t, failingPutStore{st, &fail, "/owner.json"}, d.Store))
 	})
-	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 500)
+	rec := f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`)
+	want(t, rec, 503)
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("no Retry-After")
+	}
+	if m := decode(t, rec); m["error"] != "could not create the ownership record; retry" {
+		t.Fatalf("body %v", m)
+	}
 	if _, err := f.store.GetDatabaseIncludingDeleted(context.Background(), "abc"); !errors.Is(err, meta.ErrNotFound) {
 		t.Fatalf("row after failed owner write: %v, want none", err)
 	}
@@ -845,6 +853,10 @@ func TestRecoverKeepsDeleteMadeAfterMetaUpload(t *testing.T) {
 	if err := st.Put(ctx, backup.MetaKey("node-a"), bytes.NewReader(b)); err != nil {
 		t.Fatal(err)
 	}
+	// The node marker its first start wrote.
+	if err := st.Put(ctx, backup.NodeMarkerKey("node-a"), strings.NewReader(`{"node":"node-a"}`)); err != nil {
+		t.Fatal(err)
+	}
 
 	now = now.Add(time.Minute)
 	want(t, f.do("DELETE", "/v1/databases/a1", ""), 204)
@@ -925,9 +937,9 @@ func (s stalledStore) List(ctx context.Context, prefix string) ([]backup.ObjectI
 }
 
 func TestRestoreTimesOutOnStalledStorage(t *testing.T) {
-	old := restoreTimeout
-	restoreTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { restoreTimeout = old })
+	old := opTimeout
+	opTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { opTimeout = old })
 	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1710,6 +1722,22 @@ func TestReleaseBusyEndpoint(t *testing.T) {
 	if decode(t, rec)["error"] != "database is busy" || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("body %s, headers %v", rec.Body, rec.Header())
 	}
+}
+
+// Delete of a released database answers 421 and leaves its tombstone as it
+// is, so a retried release still answers.
+func TestDeleteReleasedDatabase(t *testing.T) {
+	f, mgr := offloadFix(t)
+	ctx := context.Background()
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	f.write(mgr, "abc", "CREATE TABLE t (v)")
+	want(t, f.do("POST", "/v1/databases/abc/release", ""), 200)
+	wantNotOnNode(t, f.do("DELETE", "/v1/databases/abc", ""))
+	d, err := f.store.GetDatabaseIncludingDeleted(ctx, "abc")
+	if err != nil || d.DeletedAt != nil || d.State != meta.StateReleased {
+		t.Fatalf("row %+v, %v", d, err)
+	}
+	want(t, f.do("POST", "/v1/databases/abc/release", ""), 200)
 }
 
 // A release that lands between a token call's released check and its

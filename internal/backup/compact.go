@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/superfly/ltx"
-	"gocloud.dev/gcerrors"
 )
 
 // ltxFile is a stored LTX file.
@@ -208,7 +207,7 @@ func applyRetention(ctx context.Context, s Store, id string, now time.Time, rete
 		if f.max > best.max || f.key == best.key {
 			continue
 		}
-		if err := s.Delete(ctx, f.key); err != nil && !errors.Is(err, ErrNotExist) && gcerrors.Code(err) != gcerrors.NotFound {
+		if err := s.Delete(ctx, f.key); err != nil && !errors.Is(err, ErrNotExist) {
 			errs = append(errs, fmt.Errorf("delete %s: %w", f.key, err))
 		}
 	}

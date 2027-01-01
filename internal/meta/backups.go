@@ -169,21 +169,8 @@ func (s *Store) ManifestPending(ctx context.Context, id string) (pending bool, g
 // order. Released databases are left out: their manifest belongs to the node
 // that owns them, so their flag stays set and is never written.
 func (s *Store) ListManifestPending(ctx context.Context) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT b.database_id FROM backups b LEFT JOIN databases d ON d.id = b.database_id
+	return queryStrings(ctx, s.r, `SELECT b.database_id FROM backups b LEFT JOIN databases d ON d.id = b.database_id
 		WHERE b.manifest_pending = 1 AND COALESCE(d.state, '') != 'released' ORDER BY b.database_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 // FlushBackupStates returns once every backup-state save and delete queued

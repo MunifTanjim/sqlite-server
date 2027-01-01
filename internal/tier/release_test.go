@@ -33,7 +33,16 @@ const testNode = "node-a"
 
 func releaseFixture(t *testing.T) *fixture {
 	t.Helper()
-	return newFixture(t, func(o *Options) { o.NodeID = testNode })
+	f := newFixture(t, func(o *Options) { o.NodeID = testNode })
+	if err := os.MkdirAll(f.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// As at server start: the marker is created, so an absent ownership
+	// record can be confirmed gone.
+	if err := f.backups.StartNodeMarker(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 // owned creates id with n rows, owned by this node at generation 1.
@@ -485,7 +494,7 @@ func TestReleaseOwnerAlreadyReleased(t *testing.T) {
 // bucket returns every object in the bucket by key.
 func (f *fixture) bucket() map[string]string {
 	f.t.Helper()
-	objs, err := f.store.List(f.ctx, "")
+	objs, err := f.store.Store.List(f.ctx, "")
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -566,19 +575,44 @@ func TestReleaseOwnedElsewhereLeavesBucketUnchanged(t *testing.T) {
 	}
 }
 
-// A database created with an ownership record whose record is gone was
-// purged by the node that owned it: release must not create one.
+// A database created with an ownership record whose record and manifest
+// are gone was purged by the node that owned it: release must not create a
+// record, and keeps the local files.
 func TestReleaseMissingOwnerOfOwnedDatabase(t *testing.T) {
 	f := releaseFixture(t)
 	f.owned("a", 1)
-	if err := f.store.Store.Delete(f.ctx, backup.OwnerKey("a")); err != nil {
-		t.Fatal(err)
-	}
+	f.purgeShaped("a")
 	if _, err := f.tier.Release(f.ctx, "a", nil); !errors.Is(err, ErrOwnedElsewhere) {
 		t.Fatalf("got %v, want ErrOwnedElsewhere", err)
 	}
 	if _, _, err := backup.ReadOwner(f.ctx, f.store, "a"); !errors.Is(err, backup.ErrNotExist) {
 		t.Fatalf("owner record created: %v", err)
+	}
+	f.wantGoneTombstone("a")
+	// Later releases answer the same and keep the files.
+	if _, err := f.tier.Release(f.ctx, "a", nil); !errors.Is(err, ErrOwnedElsewhere) {
+		t.Fatalf("second release: %v", err)
+	}
+	f.wantGoneTombstone("a")
+}
+
+// A missing record with the manifest still there: release changes nothing.
+func TestReleaseMissingOwnerWithManifest(t *testing.T) {
+	f := releaseFixture(t)
+	f.owned("a", 1)
+	f.putManifest("a")
+	if err := f.store.Store.Delete(f.ctx, backup.OwnerKey("a")); err != nil {
+		t.Fatal(err)
+	}
+	before := f.row("a")
+	if _, err := f.tier.Release(f.ctx, "a", nil); !errors.Is(err, ErrOwnerUnavailable) {
+		t.Fatalf("got %v, want ErrOwnerUnavailable", err)
+	}
+	if d := f.row("a"); d.State != before.State || d.OwnedElsewhere || d.OwnerAbsent {
+		t.Fatalf("row %+v", d)
+	}
+	if !f.hasDir("a") {
+		t.Fatal("local files removed")
 	}
 }
 

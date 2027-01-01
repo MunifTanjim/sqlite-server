@@ -293,7 +293,7 @@ func TestColdStartWithoutOffloadPoint(t *testing.T) {
 	if err := f.meta.SetState(f.ctx, "a", meta.StateOffloaded); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeDir(f.dir("a")); err != nil {
+	if err := backup.RemoveDir(f.dir("a")); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.tier.Ensure(f.ctx, "a"); err != nil {

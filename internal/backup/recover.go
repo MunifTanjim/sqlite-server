@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -57,9 +56,13 @@ const recoverReadConcurrency = 16
 // old node is confirmed terminated. Every database of the node is marked
 // offloaded, without an offload point, since the old node may have shipped
 // writes after its last meta backup; the first request restores it. Rows
-// whose record names another node, says released, or is gone (for a
-// database created with one), become released tombstones. Recover only
-// reads the bucket. It holds the data directory lock throughout. On failure
+// whose record names another node or says released become released
+// tombstones, and so do rows of databases created with a record whose
+// record and manifest are both gone (purged by their owner). Recover only
+// reads the bucket. It fails, leaving nothing behind, when the bucket has no
+// marker for the node (see NodeMarker) but the rebuilt meta database holds
+// databases created with ownership records: the bucket is not the node's,
+// or the credentials cannot see it. It holds the data directory lock throughout. On failure
 // it removes the meta database it created, so Recover can run again.
 func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err error) {
 	if o.Now == nil {
@@ -86,6 +89,14 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return rep, err
 	}
+	// The old node's marker is kept as it is: the server rewrites its
+	// instance on its first start. Without it the server would refuse to
+	// start on what Recover builds (see Service.StartNodeMarker).
+	_, _, merr := ReadNodeMarker(ctx, o.Store, o.NodeID)
+	if merr != nil && !errors.Is(merr, ErrNotExist) {
+		return rep, fmt.Errorf("recover: read node marker: %w", merr)
+	}
+	noMarker := merr != nil
 	if err := downloadMeta(ctx, o.Store, o.NodeID, metaPath); err != nil {
 		return rep, err
 	}
@@ -112,6 +123,15 @@ func Recover(ctx context.Context, o RecoverOptions) (rep RecoverReport, err erro
 	for _, it := range items {
 		if err := r.apply(ctx, it); err != nil {
 			return rep, fmt.Errorf("recover: %s: %w", it.id, err)
+		}
+	}
+	if noMarker {
+		owned, err := ms.HasOwnedDatabases(ctx)
+		if err != nil {
+			return rep, err
+		}
+		if owned {
+			return rep, fmt.Errorf("recover: node %s: %w", o.NodeID, ErrNoNodeMarker)
 		}
 	}
 	for _, l := range [][]string{rep.Offloaded, rep.Released, rep.Added, rep.Skipped} {
@@ -186,6 +206,8 @@ func (it *recoverItem) read(ctx context.Context, st Store, node string) error {
 		it.owner, it.found = o, true
 	}
 	switch {
+	case it.recordGone():
+		// Read to tell a purge (manifest gone too) from a lost record.
 	case !it.ownedHere(node):
 		return nil
 	case it.row != nil && it.row.State == meta.StateReleased:
@@ -206,6 +228,13 @@ func (it *recoverItem) read(ctx context.Context, st Store, node string) error {
 	}
 	it.manifest = &m
 	return nil
+}
+
+// recordGone reports whether it has no ownership record although its row,
+// live and not being purged, was created with one.
+func (it *recoverItem) recordGone() bool {
+	return !it.found && it.row != nil && it.row.PurgedAt == nil && it.row.PurgeStartedAt == nil &&
+		it.row.State != meta.StateReleased && it.row.OwnerGeneration > 0
 }
 
 // ownedHere reports whether it is node's: its ownership record names node
@@ -268,17 +297,24 @@ func (r *recoverer) apply(ctx context.Context, it *recoverItem) error {
 		if err := r.ms.SetOwnerGeneration(ctx, it.id, it.owner.Generation); err != nil {
 			return err
 		}
-		return r.tombstone(ctx, it.id, false)
+		return r.tombstone(ctx, it.id, false, false)
 	case it.found:
-		return r.tombstone(ctx, it.id, true)
+		return r.tombstone(ctx, it.id, true, false)
 	case it.row.PurgeStartedAt != nil:
 		// The purge deleted the record; the server resumes it.
 		r.rep.Skipped = append(r.rep.Skipped, it.id)
 		return nil
+	case it.row.OwnerGeneration > 0 && it.manifest == nil:
+		// Created with a record that is gone, and its manifest is gone
+		// too: the node that owned it purged it. The row never writes
+		// that record again.
+		return r.tombstone(ctx, it.id, true, true)
 	case it.row.OwnerGeneration > 0:
-		// Created with a record that is gone: the node that owned it
-		// purged it. The row never writes that record again.
-		return r.tombstone(ctx, it.id, true)
+		// The record is gone but the manifest is not: nothing confirms a
+		// purge. Recovered as the node's; the server's ownership check
+		// keeps it fenced, and its cold start refused, while the record
+		// stays absent.
+		slog.Warn("recover: database has a manifest but no ownership record; recovered as this node's, its cold start waits for the record", "db", it.id)
 	}
 	// The node's database, in the meta backup.
 	if it.row.PurgeStartedAt != nil {
@@ -318,7 +354,7 @@ func (r *recoverer) reconcile(ctx context.Context, it *recoverItem) error {
 	if ok {
 		r.rep.Reconciled++
 	}
-	if err := r.ms.MergeTokens(ctx, it.id, manifestTokens(*m)); err != nil {
+	if err := r.ms.MergeTokens(ctx, it.id, ManifestTokens(*m)); err != nil {
 		return fmt.Errorf("merge manifest tokens: %w", err)
 	}
 	return nil
@@ -342,7 +378,7 @@ func (r *recoverer) add(ctx context.Context, it *recoverItem) error {
 		// previous owner is not known here.
 		slog.Warn("recover: database added without usage rows; its previous owner is unknown", "db", it.id)
 	}
-	if err := r.ms.Adopt(ctx, d, manifestTokens(*m), usage); err != nil {
+	if err := r.ms.Adopt(ctx, d, ManifestTokens(*m), usage); err != nil {
 		return fmt.Errorf("add database: %w", err)
 	}
 	r.rep.Added = append(r.rep.Added, it.id)
@@ -357,8 +393,8 @@ func (r *recoverer) offloaded(ctx context.Context, id string) error {
 	return nil
 }
 
-func (r *recoverer) tombstone(ctx context.Context, id string, ownedElsewhere bool) error {
-	if err := r.ms.MarkTombstone(ctx, id, ownedElsewhere); err != nil {
+func (r *recoverer) tombstone(ctx context.Context, id string, ownedElsewhere, ownerAbsent bool) error {
+	if err := r.ms.MarkTombstone(ctx, id, ownedElsewhere, ownerAbsent); err != nil {
 		return err
 	}
 	r.rep.Released = append(r.rep.Released, id)
@@ -380,7 +416,8 @@ func manifestDatabase(m Manifest) meta.Database {
 	return d
 }
 
-func manifestTokens(m Manifest) []meta.Token {
+// ManifestTokens returns the token rows m carries.
+func ManifestTokens(m Manifest) []meta.Token {
 	toks := make([]meta.Token, 0, len(m.Tokens))
 	for _, t := range m.Tokens {
 		toks = append(toks, meta.Token{JTI: t.JTI, DatabaseID: m.ID, Access: t.Access, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, RevokedAt: t.RevokedAt})
@@ -399,24 +436,8 @@ func downloadMeta(ctx context.Context, st Store, nodeID, path string) error {
 		return fmt.Errorf("recover: get meta database: %w", err)
 	}
 	defer rc.Close()
-	tmp := path + ".download"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp)
-	_, err = io.Copy(f, rc)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	if err := writeFileAtomic(path, path+".download", rc); err != nil {
 		return fmt.Errorf("recover: download meta database: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
+	return nil
 }

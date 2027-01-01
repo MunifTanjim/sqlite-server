@@ -118,15 +118,9 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 	})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
-}
+func writeJSON(w http.ResponseWriter, status int, v any) { httperr.JSON(w, status, v) }
 
-func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
-}
+func writeErr(w http.ResponseWriter, status int, msg string) { httperr.Write(w, status, msg) }
 
 // afterReleasedCheck and beforeTokenManifest, when set, are called by token
 // create and revoke right after they found the database not released, and
@@ -388,7 +382,9 @@ func (h *handler) createOwner(w http.ResponseWriter, r *http.Request, id string)
 		return true
 	}
 	if !errors.Is(err, backup.ErrExists) {
-		internalErr(w, r, fmt.Errorf("create owner of %s: %w", id, err))
+		// Nothing was created; the bucket is likely unreachable.
+		slog.Warn("admin: create the ownership record of a new database", "db", id, "err", err)
+		httperr.Unavailable(w, 5, "could not create the ownership record; retry")
 		return false
 	}
 	// A local row means a duplicate on this node, reported as before.
@@ -445,12 +441,10 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.d.Now()
-	del := func() error {
-		if d, err := h.d.Store.GetDatabase(r.Context(), id); err == nil && d.State == meta.StateReleased {
-			return errNotOnNode
-		}
-		return h.d.Store.DeleteDatabase(r.Context(), id, now)
-	}
+	// DeleteDatabase refuses a released row in the same statement, so a
+	// release that lands first is never followed by a delete of its
+	// tombstone.
+	del := func() error { return h.d.Store.DeleteDatabase(r.Context(), id, now) }
 	var err error
 	if h.d.Tier != nil {
 		// Refused while a cold start restores the database, and no cold
@@ -464,12 +458,11 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
-	case errors.Is(err, errNotOnNode):
+	case errors.Is(err, meta.ErrReleased):
 		writeNotOnNode(w)
 		return
 	case errors.Is(err, tier.ErrColdStartPending):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
+		httperr.Unavailable(w, 1, "database is being restored from backup")
 		return
 	default:
 		internalErr(w, r, err)
@@ -519,11 +512,9 @@ func (h *handler) undeleteDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, meta.ErrExists):
 		writeErr(w, http.StatusConflict, "database is not deleted")
 	case errors.Is(err, dbmanager.ErrUnavailable):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+		httperr.Unavailable(w, 1, "database is busy")
 	case errors.Is(err, dbmanager.ErrClosed):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+		httperr.Unavailable(w, 1, "server shutting down")
 	default:
 		internalErr(w, r, err)
 	}
@@ -897,32 +888,6 @@ func (h *handler) getBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// decodeRestoreBody reads the optional restore body. An empty body is valid.
-func decodeRestoreBody(w http.ResponseWriter, r *http.Request) (*string, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
-		return nil, false
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, true
-	}
-	var req struct {
-		Timestamp *string `json:"timestamp"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
-		return nil, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
-		return nil, false
-	}
-	return req.Timestamp, true
-}
-
 // offloaded reports whether database id, deleted or not, is offloaded. It
 // returns errNotOnNode for a released database.
 func (h *handler) offloaded(ctx context.Context, id string) (bool, error) {
@@ -937,9 +902,16 @@ func (h *handler) offloaded(ctx context.Context, id string) (bool, error) {
 	return d.State == meta.StateOffloaded, nil
 }
 
-// restoreTimeout bounds a restore, so stalled storage cannot keep the id
-// unavailable forever. A variable so tests can change it.
-var restoreTimeout = 10 * time.Minute
+// opTimeout bounds a restore, offload, release or adopt, so stalled storage
+// cannot keep the id unavailable forever. A variable so tests can change it.
+var opTimeout = 10 * time.Minute
+
+// detached returns the context of a restore, offload, release or adopt: it
+// does not end when the admin client disconnects, as these must not stop
+// halfway, and is bounded by opTimeout instead.
+func detached(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), opTimeout)
+}
 
 func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -950,10 +922,13 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "backups are disabled")
 		return
 	}
-	ts, ok := decodeRestoreBody(w, r)
-	if !ok {
+	var req struct {
+		Timestamp *string `json:"timestamp"`
+	}
+	if !decodeOptionalBody(w, r, &req) {
 		return
 	}
+	ts := req.Timestamp
 	var at *time.Time
 	if ts != nil {
 		t, err := time.Parse(time.RFC3339Nano, *ts)
@@ -975,8 +950,8 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	// Streams are closed only once the id is blocked, so none can open in
 	// between and hold the database open. Restore must not stop halfway when
 	// the admin client disconnects: it renames the file before saving the
-	// backup state. It is bounded by restoreTimeout instead.
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), restoreTimeout)
+	// backup state. It is bounded by opTimeout instead.
+	restoreCtx, cancel := detached(r)
 	defer cancel()
 	var res backup.RestoreResult
 	var wasOffloaded bool
@@ -1024,8 +999,7 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 		writeNotOnNode(w)
 	case errors.Is(err, tier.ErrOwnerUnchecked):
 		slog.Warn("admin: restore refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not read database ownership")
+		httperr.Unavailable(w, 5, "could not read database ownership")
 	case errors.Is(err, dbmanager.ErrUnavailable):
 		// Another restore, an offload, a purge or a cold start holds it.
 		writeErr(w, http.StatusConflict, "database is busy")
@@ -1034,7 +1008,7 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, backup.ErrNoBackupAtTime):
 		writeErr(w, http.StatusBadRequest, "no backup at or before the requested time")
 	case errors.Is(err, context.DeadlineExceeded) && restoreCtx.Err() != nil:
-		slog.Warn("admin: restore timed out", "db", id, "err", err, "timeout", restoreTimeout)
+		slog.Warn("admin: restore timed out", "db", id, "err", err, "timeout", opTimeout)
 		writeErr(w, http.StatusServiceUnavailable, "restore timed out")
 	case errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: restore interrupted", "db", id, "err", err)
@@ -1043,10 +1017,6 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, r, err)
 	}
 }
-
-// offloadTimeout bounds an offload, so stalled storage cannot keep the id
-// unavailable forever. A variable so tests can change it.
-var offloadTimeout = 10 * time.Minute
 
 func (h *handler) offloadDatabase(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -1058,8 +1028,8 @@ func (h *handler) offloadDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Like a restore, an offload does not stop when the admin client
-	// disconnects; it is bounded by offloadTimeout instead.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), offloadTimeout)
+	// disconnects; it is bounded by opTimeout instead.
+	ctx, cancel := detached(r)
 	defer cancel()
 	err := h.d.Tier.Offload(ctx, id)
 	switch {
@@ -1073,12 +1043,10 @@ func (h *handler) offloadDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "database is owned by another node")
 	case errors.Is(err, tier.ErrOwnerUnchecked):
 		slog.Warn("admin: offload refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not read database ownership")
+		httperr.Unavailable(w, 5, "could not read database ownership")
 	case errors.Is(err, backup.ErrNotClean):
 		slog.Warn("admin: offload refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "database backups are not caught up")
+		httperr.Unavailable(w, 5, "database backups are not caught up")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: offload interrupted", "db", id, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, "offload interrupted")
@@ -1086,10 +1054,6 @@ func (h *handler) offloadDatabase(w http.ResponseWriter, r *http.Request) {
 		internalErr(w, r, err)
 	}
 }
-
-// releaseTimeout bounds a release, so stalled storage cannot keep the id
-// unavailable forever. A variable so tests can change it.
-var releaseTimeout = 10 * time.Minute
 
 func (h *handler) releaseDatabase(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -1101,8 +1065,8 @@ func (h *handler) releaseDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Like an offload, a release does not stop when the admin client
-	// disconnects; it is bounded by releaseTimeout instead.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), releaseTimeout)
+	// disconnects; it is bounded by opTimeout instead.
+	ctx, cancel := detached(r)
 	defer cancel()
 	txid, err := h.d.Tier.Release(ctx, id, h.d.Meter.Flush)
 	switch {
@@ -1113,8 +1077,7 @@ func (h *handler) releaseDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 	case errors.Is(err, dbmanager.ErrUnavailable):
 		// An offload, a restore, a purge or a cold start holds it.
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+		httperr.Unavailable(w, 1, "database is busy")
 	case errors.Is(err, tier.ErrOwnedElsewhere):
 		writeErr(w, http.StatusConflict, "database is owned by another node")
 	case errors.Is(err, tier.ErrOwnerReleased):
@@ -1124,31 +1087,23 @@ func (h *handler) releaseDatabase(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "backups are not enabled")
 	case errors.Is(err, tier.ErrBackupFailed):
 		slog.Warn("admin: release refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not back up database")
+		httperr.Unavailable(w, 5, "could not back up database")
 	case errors.Is(err, tier.ErrOwnerUnavailable):
 		// Read before anything changed.
 		slog.Warn("admin: release refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not read database ownership")
+		httperr.Unavailable(w, 5, "could not read database ownership")
 	case errors.Is(err, tier.ErrReleaseNotRecorded):
 		// Released here; the database is unavailable on this node until a
 		// retry records the release in owner.json.
 		slog.Warn("admin: release not recorded", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not record release; retry")
+		httperr.Unavailable(w, 5, "could not record release; retry")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: release interrupted", "db", id, "err", err)
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "release interrupted")
+		httperr.Unavailable(w, 1, "release interrupted")
 	default:
 		internalErr(w, r, err)
 	}
 }
-
-// adoptTimeout bounds an adopt, so stalled storage cannot keep the id
-// unavailable forever. A variable so tests can change it.
-var adoptTimeout = 10 * time.Minute
 
 // adoptDatabase takes ownership of a database from the bucket. With
 // "force": true it takes a database another node owns; the caller asserts
@@ -1171,8 +1126,8 @@ func (h *handler) adoptDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Like a release, an adopt does not stop when the admin client
-	// disconnects; it is bounded by adoptTimeout instead.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), adoptTimeout)
+	// disconnects; it is bounded by opTimeout instead.
+	ctx, cancel := detached(r)
 	defer cancel()
 	var usage tier.NodeUsageFunc
 	if h.d.NodeUsage != nil {
@@ -1199,24 +1154,19 @@ func (h *handler) adoptDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, tier.ErrNotOnNode):
 		writeNotOnNode(w)
 	case errors.Is(err, dbmanager.ErrUnavailable):
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+		httperr.Unavailable(w, 1, "database is busy")
 	case errors.Is(err, tier.ErrOwnerUnavailable), errors.Is(err, tier.ErrOwnerUnchecked):
 		slog.Warn("admin: adopt refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not read database ownership")
+		httperr.Unavailable(w, 5, "could not read database ownership")
 	case errors.Is(err, tier.ErrBucketUnavailable):
 		slog.Warn("admin: adopt refused", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not read database from bucket")
+		httperr.Unavailable(w, 5, "could not read database from bucket")
 	case errors.Is(err, tier.ErrOwnerNotWritten):
 		slog.Warn("admin: adopt could not write the ownership record", "db", id, "err", err)
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, "could not update database ownership; retry")
+		httperr.Unavailable(w, 5, "could not update database ownership; retry")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: adopt interrupted", "db", id, "err", err)
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, http.StatusServiceUnavailable, "adopt interrupted")
+		httperr.Unavailable(w, 1, "adopt interrupted")
 	default:
 		// Includes a failed meta.db change after the record was written;
 		// a retry finishes the adopt.
@@ -1279,11 +1229,7 @@ func (h *handler) getNode(w http.ResponseWriter, r *http.Request) {
 	st.Open = len(ids)
 	if h.d.Backups != nil {
 		st.NodeID = h.d.NodeID
-		var oldest time.Duration
-		for _, id := range ids {
-			oldest = max(oldest, h.d.Backups.UnsyncedAge(id))
-		}
-		st.OldestUnsyncedWriteAgeSeconds = oldest.Seconds()
+		st.OldestUnsyncedWriteAgeSeconds = h.d.Backups.OldestUnsyncedAge(ids).Seconds()
 	}
 	tempDir := h.d.TempDir
 	if tempDir == "" {

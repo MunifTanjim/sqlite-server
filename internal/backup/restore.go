@@ -278,7 +278,7 @@ func (sr *stagedRestore) swap() error {
 	}
 	// Make the removals durable first: if only the rename survived a crash,
 	// SQLite would replay the old WAL onto the restored file.
-	if err := syncDir(sr.dir); err != nil {
+	if err := SyncDir(sr.dir); err != nil {
 		sr.discard()
 		return err
 	}
@@ -286,7 +286,7 @@ func (sr *stagedRestore) swap() error {
 		sr.discard()
 		return err
 	}
-	return syncDir(sr.dir)
+	return SyncDir(sr.dir)
 }
 
 func removeDBFiles(path string) {
@@ -462,14 +462,50 @@ func mkdirAllSync(dir string) error {
 		return err
 	}
 	for _, d := range created {
-		if err := syncDir(filepath.Dir(d)); err != nil {
+		if err := SyncDir(filepath.Dir(d)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func syncDir(dir string) error {
+// writeFileAtomic writes the contents of r to path durably: it writes and
+// fsyncs tmp, renames it over path and fsyncs path's directory. On failure
+// tmp is removed and path is left as it was, unless only the directory sync
+// failed.
+func writeFileAtomic(path, tmp string, r io.Reader) error {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, r)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return SyncDir(filepath.Dir(path))
+}
+
+// RemoveDir deletes dir and makes the removal durable.
+func RemoveDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return SyncDir(filepath.Dir(dir))
+}
+
+// SyncDir fsyncs directory dir so entries created or removed in it are
+// durable.
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -537,12 +573,21 @@ const (
 	restoreStateRetryDelay = 100 * time.Millisecond
 )
 
-func saveRestoredState(ctx context.Context, ms *meta.Store, st meta.BackupState) (err error) {
-	for i := 0; i < restoreStateAttempts; i++ {
+func saveRestoredState(ctx context.Context, ms *meta.Store, st meta.BackupState) error {
+	return Retry(restoreStateAttempts, restoreStateRetryDelay, func() error {
+		return putRestoredState(ctx, ms, st)
+	})
+}
+
+// Retry calls fn until it succeeds, at most attempts times, delay apart, and
+// returns fn's last error.
+func Retry(attempts int, delay time.Duration, fn func() error) error {
+	var err error
+	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			time.Sleep(restoreStateRetryDelay)
+			time.Sleep(delay)
 		}
-		if err = putRestoredState(ctx, ms, st); err == nil {
+		if err = fn(); err == nil {
 			return nil
 		}
 	}
@@ -578,14 +623,7 @@ func (s *Service) snapshotRestored(ctx context.Context, id, path string) (meta.B
 	}
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: txid, Timestamp: ts}
 	err = putLTX(ctx, s.o.Store, id, LTXKey(id, SnapshotLevel, 1, txid), info, false, func(yield func(uint32, []byte) error) error {
-		ps, c, err := ReadSnapshot(path, path+"-wal", WALPos{}, yield)
-		if err != nil {
-			return err
-		}
-		if ps != pageSize || c != commit {
-			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
-		}
-		return nil
+		return readSnapshotAs(path, path+"-wal", WALPos{}, pageSize, commit, yield)
 	})
 	if err != nil {
 		return st, fmt.Errorf("upload snapshot of the restored database: %w", err)

@@ -54,7 +54,7 @@ func (s *Service) BackUpNew(ctx context.Context, id string) error {
 	if err := syncFile(path); err != nil {
 		return fail(err)
 	}
-	if err := syncDir(dir); err != nil {
+	if err := SyncDir(dir); err != nil {
 		return fail(err)
 	}
 	if _, _, err := s.SnapshotClosed(ctx, id); err != nil {
@@ -77,7 +77,7 @@ func (s *Service) RemoveLocalFiles(id string) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := SyncDir(filepath.Dir(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
