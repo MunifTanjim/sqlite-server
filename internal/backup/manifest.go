@@ -39,6 +39,11 @@ type Manifest struct {
 	CreatedAt        time.Time  `json:"created_at"`
 	DeletedAt        *time.Time `json:"deleted_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
+	// OffloadTXID and OffloadChecksum are the offload point of an offloaded
+	// database: the TXID of the snapshot its offload wrote and the CRC-64 of
+	// the database at that TXID. Both are absent otherwise.
+	OffloadTXID     uint64 `json:"offload_txid,omitempty"`
+	OffloadChecksum *int64 `json:"offload_checksum,omitempty"`
 }
 
 // ManifestOf returns the manifest of a meta database row. Its times are in
@@ -49,7 +54,7 @@ func ManifestOf(d meta.Database) Manifest {
 		t := manifestTime(*d.DeletedAt)
 		deleted = &t
 	}
-	return Manifest{
+	m := Manifest{
 		ID:               d.ID,
 		TenantID:         d.TenantID,
 		MaxSizeBytes:     d.MaxSizeBytes,
@@ -59,6 +64,11 @@ func ManifestOf(d meta.Database) Manifest {
 		DeletedAt:        deleted,
 		UpdatedAt:        manifestTime(d.UpdatedAt),
 	}
+	if d.State == meta.StateOffloaded && d.Offload != nil {
+		sum := d.Offload.Checksum
+		m.OffloadTXID, m.OffloadChecksum = d.Offload.TXID, &sum
+	}
+	return m
 }
 
 func manifestTime(t time.Time) time.Time { return t.Truncate(time.Millisecond).UTC() }

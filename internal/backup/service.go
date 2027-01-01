@@ -28,6 +28,9 @@ type Options struct {
 	// result; a routine sync cut short by Stop is not reported. Final syncs
 	// are always reported, including ones whose deadline passed during Stop.
 	OnSync func(d time.Duration, err error)
+	// OnSnapshotFailure, if set, is called for each failed periodic
+	// snapshot upload of a running replicator.
+	OnSnapshotFailure func()
 }
 
 // Status is the backup status of one database.

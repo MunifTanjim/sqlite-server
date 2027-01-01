@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -601,5 +602,288 @@ func TestManifestPending(t *testing.T) {
 	clearCurrent(t, s, "a")
 	if p, err := s.ManifestPending(ctx, "a"); err != nil || p {
 		t.Fatalf("after clear: %v, %v", p, err)
+	}
+}
+
+func mustCreate(t *testing.T, s *Store, id string, created int64) {
+	t.Helper()
+	if err := s.CreateDatabase(context.Background(), Database{ID: id, CreatedAt: time.UnixMilli(created)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSetStateRoundTrip(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateActive {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	for _, st := range []string{StateOffloaded, StateReleased, StateActive} {
+		if err := s.SetState(ctx, "a", st); err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.GetDatabase(ctx, "a")
+		if err != nil || d.State != st {
+			t.Fatalf("state %s: got %+v, %v", st, d, err)
+		}
+	}
+	if err := s.SetState(ctx, "a", "bogus"); err == nil {
+		t.Fatal("invalid state accepted")
+	}
+	if err := s.SetState(ctx, "missing", StateOffloaded); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing id: %v", err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.State != StateActive {
+		t.Fatalf("state changed by failed call: %+v", d)
+	}
+}
+
+func TestTouchLastUsed(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.TouchLastUsed(ctx, "a", time.UnixMilli(5000)); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := s.GetDatabase(ctx, "a")
+	if d.LastUsedAt == nil || d.LastUsedAt.UnixMilli() != 5000 {
+		t.Fatalf("got %+v", d.LastUsedAt)
+	}
+	if err := s.TouchLastUsed(ctx, "a", time.UnixMilli(3000)); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = s.GetDatabase(ctx, "a")
+	if d.LastUsedAt.UnixMilli() != 5000 {
+		t.Fatalf("moved backward: %v", d.LastUsedAt)
+	}
+	if err := s.TouchLastUsed(ctx, "missing", time.UnixMilli(1)); err != nil {
+		t.Fatalf("missing id: %v", err)
+	}
+}
+
+func TestTouchLastUsedMany(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	mustCreate(t, s, "b", 1000)
+	if err := s.TouchLastUsed(ctx, "b", time.UnixMilli(9000)); err != nil {
+		t.Fatal(err)
+	}
+	// Prime the cache so staleness would show.
+	s.GetDatabase(ctx, "a")
+	err := s.TouchLastUsedMany(ctx, map[string]time.Time{
+		"a":       time.UnixMilli(4000),
+		"b":       time.UnixMilli(2000),
+		"missing": time.UnixMilli(1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := s.GetDatabase(ctx, "a")
+	b, _ := s.GetDatabase(ctx, "b")
+	if a.LastUsedAt == nil || a.LastUsedAt.UnixMilli() != 4000 {
+		t.Fatalf("a: %v", a.LastUsedAt)
+	}
+	if b.LastUsedAt.UnixMilli() != 9000 {
+		t.Fatalf("b moved backward: %v", b.LastUsedAt)
+	}
+	if err := s.TouchLastUsedMany(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListOffloadCandidates(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "never-used-old", 100)
+	mustCreate(t, s, "used-mid", 50)
+	mustCreate(t, s, "recent", 900)
+	mustCreate(t, s, "offloaded", 10)
+	mustCreate(t, s, "released", 10)
+	mustCreate(t, s, "deleted", 10)
+	if err := s.TouchLastUsed(ctx, "used-mid", time.UnixMilli(300)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TouchLastUsed(ctx, "recent", time.UnixMilli(950)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetState(ctx, "offloaded", StateOffloaded)
+	s.SetState(ctx, "released", StateReleased)
+	if err := s.DeleteDatabase(ctx, "deleted", time.UnixMilli(20)); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := s.ListOffloadCandidates(ctx, time.UnixMilli(500), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"never-used-old", "used-mid"}; !slices.Equal(ids, want) {
+		t.Fatalf("got %v, want %v", ids, want)
+	}
+	ids, _ = s.ListOffloadCandidates(ctx, time.UnixMilli(500), 1)
+	if want := []string{"never-used-old"}; !slices.Equal(ids, want) {
+		t.Fatalf("limit: got %v", ids)
+	}
+	if ids, _ := s.ListOffloadCandidates(ctx, time.UnixMilli(100), 10); len(ids) != 0 {
+		t.Fatalf("edge: got %v", ids)
+	}
+}
+
+func TestListPurgeableSkipsReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "r", 10)
+	mustCreate(t, s, "p", 10)
+	for _, id := range []string{"r", "p"} {
+		if err := s.DeleteDatabase(ctx, id, time.UnixMilli(20)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.w.Exec(`UPDATE databases SET state = 'released' WHERE id = 'r'`); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.ListPurgeable(ctx, time.UnixMilli(1000))
+	if err != nil || !slices.Equal(ids, []string{"p"}) {
+		t.Fatalf("got %v, %v", ids, err)
+	}
+}
+
+func TestMarkOffloaded(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	// Prime the cache so staleness would show.
+	if d, err := s.GetDatabase(ctx, "a"); err != nil || d.Offload != nil {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	clearCurrent(t, s, "a")
+	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 42, Checksum: -7}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+		t.Fatalf("manifest pending after mark: %v, %v", p, err)
+	}
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateOffloaded || d.Offload == nil || *d.Offload != (OffloadPoint{TXID: 42, Checksum: -7}) {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	// Only an active row is marked.
+	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 43}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("offloaded row: %v", err)
+	}
+	mustCreate(t, s, "r", 1000)
+	s.SetState(ctx, "r", StateReleased)
+	if err := s.MarkOffloaded(ctx, "r", OffloadPoint{TXID: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("released row: %v", err)
+	}
+	mustCreate(t, s, "del", 1000)
+	if err := s.DeleteDatabase(ctx, "del", time.UnixMilli(2000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkOffloaded(ctx, "del", OffloadPoint{TXID: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted row: %v", err)
+	}
+	if err := s.MarkOffloaded(ctx, "missing", OffloadPoint{TXID: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing row: %v", err)
+	}
+	// The point survives a return to active, for the next cold start to read.
+	if err := s.SetState(ctx, "a", StateActive); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.ListAllDatabases(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all[0].ID != "a" || all[0].Offload == nil || all[0].Offload.TXID != 42 {
+		t.Fatalf("got %+v", all[0])
+	}
+}
+
+func TestMarkRestored(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 42, Checksum: -7}); err != nil {
+		t.Fatal(err)
+	}
+	// Prime the cache so staleness would show.
+	if d, err := s.GetDatabase(ctx, "a"); err != nil || d.State != StateOffloaded {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	clearCurrent(t, s, "a")
+	if err := s.MarkRestored(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateActive || d.Offload != nil {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	if p, err := s.ManifestPending(ctx, "a"); err != nil || !p {
+		t.Fatalf("manifest pending after restore: %v, %v", p, err)
+	}
+	// Only an offloaded row is restored.
+	if err := s.MarkRestored(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("active row: %v", err)
+	}
+	if err := s.MarkRestored(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing row: %v", err)
+	}
+	// A row deleted while offloaded comes back as a deleted active row,
+	// like any deleted database with local files; a purged one does not.
+	mustCreate(t, s, "del", 1000)
+	if err := s.MarkOffloaded(ctx, "del", OffloadPoint{TXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDatabase(ctx, "del", time.UnixMilli(2000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRestored(ctx, "del"); err != nil {
+		t.Fatalf("deleted row: %v", err)
+	}
+	if d, err := s.GetDatabaseIncludingDeleted(ctx, "del"); err != nil || d.State != StateActive || d.Offload != nil || d.DeletedAt == nil {
+		t.Fatalf("deleted row after restore: %+v, %v", d, err)
+	}
+	mustCreate(t, s, "pur", 1000)
+	if err := s.MarkOffloaded(ctx, "pur", OffloadPoint{TXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDatabase(ctx, "pur", time.UnixMilli(2000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkPurged(ctx, "pur", time.UnixMilli(3000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRestored(ctx, "pur"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("purged row: %v", err)
+	}
+}
+
+func TestCountOwned(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1700000000000)
+	for _, id := range []string{"active", "offloaded", "released", "del-offloaded", "del-active"} {
+		if err := s.CreateDatabase(ctx, Database{ID: id, TenantID: "t", CreatedAt: now, MaxSizeBytes: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, state := range map[string]string{"offloaded": StateOffloaded, "released": StateReleased, "del-offloaded": StateOffloaded} {
+		if err := s.SetState(ctx, id, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"del-offloaded", "del-active"} {
+		if err := s.DeleteDatabase(ctx, id, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owned, offloaded, err := s.CountOwned(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owned != 2 || offloaded != 1 {
+		t.Fatalf("owned %d offloaded %d, want 2 and 1", owned, offloaded)
 	}
 }

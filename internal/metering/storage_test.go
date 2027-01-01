@@ -279,3 +279,38 @@ func TestFlushSkipsDeletedDatabase(t *testing.T) {
 		t.Fatalf("usage rows for deleted database: %+v", us)
 	}
 }
+
+// TestRunStartupPassSkipsOffloaded: an offloaded database has no local file,
+// so sampling it would record a size of 0.
+func TestRunStartupPassSkipsOffloaded(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	dir := t.TempDir()
+	e.mkDB(t, "off", "t1", 0, 0)
+	e.mkDB(t, "z", "t1", 0, 0)
+	writeDBFile(t, dir, "z", "data.db", 100)
+	if err := e.store.SetStorage(ctx, "off", 500, jan); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.MarkOffloaded(ctx, "off", meta.OffloadPoint{TXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Sampler{Store: e.store, Meter: e.m, DataDir: dir, Interval: time.Hour, Now: e.clock.Now}
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { s.Run(rctx, func() []string { return nil }); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	// The pass goes in id order, so once z is sampled, off was considered.
+	for e.usage(t, "z", "2027-01").StorageBytes != 100 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	d, err := e.store.GetDatabase(ctx, "off")
+	if err != nil || d.StorageBytes != 500 {
+		t.Fatalf("offloaded row storage %d, %v", d.StorageBytes, err)
+	}
+}

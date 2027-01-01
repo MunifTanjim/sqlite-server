@@ -436,6 +436,10 @@ func (s *earlyFailStore) Put(context.Context, string, io.Reader) error {
 	return errors.New("injected put failure")
 }
 
+func (s *earlyFailStore) PutIfNotExist(context.Context, string, io.Reader) error {
+	return errors.New("injected put failure")
+}
+
 func (s *earlyFailStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	rc, err := s.Store.Get(ctx, key)
 	if err != nil {

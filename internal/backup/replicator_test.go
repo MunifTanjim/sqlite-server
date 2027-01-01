@@ -34,6 +34,9 @@ type failStore struct {
 	failEncode atomic.Bool
 	// block holds Put and List calls that match until it is released.
 	block atomic.Pointer[storeBlock]
+	// beforeCreate runs at the start of each PutIfNotExist, as a concurrent
+	// writer of the key would.
+	beforeCreate atomic.Pointer[func(key string)]
 }
 
 // storeBlock holds store calls whose op ("put" or "list") and key match
@@ -88,6 +91,17 @@ func (s *failStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 func (s *failStore) failPut(match func(key string) bool) { s.failKey.Store(&match) }
 
 func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s *failStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	if f := s.beforeCreate.Load(); f != nil {
+		(*f)(key)
+	}
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s *failStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if err := s.wait(ctx, "put", key); err != nil {
 		return err
 	}
@@ -101,7 +115,7 @@ func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
 	if s.fail.Load() || s.failNext.Add(-1) >= 0 {
 		return errors.New("injected put failure")
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 type harness struct {
@@ -930,7 +944,7 @@ func TestPutLTXRecoversEncoderPanic(t *testing.T) {
 	r := newWALReplicator("p", nil, h.dbPath("p"), h.svc.o)
 	key := LTXKey("p", 0, 2, 2)
 	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 2, MaxTXID: 2, Timestamp: time.Now()}
-	err := r.putLTX(context.Background(), key, info, func(func(uint32, []byte) error) error { panic("boom") })
+	err := r.putLTX(context.Background(), key, info, false, func(func(uint32, []byte) error) error { panic("boom") })
 	if err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Fatalf("err = %v", err)
 	}
@@ -1126,6 +1140,10 @@ type panicStore struct{ Store }
 
 func (panicStore) Put(context.Context, string, io.Reader) error { panic("injected put panic") }
 
+func (panicStore) PutIfNotExist(context.Context, string, io.Reader) error {
+	panic("injected put panic")
+}
+
 func TestLoopPanicStopsReplicating(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Store = panicStore{o.Store} })
 	db := h.open("a")
@@ -1145,6 +1163,10 @@ func (panicAfterReadStore) Put(ctx context.Context, key string, r io.Reader) err
 	panic("injected put panic")
 }
 
+func (s panicAfterReadStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.Put(ctx, key, r)
+}
+
 func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
 	before := runtime.NumGoroutine()
 	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 1, MaxTXID: 1, Timestamp: time.Now()}
@@ -1154,7 +1176,7 @@ func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
 				t.Fatal("Put did not panic")
 			}
 		}()
-		_ = putLTX(context.Background(), panicAfterReadStore{}, "a", "k", info, func(yield func(uint32, []byte) error) error {
+		_ = putLTX(context.Background(), panicAfterReadStore{}, "a", "k", info, false, func(yield func(uint32, []byte) error) error {
 			return yield(1, make([]byte, 4096))
 		})
 	}()
@@ -1992,10 +2014,18 @@ type togglePanicStore struct {
 }
 
 func (s togglePanicStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s togglePanicStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s togglePanicStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.panicking.Load() {
 		panic("injected put panic")
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // A replicator that stopped without Stop leaves the database without
@@ -2250,4 +2280,135 @@ func TestSnapshotAfterCloseDoesNotSave(t *testing.T) {
 	if after := h.state("a").LastSnapshotAt; !after.Equal(*before) {
 		t.Fatalf("LastSnapshotAt saved after close: %v, was %v", after, before)
 	}
+}
+
+// get returns the stored body of key.
+func (h *harness) get(key string) string {
+	h.t.Helper()
+	rc, err := h.store.Get(context.Background(), key)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
+// A level-0 key already stored, as by another node writing the same
+// database, is never overwritten: the replicator starts a new chain.
+func TestL0CollisionStartsNewChain(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	exec(t, c, "CREATE TABLE t (v)")
+	h.sync("a")
+	ctx := context.Background()
+	st, err := h.svc.Status(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := LTXKey("a", 0, st.TXID+1, st.TXID+1)
+	if err := h.store.Store.Put(ctx, key, strings.NewReader("placeholder")); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "INSERT INTO t VALUES ('row')")
+	h.sync("a")
+
+	got, err := h.svc.Status(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Chain != st.Chain+1 {
+		t.Fatalf("chain %d, want %d", got.Chain, st.Chain+1)
+	}
+	if b := h.get(key); b != "placeholder" {
+		t.Fatalf("colliding level-0 file overwritten: %q", b)
+	}
+	h.assertRestoreMatches("a", c)
+	if n := queryInt(t, openRestored(t, h.eng, restoreLatest(t, h.store, "a")), "SELECT count(*) FROM t WHERE v = 'row'"); n != 1 {
+		t.Fatalf("restored rows with the value: %d, want 1", n)
+	}
+}
+
+// A new chain's snapshot key taken after the store was listed is never
+// overwritten: the replicator lists again and retries once above it.
+func TestNewChainCollisionRetriesOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	var calls atomic.Int32
+	hook := func(key string) {
+		if strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel)) && calls.Add(1) == 1 {
+			if err := h.store.Store.Put(context.Background(), key, strings.NewReader("placeholder")); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	h.store.beforeCreate.Store(&hook)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	if got := h.keys("a", SnapshotLevel); !reflect.DeepEqual(got, []ltxKey{{1, 1}, {1, 2}}) {
+		t.Fatalf("snapshots %+v", got)
+	}
+	if b := h.get(LTXKey("a", SnapshotLevel, 1, 1)); b != "placeholder" {
+		t.Fatalf("colliding snapshot overwritten: %q", b)
+	}
+	if h.lastErr("a") != "" {
+		t.Fatalf("error after one collision: %s", h.lastErr("a"))
+	}
+	exec(t, c, "CREATE TABLE t AS SELECT 1 AS x")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+// A second collision fails the sync; a later sync starts the chain.
+func TestNewChainSecondCollisionFails(t *testing.T) {
+	h := newHarness(t, nil)
+	var calls atomic.Int32
+	hook := func(key string) {
+		if strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel)) && calls.Add(1) <= 2 {
+			if err := h.store.Store.Put(context.Background(), key, strings.NewReader("placeholder")); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	h.store.beforeCreate.Store(&hook)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "collision error", func() bool { return strings.Contains(h.lastErr("a"), ErrExists.Error()) })
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	if got := h.keys("a", SnapshotLevel); !reflect.DeepEqual(got, []ltxKey{{1, 1}, {1, 2}, {1, 3}}) {
+		t.Fatalf("snapshots %+v", got)
+	}
+	exec(t, c, "CREATE TABLE t AS SELECT 1 AS x")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+// OnSnapshotFailure is called for each failed periodic snapshot upload.
+func TestOnSnapshotFailureCountsFailedSnapshots(t *testing.T) {
+	var failures atomic.Int32
+	h := newHarness(t, func(o *Options) {
+		o.SnapshotInterval = time.Millisecond
+		o.OnSnapshotFailure = func() { failures.Add(1) }
+	})
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	if n := failures.Load(); n != 0 {
+		t.Fatalf("%d snapshot failures before any failed", n)
+	}
+	h.store.failPut(isSnapshotKey)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "snapshot failure reported", func() bool { return failures.Load() > 0 })
+	h.store.failPut(func(string) bool { return false })
 }

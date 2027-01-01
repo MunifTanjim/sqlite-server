@@ -17,6 +17,7 @@ type ltxFile struct {
 	key      string
 	level    int
 	min, max uint64
+	size     int64
 }
 
 // listLTX returns the LTX files of database id, sorted by level, then TXID.
@@ -31,7 +32,7 @@ func listLTX(ctx context.Context, s Store, id string) ([]ltxFile, error) {
 		if !ok {
 			continue
 		}
-		files = append(files, ltxFile{key: o.Key, level: level, min: min, max: max})
+		files = append(files, ltxFile{key: o.Key, level: level, min: min, max: max, size: o.Size})
 	}
 	sort.Slice(files, func(i, j int) bool {
 		a, b := files[i], files[j]

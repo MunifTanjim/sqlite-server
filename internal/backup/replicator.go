@@ -87,6 +87,7 @@ type walReplicator struct {
 	syncInterval     time.Duration
 	retention        time.Duration
 	onSync           func(time.Duration, error)
+	onSnapshotFail   func()
 
 	// nextMaint is when compaction and retention are next due: an hour
 	// after a successful pass, maintRetry after a failed one. Only the
@@ -191,6 +192,7 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		syncInterval:     o.SyncInterval,
 		retention:        o.Retention,
 		onSync:           o.OnSync,
+		onSnapshotFail:   o.OnSnapshotFailure,
 		st:               meta.BackupState{DatabaseID: id},
 		cleanAt:          time.Now(),
 		stopping:         make(chan struct{}),
@@ -696,9 +698,17 @@ func (r *walReplicator) shipWAL(ctx context.Context) (err error) {
 	}
 	// Pages are streamed from the WAL file: R's read transaction keeps the
 	// WAL from restarting over them, and ReadPages checks that it did not.
-	err = r.putLTX(ctx, LTXKey(r.id, 0, txid, txid), info, func(yield func(uint32, []byte) error) error {
+	// The upload is create-only: a stored file at this txid, as written by
+	// another node or by an earlier sync whose state was never saved, is
+	// never overwritten.
+	err = r.putLTX(ctx, LTXKey(r.id, 0, txid, txid), info, true, func(yield func(uint32, []byte) error) error {
 		return ReadPages(r.walPath, batch, yield)
 	})
+	if errors.Is(err, ErrExists) {
+		slog.Warn("backup: level-0 file already stored; starting a new chain", "id", r.id, "txid", txid)
+		r.needChain = true
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("upload level-0 file: %w", err)
 	}
@@ -731,15 +741,26 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	// A file uploaded by a sync whose state was never saved (a crash or a
 	// failed save) may hold a later txid. The new chain starts above every
 	// stored file, so no file of the old chain looks like its continuation.
-	maxStored, err := r.maxStoredTXID(ctx)
-	if err != nil {
-		return err
-	}
-	txid := max(r.st.TXID, maxStored) + 1
+	// The snapshot is create-only; a file stored at its key after the list,
+	// as by another node, makes it list again and retry once.
+	var txid uint64
+	var pageSize uint32
 	ts := r.timestamp()
-	pageSize, err := r.putSnapshot(ctx, end, txid, ts)
-	if err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		maxStored, err := r.maxStoredTXID(ctx)
+		if err != nil {
+			return err
+		}
+		txid = max(r.st.TXID, maxStored) + 1
+		pageSize, err = r.putSnapshot(ctx, end, txid, ts, true)
+		if errors.Is(err, ErrExists) && attempt == 0 {
+			slog.Warn("backup: snapshot already stored; retrying above it", "id", r.id, "txid", txid)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	r.pageSize = pageSize
 	next := r.st
@@ -820,7 +841,7 @@ func (r *walReplicator) uploadSnapshot(ctx context.Context, upTo WALPos, txid ui
 			err = fmt.Errorf("backup: snapshot upload panicked: %v", p)
 		}
 	}()
-	return r.putSnapshot(ctx, upTo, txid, ts)
+	return r.putSnapshot(ctx, upTo, txid, ts, false)
 }
 
 // finishSnapshot records the outcome of a background snapshot and ends
@@ -845,6 +866,9 @@ func (r *walReplicator) finishSnapshot(ctx context.Context, txid uint64, ts time
 		return
 	}
 	slog.Warn("backup: snapshot failed", "id", r.id, "txid", txid, "error", err, "retry_in", retryIn)
+	if r.onSnapshotFail != nil {
+		r.onSnapshotFail()
+	}
 	r.recordError(context.WithoutCancel(ctx), err)
 }
 
@@ -873,16 +897,17 @@ func (r *walReplicator) recordSnapshot(ctx context.Context, txid uint64, ts time
 	return false, r.snapBackoff, err
 }
 
-// putSnapshot uploads the database as of upTo as the level-9 file 1..maxTXID.
-// The caller must hold R's read transaction with its mark at or before upTo,
-// and must not checkpoint during the call.
-func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID uint64, ts time.Time) (uint32, error) {
+// putSnapshot uploads the database as of upTo as the level-9 file 1..maxTXID,
+// with PutIfNotExist when create is set. The caller must hold R's read
+// transaction with its mark at or before upTo, and must not checkpoint
+// during the call.
+func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID uint64, ts time.Time, create bool) (uint32, error) {
 	pageSize, commit, err := snapshotDims(r.dbPath, r.walPath, upTo)
 	if err != nil {
 		return 0, err
 	}
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: maxTXID, Timestamp: ts}
-	err = r.putLTX(ctx, LTXKey(r.id, SnapshotLevel, 1, maxTXID), info, func(yield func(uint32, []byte) error) error {
+	err = r.putLTX(ctx, LTXKey(r.id, SnapshotLevel, 1, maxTXID), info, create, func(yield func(uint32, []byte) error) error {
 		ps, c, err := ReadSnapshot(r.dbPath, r.walPath, upTo, yield)
 		if err != nil {
 			return err
@@ -935,13 +960,13 @@ func maxStoredTXID(ctx context.Context, st Store, id string) (uint64, error) {
 
 var errUploadEnded = errors.New("backup: upload ended")
 
-// putLTX streams an LTX file to the store. An encoding error aborts the Put,
-// so no partial file is stored.
-func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
-	return putLTX(ctx, r.store, r.id, key, info, pages)
+// putLTX streams an LTX file to the store, with PutIfNotExist when create is
+// set. An encoding error aborts the Put, so no partial file is stored.
+func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, create bool, pages func(yield func(uint32, []byte) error) error) error {
+	return putLTX(ctx, r.store, r.id, key, info, create, pages)
 }
 
-func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
+func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, create bool, pages func(yield func(uint32, []byte) error) error) error {
 	pr, pw := io.Pipe()
 	// Deferred so a panic in Put also unblocks the encoder.
 	defer pr.CloseWithError(errUploadEnded)
@@ -958,7 +983,11 @@ func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages f
 		}()
 		err = EncodeLTX(pw, info, pages)
 	}()
-	err := st.Put(ctx, key, pr)
+	put := st.Put
+	if create {
+		put = st.PutIfNotExist
+	}
+	err := put(ctx, key, pr)
 	pr.CloseWithError(errUploadEnded)
 	e := <-encErr
 	if e != nil && !errors.Is(e, errUploadEnded) {

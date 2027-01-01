@@ -25,6 +25,14 @@ type manifestStore struct {
 }
 
 func (s *manifestStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s *manifestStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s *manifestStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if f := s.onPut.Load(); f != nil {
 		(*f)(key)
 	}
@@ -47,7 +55,7 @@ func (s *manifestStore) Put(ctx context.Context, key string, r io.Reader) error 
 			}
 		}
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 func newManifestHarness(t *testing.T) (*harness, *manifestStore) {

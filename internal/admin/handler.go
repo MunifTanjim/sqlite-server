@@ -21,6 +21,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
+	"github.com/MunifTanjim/sqlite-server/internal/tier"
 )
 
 const (
@@ -39,6 +40,9 @@ type Deps struct {
 	Meter    *metering.Meter
 	// Backups is nil when backups are disabled.
 	Backups *backup.Service
+	// Tier offloads databases; nil disables the offload endpoint like
+	// disabled backups do.
+	Tier *tier.Tierer
 	// BackupRetention bounds how far back a restore may reach.
 	BackupRetention time.Duration
 	// DeletedRetention is how long after deletion a database can be undeleted.
@@ -72,6 +76,7 @@ func NewHandler(d Deps, adminToken string) http.Handler {
 	mux.HandleFunc("POST /v1/databases/{id}/usage/reset", h.resetUsage)
 	mux.HandleFunc("GET /v1/databases/{id}/backup", h.getBackup)
 	mux.HandleFunc("POST /v1/databases/{id}/restore", h.restoreDatabase)
+	mux.HandleFunc("POST /v1/databases/{id}/offload", h.offloadDatabase)
 	mux.HandleFunc("GET /v1/usage", h.listUsage)
 	mux.HandleFunc("POST /v1/tokens", h.createToken)
 	mux.HandleFunc("DELETE /v1/tokens/{jti}", h.revokeToken)
@@ -237,11 +242,23 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.d.Now()
-	err := h.d.Store.DeleteDatabase(r.Context(), id, now)
+	del := func() error { return h.d.Store.DeleteDatabase(r.Context(), id, now) }
+	var err error
+	if h.d.Tier != nil {
+		// Refused while a cold start restores the database, and no cold
+		// start begins while the row changes.
+		err = h.d.Tier.Exclude(id, del)
+	} else {
+		err = del()
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "database not found")
+		return
+	case errors.Is(err, tier.ErrColdStartPending):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
 		return
 	default:
 		internalErr(w, r, err)
@@ -607,6 +624,15 @@ func decodeRestoreBody(w http.ResponseWriter, r *http.Request) (*string, bool) {
 	return req.Timestamp, true
 }
 
+// offloaded reports whether database id, deleted or not, is offloaded.
+func (h *handler) offloaded(ctx context.Context, id string) (bool, error) {
+	d, err := h.d.Store.GetDatabaseIncludingDeleted(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return d.State == meta.StateOffloaded, nil
+}
+
 // restoreTimeout bounds a restore, so stalled storage cannot keep the id
 // unavailable forever. A variable so tests can change it.
 var restoreTimeout = 10 * time.Minute
@@ -649,19 +675,41 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), restoreTimeout)
 	defer cancel()
 	var res backup.RestoreResult
+	var wasOffloaded bool
+	// Exclusive also keeps out a cold start of an offloaded database.
 	err := h.d.Manager.ExclusiveDraining(r.Context(), id, func() { h.d.Registry.CloseDB(id) }, func() error {
+		// Read under Exclusive, where an offload or cold start cannot
+		// change it.
 		var err error
+		if wasOffloaded, err = h.offloaded(restoreCtx, id); err != nil {
+			return err
+		}
 		res, err = h.d.Backups.Restore(restoreCtx, id, at)
-		return err
+		if err != nil || !wasOffloaded {
+			return err
+		}
+		// The file is in place and the backup state saved: the row must
+		// follow even if the client has gone.
+		if h.d.Tier == nil {
+			// Only in tests: the server always sets Tier, whose
+			// MarkRestored retries and removes the files on failure.
+			return h.d.Store.MarkRestored(context.WithoutCancel(restoreCtx), id)
+		}
+		return h.d.Tier.MarkRestored(context.WithoutCancel(restoreCtx), id)
 	})
 	switch {
 	case err == nil:
+		if wasOffloaded {
+			// Marking the row active flagged its manifest.
+			h.writeManifest(r, id)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"txid":        res.TXID,
 			"restored_to": res.Timestamp.UTC().Format(time.RFC3339Nano),
 		})
 	case errors.Is(err, dbmanager.ErrUnavailable):
-		writeErr(w, http.StatusConflict, "restore already in progress")
+		// Another restore, an offload, a purge or a cold start holds it.
+		writeErr(w, http.StatusConflict, "database is busy")
 	case errors.Is(err, backup.ErrNoBackup):
 		writeErr(w, http.StatusConflict, "database has no backup")
 	case errors.Is(err, backup.ErrNoBackupAtTime):
@@ -672,6 +720,45 @@ func (h *handler) restoreDatabase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
 		slog.Warn("admin: restore interrupted", "db", id, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, "restore interrupted")
+	default:
+		internalErr(w, r, err)
+	}
+}
+
+// offloadTimeout bounds an offload, so stalled storage cannot keep the id
+// unavailable forever. A variable so tests can change it.
+var offloadTimeout = 10 * time.Minute
+
+func (h *handler) offloadDatabase(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !h.existingDB(w, r, id) {
+		return
+	}
+	if h.d.Backups == nil || h.d.Tier == nil {
+		writeErr(w, http.StatusConflict, "backups are disabled")
+		return
+	}
+	// Like a restore, an offload does not stop when the admin client
+	// disconnects; it is bounded by offloadTimeout instead.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), offloadTimeout)
+	defer cancel()
+	err := h.d.Tier.Offload(ctx, id)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, meta.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "database not found")
+	case errors.Is(err, dbmanager.ErrUnavailable):
+		writeErr(w, http.StatusConflict, "database is busy")
+	case errors.Is(err, tier.ErrReleased):
+		writeErr(w, http.StatusConflict, "database is owned by another node")
+	case errors.Is(err, backup.ErrNotClean):
+		slog.Warn("admin: offload refused", "db", id, "err", err)
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusServiceUnavailable, "database backups are not caught up")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, dbmanager.ErrClosed):
+		slog.Warn("admin: offload interrupted", "db", id, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "offload interrupted")
 	default:
 		internalErr(w, r, err)
 	}

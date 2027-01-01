@@ -296,3 +296,80 @@ func TestMaxUnsyncedBelowTwoSyncIntervals(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOffloadDefaults(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatalf("default offload without backups: %v", err)
+	}
+	if c.OffloadAfter != 168*time.Hour || c.OffloadConcurrency != 4 {
+		t.Fatalf("OffloadAfter = %v, OffloadConcurrency = %d", c.OffloadAfter, c.OffloadConcurrency)
+	}
+}
+
+func TestOffloadAfterRequiresBackupURLWhenExplicit(t *testing.T) {
+	if _, err := Load([]string{"--admin-token", tok, "--offload-after", "1h"}, envOf(nil)); err == nil {
+		t.Fatal("--offload-after 1h without --backup-url accepted")
+	}
+	if _, err := Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_OFFLOAD_AFTER": "1h"})); err == nil {
+		t.Fatal("SQLITE_SERVER_OFFLOAD_AFTER=1h without --backup-url accepted")
+	}
+	c, err := Load([]string{"--admin-token", tok, "--offload-after", "0"}, envOf(nil))
+	if err != nil || c.OffloadAfter != 0 {
+		t.Fatalf("--offload-after 0 without --backup-url: %v, %v", c.OffloadAfter, err)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--backup-url", "file:///b", "--offload-after", "1h", "--offload-concurrency", "2"}, envOf(nil))
+	if err != nil || c.OffloadAfter != time.Hour || c.OffloadConcurrency != 2 {
+		t.Fatalf("with --backup-url: %+v, %v", c, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{
+		"SQLITE_SERVER_BACKUP_URL":          "file:///b",
+		"SQLITE_SERVER_OFFLOAD_AFTER":       "2h",
+		"SQLITE_SERVER_OFFLOAD_CONCURRENCY": "8",
+	}))
+	if err != nil || c.OffloadAfter != 2*time.Hour || c.OffloadConcurrency != 8 {
+		t.Fatalf("env: %+v, %v", c, err)
+	}
+}
+
+func TestOffloadRejectsBadValues(t *testing.T) {
+	for _, args := range [][]string{
+		{"--backup-url", "file:///b", "--offload-after", "-1s"},
+		{"--offload-concurrency", "0"},
+	} {
+		if _, err := Load(append([]string{"--admin-token", tok}, args...), envOf(nil)); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+}
+
+func TestColdStartFlags(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ColdStartTimeout != 10*time.Second || c.RestoreDownloadConcurrency != 8 {
+		t.Fatalf("ColdStartTimeout = %v, RestoreDownloadConcurrency = %d", c.ColdStartTimeout, c.RestoreDownloadConcurrency)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--cold-start-timeout", "5s", "--restore-download-concurrency", "3"}, envOf(nil))
+	if err != nil || c.ColdStartTimeout != 5*time.Second || c.RestoreDownloadConcurrency != 3 {
+		t.Fatalf("flags: %+v, %v", c, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{
+		"SQLITE_SERVER_COLD_START_TIMEOUT":           "7s",
+		"SQLITE_SERVER_RESTORE_DOWNLOAD_CONCURRENCY": "16",
+	}))
+	if err != nil || c.ColdStartTimeout != 7*time.Second || c.RestoreDownloadConcurrency != 16 {
+		t.Fatalf("env: %+v, %v", c, err)
+	}
+	for _, args := range [][]string{
+		{"--cold-start-timeout", "0"},
+		{"--cold-start-timeout", "-1s"},
+		{"--restore-download-concurrency", "0"},
+		{"--restore-download-concurrency", "-2"},
+	} {
+		if _, err := Load(append([]string{"--admin-token", tok}, args...), envOf(nil)); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+}

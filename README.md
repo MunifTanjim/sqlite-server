@@ -97,6 +97,14 @@ With backups enabled:
 - `sqlite_server_backup_states_queued`: backup-state saves waiting for the metadata writer.
 - `sqlite_server_backup_manifests_pending`: manifests the last sweep (every minute) left pending.
 - `sqlite_server_meta_backup_last_success_timestamp_seconds`: Unix time of the last meta database upload; 0 before the first.
+- `sqlite_server_backup_snapshot_failures_total`: periodic level-9 snapshot uploads that failed.
+- `sqlite_server_oldest_unsynced_write_age_seconds`: the largest age of unshipped WAL frames over open databases, computed at scrape time.
+- `sqlite_server_writes_refused_backup_total`: statements refused with `BACKUP_UNAVAILABLE` because the backup lagged beyond `--max-unsynced`.
+- `sqlite_server_offloads_total`, `sqlite_server_offload_failures_total`: databases offloaded, and offloads that started and failed.
+- `sqlite_server_cold_starts_total`, `sqlite_server_cold_start_failures_total`: offloaded databases restored on a request, and restores that ran and failed.
+- `sqlite_server_cold_start_refusals_total`: cold starts refused because the database was busy or deleted; not failures.
+- `sqlite_server_cold_start_duration_seconds`: histogram of successful cold starts, from the start of the restore to the database being marked active; buckets from 50 ms to 30 s.
+- `sqlite_server_databases_owned`, `sqlite_server_databases_offloaded`: live databases this node owns (active or offloaded) and live databases offloaded, read from the metadata store and cached for up to 10 s.
 
 ## Known limitations
 
@@ -372,6 +380,18 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
 - `--backup-upload-concurrency` (default `64`): the most backup uploads in
   flight at once. Lower it if memory is tight. Each in-flight upload buffers
   data in memory, up to a per-backend limit (see below).
+- `--offload-after` (default `168h`): offload a database that has not been
+  opened for this long (see [Offload](#offload)). `0` disables offload.
+  Setting it above 0 (by flag or `SQLITE_SERVER_OFFLOAD_AFTER`) without
+  `--backup-url` is an error; the default is ignored while backups are off,
+  and the server logs that offload is disabled.
+- `--offload-concurrency` (default `4`): the most offloads the idle sweep runs
+  at once.
+- `--cold-start-timeout` (default `10s`): how long a request waits for an
+  offloaded database to be restored before it gets HTTP 503 (see
+  [Cold start](#cold-start)).
+- `--restore-download-concurrency` (default `8`): the most range requests in
+  flight while an offloaded database is restored.
 
 When a database's uploads fall behind (the bucket is unreachable or slow), its
 writes are paused once its oldest unuploaded change is `--max-unsynced` old,
@@ -423,7 +443,16 @@ that Litestream v0.5 uses:
 - `dbs/<id>/ltx/0/`: one file per sync.
 - `dbs/<id>/ltx/1/`: hourly compactions. They only make restores faster.
 - `dbs/<id>/ltx/9/`: full snapshots.
-- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time.
+- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time. For an
+  offloaded database it also has `offload_txid` and `offload_checksum` (see
+  [Offload](#offload)).
+
+Level-0 files and the snapshot that starts a new chain are uploaded only if
+their key is not already in the bucket, so a file written by another node is
+never overwritten. When a level-0 key is taken, the server starts a new chain;
+when a new chain's snapshot key is taken, it retries once above the highest
+stored file. The bucket must support conditional writes: S3 `If-None-Match`
+(S3-compatible stores must support it too), GCS and Azure.
 
 The meta database is uploaded to `meta/meta.db` about once a minute when it
 changed, and once more at shutdown.
@@ -453,6 +482,8 @@ before the timestamp, and the server syncs every `--backup-sync-interval`
 (1 s by default). A restore starts a new backup chain with a fresh snapshot,
 uploaded before the response, so the restored state is the latest backup as
 soon as the restore returns. Earlier states stay reachable by timestamp.
+An offloaded database can be restored the same way; it then becomes active
+again.
 
 ### Undelete and purge
 
@@ -460,6 +491,59 @@ soon as the restore returns. Earlier states stay reachable by timestamp.
 `--deleted-retention` has passed, `POST /v1/databases/{id}/undelete` brings it
 back. Hourly, the server purges databases deleted longer ago than that: it
 removes their files and backups, and the id cannot be reused.
+
+### Offload
+
+Every 10 minutes the server offloads databases that have not been opened for
+`--offload-after`, at most `--offload-concurrency` at a time and at most 1000
+per pass. A database counts as used when a client request opens or closes it;
+admin calls that do not open it do not count. Databases open at the time are
+skipped. `POST /v1/databases/{id}/offload` offloads one database on demand and
+returns 204; it returns 409 with backups disabled, while another restore or
+offload holds the database, or for one owned by another node, and 503 with
+`Retry-After` when the database's backups are not caught up.
+
+A database without a clean last stop (its final sync failed, or it was never
+opened) is first opened by the offload itself, so its backup catches up or
+starts as on any open; this open does not count as a use. If its backup
+cannot catch up (for example, the bucket is down), the offload fails and
+nothing changes. An offload then closes the database (open streams are
+closed and its final sync runs), uploads a snapshot at its current TXID, reads the snapshot back and
+checks that the database it holds matches the local file byte for byte,
+writes the manifest with the offload point (`offload_txid`, the snapshot's
+TXID, and `offload_checksum`, the CRC-64 of the database file), marks the
+database offloaded in the meta database and deletes its local files. If any
+step before the mark fails, the database stays local and a later sweep
+retries it. If the server stops between the mark and the deletion, the next
+start deletes the files. If the final sync did not complete, the offload
+fails and nothing changes.
+
+An offloaded database runs no backup maintenance, so retention never deletes
+its snapshot.
+
+### Cold start
+
+The first client request to an offloaded database restores it from the
+bucket. Concurrent requests share one restore. Each request waits at most
+`--cold-start-timeout`, then gets HTTP 503 with `Retry-After: 1`
+(`"database is being restored from backup"`); the restore keeps running, so
+a retry finds the database ready. The restore downloads the offload snapshot
+(and any later LTX files) with up to `--restore-download-concurrency` range
+requests, verifies the LTX checksums, and checks that the restored file has
+the offload point's TXID and CRC-64. It does not run `PRAGMA
+integrity_check`; the restore endpoint does. The database then becomes
+active, its offload point is cleared, and its backup continues the existing
+chain from the restored TXID, so no snapshot is uploaded.
+
+If the restore fails, or the restored file does not match the offload point,
+no local file is left, the database stays offloaded, the error is logged,
+and requests get HTTP 503; the next request tries again. While a restore
+runs, `DELETE /v1/databases/{id}` returns 503 with `Retry-After`, and
+restore and offload return 409. A shutdown cancels the restores in progress;
+their databases stay offloaded.
+
+At startup the server also deletes the temporary files (`restore-*`) left in
+database directories by restores that did not finish.
 
 ### Recovering a node
 

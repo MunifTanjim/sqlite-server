@@ -20,6 +20,10 @@ type LTXInfo struct {
 	WALSize          int64
 	WALSalt1         uint32
 	WALSalt2         uint32
+	// PostApplyChecksum is the trailer's checksum of the database after
+	// the file is applied; zero when the file tracks none. Only ApplyLTX
+	// sets it.
+	PostApplyChecksum ltx.Checksum
 }
 
 func infoFromHeader(h ltx.Header) LTXInfo {
@@ -80,6 +84,7 @@ func EncodeLTX(w io.Writer, info LTXInfo, pages func(yield func(pgno uint32, dat
 // truncates dst to the file's commit size.
 func ApplyLTX(dst *os.File, r io.Reader) (LTXInfo, error) {
 	dec := ltx.NewDecoder(r)
+	dec.SetRetainPageIndex(false)
 	if err := dec.DecodeHeader(); err != nil {
 		return LTXInfo{}, fmt.Errorf("decode ltx header: %w", err)
 	}
@@ -102,7 +107,9 @@ func ApplyLTX(dst *os.File, r io.Reader) (LTXInfo, error) {
 	if err := dst.Truncate(int64(hdr.Commit) * int64(hdr.PageSize)); err != nil {
 		return LTXInfo{}, err
 	}
-	return infoFromHeader(hdr), nil
+	info := infoFromHeader(hdr)
+	info.PostApplyChecksum = dec.Trailer().PostApplyChecksum
+	return info, nil
 }
 
 // ReadLTXInfo decodes only the header of an LTX file.

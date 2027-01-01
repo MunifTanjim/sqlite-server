@@ -36,7 +36,7 @@ func TestMigratePlan1File(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != 8 {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")
@@ -56,7 +56,7 @@ func TestMigratePlan1File(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != 8 {
 		t.Fatalf("user_version after reopen = %d", v)
 	}
 	d, err = s.GetDatabase(context.Background(), "old")
@@ -65,9 +65,9 @@ func TestMigratePlan1File(t *testing.T) {
 	}
 }
 
-func TestFreshOpenIsVersion6(t *testing.T) {
+func TestFreshOpenIsVersion8(t *testing.T) {
 	s := openTest(t)
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != 8 {
 		t.Fatalf("user_version = %d", v)
 	}
 }
@@ -97,7 +97,7 @@ func TestMigrateV3ToV4SetsUpdatedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != 8 {
 		t.Fatalf("user_version = %d", v)
 	}
 	ctx := context.Background()
@@ -135,7 +135,7 @@ func TestMigration5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != 8 {
 		t.Fatalf("user_version = %d", v)
 	}
 	var flag int
@@ -218,5 +218,41 @@ func TestMigration6FlagsUnpurged(t *testing.T) {
 	b, err := s.GetBackupState(context.Background(), "live")
 	if err != nil || b.TXID != 7 {
 		t.Fatalf("state = %+v, %v", b, err)
+	}
+}
+
+func TestMigrateV6ToV7KeepsRowsActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO databases (id, tenant_id, created_at, max_size_bytes, updated_at) VALUES ('old', 't', 1000, 99, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v := userVersion(t, s); v != 8 {
+		t.Fatalf("user_version = %d", v)
+	}
+	d, err := s.GetDatabase(context.Background(), "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.State != StateActive || d.LastUsedAt != nil || d.OwnerGeneration != 0 || d.MaxSizeBytes != 99 {
+		t.Fatalf("got %+v", d)
 	}
 }

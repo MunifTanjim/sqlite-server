@@ -25,6 +25,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
 	"github.com/MunifTanjim/sqlite-server/internal/metrics"
+	"github.com/MunifTanjim/sqlite-server/internal/tier"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -694,12 +695,16 @@ func TestDeleteManifestMatchesStoredRow(t *testing.T) {
 	}
 }
 
-// blockingPutStore blocks Put until its context ends.
+// blockingPutStore blocks Put and PutIfNotExist until their context ends.
 type blockingPutStore struct{ backup.Store }
 
 func (blockingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func (s blockingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.Put(ctx, key, r)
 }
 
 func TestManifestWriteIsBounded(t *testing.T) {
@@ -729,10 +734,18 @@ type failingPutStore struct {
 }
 
 func (s failingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s failingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s failingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.fail.Load() {
 		return errors.New("injected put failure")
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 func TestAdminManifestFailureLeavesFlag(t *testing.T) {
@@ -821,4 +834,139 @@ func TestUpdateDatabaseSizeCap(t *testing.T) {
 		t.Fatalf("body = %s", rec.Body)
 	}
 	want(t, f.do("PATCH", "/v1/databases/a", `{"max_size_bytes":1048576}`), 200)
+}
+
+// offloadFix is a fixture with backups, a database manager that replicates,
+// and a Tierer.
+func offloadFix(t *testing.T) (*fix, *dbmanager.Manager) {
+	t.Helper()
+	st, err := backup.OpenStore(context.Background(), "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	eng := enginetest.Engine(t)
+	var mgr *dbmanager.Manager
+	var tr *tier.Tierer
+	f := newFixWith(t, func(d *Deps) {
+		svc := backup.NewService(backup.Options{Store: st, Meta: d.Store, Engine: eng, DataDir: dataDir})
+		mgr = dbmanager.New(eng, dataDir, dbmanager.Options{
+			IdleTimeout:  time.Minute,
+			Prepare:      func(ctx context.Context, id string) error { return tr.Prepare(ctx, id) },
+			OnOpen:       svc.Start,
+			BeforeClose:  func(id string, _ engine.DB) { svc.Stop(id) },
+			CanIdleClose: svc.CaughtUp,
+		})
+		tr = tier.New(tier.Options{Store: d.Store, Backups: svc, Manager: mgr, Registry: d.Registry, BucketStore: st, Engine: eng, DataDir: dataDir})
+		d.Backups, d.Manager, d.Tier = svc, mgr, tr
+		t.Cleanup(func() { tr.Close(); mgr.Close(); svc.Close(); st.Close() })
+	})
+	return f, mgr
+}
+
+func TestOffloadEndpoint(t *testing.T) {
+	f, mgr := offloadFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	h, err := mgr.Acquire(context.Background(), "abc", engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := h.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "CREATE TABLE t (v)"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	h.Release()
+
+	want(t, f.do("POST", "/v1/databases/abc/offload", ""), 204)
+	d, err := f.store.GetDatabase(context.Background(), "abc")
+	if err != nil || d.State != meta.StateOffloaded {
+		t.Fatalf("row %+v, %v", d, err)
+	}
+	// Offloading again is a no-op.
+	want(t, f.do("POST", "/v1/databases/abc/offload", ""), 204)
+	// A restore of an offloaded database makes it active again and clears
+	// its offload point.
+	want(t, f.do("POST", "/v1/databases/abc/restore", ""), 200)
+	d, err = f.store.GetDatabase(context.Background(), "abc")
+	if err != nil || d.State != meta.StateActive || d.Offload != nil {
+		t.Fatalf("row after restore %+v, %v", d, err)
+	}
+	h, err = mgr.Acquire(context.Background(), "abc", engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = h.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Execute(context.Background(), engine.Stmt{SQL: "SELECT * FROM t"}, nil); err != nil {
+		t.Fatalf("table lost by the restore: %v", err)
+	}
+	c.Close()
+	h.Release()
+
+	want(t, f.do("POST", "/v1/databases/nope/offload", ""), 404)
+	want(t, f.do("POST", "/v1/databases", `{"id":"fresh","tenant_id":"t1"}`), 201)
+	// A database never opened is opened internally and offloaded too.
+	want(t, f.do("POST", "/v1/databases/fresh/offload", ""), 204)
+}
+
+func TestOffloadEndpointWithoutBackups(t *testing.T) {
+	f := newFix(t)
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	rec := f.do("POST", "/v1/databases/abc/offload", "")
+	want(t, rec, 409)
+	if decode(t, rec)["error"] != "backups are disabled" {
+		t.Fatalf("body %s", rec.Body)
+	}
+	want(t, f.do("POST", "/v1/databases/nope/offload", ""), 404)
+}
+
+// TestRestoreRechecksOffloadUnderExclusive: an offload that lands while the
+// restore waits for the database to close is seen under Exclusive, so the
+// restore marks the row active again instead of leaving files under an
+// offloaded row.
+func TestRestoreRechecksOffloadUnderExclusive(t *testing.T) {
+	f, mgr := offloadFix(t)
+	ctx := context.Background()
+	want(t, f.do("POST", "/v1/databases", `{"id":"abc","tenant_id":"t1"}`), 201)
+	h, err := mgr.Acquire(ctx, "abc", engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- f.do("POST", "/v1/databases/abc/restore", "") }()
+	// The held handle keeps the restore waiting with the id blocked.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h2, err := mgr.Acquire(ctx, "abc", engine.OpenOptions{ManualCheckpoint: true})
+		if errors.Is(err, dbmanager.ErrUnavailable) {
+			break
+		}
+		if err == nil {
+			h2.Release()
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("restore did not block the database")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := f.store.MarkOffloaded(ctx, "abc", meta.OffloadPoint{TXID: 1, Checksum: 1}); err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	select {
+	case rec := <-done:
+		want(t, rec, 200)
+		d, err := f.store.GetDatabase(ctx, "abc")
+		if err != nil || d.State != meta.StateActive || d.Offload != nil {
+			t.Fatalf("row after restore %+v, %v", d, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("restore did not return")
+	}
 }

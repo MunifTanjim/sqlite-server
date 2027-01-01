@@ -19,6 +19,9 @@ import (
 // ErrNotExist is returned by Get and GetRange for a missing key.
 var ErrNotExist = errors.New("backup: object does not exist")
 
+// ErrExists is returned by PutIfNotExist when the key is already stored.
+var ErrExists = errors.New("backup: object exists")
+
 // ObjectInfo describes a stored object.
 type ObjectInfo struct {
 	Key  string
@@ -28,6 +31,9 @@ type ObjectInfo struct {
 // Store is an object store holding backup files.
 type Store interface {
 	Put(ctx context.Context, key string, r io.Reader) error
+	// PutIfNotExist is Put that fails with ErrExists, storing nothing, when
+	// key is already stored.
+	PutIfNotExist(ctx context.Context, key string, r io.Reader) error
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	// List returns objects whose key starts with prefix, sorted by key.
@@ -73,6 +79,14 @@ type bucketStore struct {
 }
 
 func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, nil)
+}
+
+func (s *bucketStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, &blob.WriterOptions{IfNotExist: true})
+}
+
+func (s *bucketStore) put(ctx context.Context, key string, r io.Reader, opts *blob.WriterOptions) error {
 	lane := s.slots
 	if strings.HasSuffix(key, "/manifest.json") {
 		lane = s.manifest
@@ -86,16 +100,18 @@ func (s *bucketStore) Put(ctx context.Context, key string, r io.Reader) error {
 	// Cancelling the context before Close discards a partial write.
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	w, err := s.b.NewWriter(wctx, key, nil)
+	w, err := s.b.NewWriter(wctx, key, opts)
 	if err != nil {
-		return err
+		return mapErr(err)
 	}
 	if _, err := io.Copy(w, r); err != nil {
+		// Close after cancel only reports the abort; the copy error is the
+		// cause, and a precondition failure may surface in Write.
 		cancel()
 		_ = w.Close()
-		return err
+		return mapErr(err)
 	}
-	return w.Close()
+	return mapErr(w.Close())
 }
 
 func (s *bucketStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -164,8 +180,14 @@ func (s *bucketStore) DeletePrefix(ctx context.Context, prefix string) error {
 func (s *bucketStore) Close() error { return s.b.Close() }
 
 func mapErr(err error) error {
-	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+	if err == nil {
+		return nil
+	}
+	switch gcerrors.Code(err) {
+	case gcerrors.NotFound:
 		return fmt.Errorf("%w: %w", ErrNotExist, err)
+	case gcerrors.FailedPrecondition:
+		return fmt.Errorf("%w: %w", ErrExists, err)
 	}
 	return err
 }

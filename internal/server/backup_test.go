@@ -67,6 +67,16 @@ func (f *fixture) count(id string) int {
 	if code != 200 {
 		f.t.Fatalf("count: status %d: %s", code, rec.Body)
 	}
+	n, err := countOf(rec.Body.Bytes())
+	if err != nil {
+		f.t.Fatalf("count body %s: %v", rec.Body, err)
+	}
+	return n
+}
+
+// countOf decodes the result of a pipeline whose first statement is a
+// SELECT count(*).
+func countOf(body []byte) (int, error) {
 	var out struct {
 		Results []struct {
 			Response struct {
@@ -76,14 +86,17 @@ func (f *fixture) count(id string) int {
 			} `json:"response"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		f.t.Fatal(err)
+	if err := json.Unmarshal(body, &out); err != nil {
+		return 0, err
+	}
+	if len(out.Results) == 0 || len(out.Results[0].Response.Result.Rows) == 0 || len(out.Results[0].Response.Result.Rows[0]) == 0 {
+		return 0, fmt.Errorf("no rows")
 	}
 	var n int
 	if _, err := fmt.Sscan(out.Results[0].Response.Result.Rows[0][0].Value, &n); err != nil {
-		f.t.Fatalf("count body %s", rec.Body)
+		return 0, err
 	}
-	return n
+	return n, nil
 }
 
 func (f *fixture) adminReq(method, path, body string) (int, map[string]any) {
@@ -547,11 +560,19 @@ type hangingPutStore struct {
 }
 
 func (s hangingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s hangingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s hangingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.hang.Load() && strings.HasPrefix(key, s.prefix) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // A hung database upload uses up the shutdown deadline in the final syncs. The
@@ -731,6 +752,14 @@ type pausedPutStore struct {
 }
 
 func (s pausedPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s pausedPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s pausedPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	for strings.HasPrefix(key, "dbs/") && s.paused.Load() {
 		select {
 		case <-ctx.Done():
@@ -738,7 +767,7 @@ func (s pausedPutStore) Put(ctx context.Context, key string, r io.Reader) error 
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // While a database's uploads hang, its writes are refused once they have
@@ -811,10 +840,18 @@ type panicPutStore struct {
 }
 
 func (s panicPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s panicPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s panicPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if strings.HasPrefix(key, "dbs/") && s.panicking.Load() {
 		panic("injected put panic")
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // After a database's replicator panics, new streams' writes are refused
@@ -862,6 +899,14 @@ type slowSnapshotStore struct {
 }
 
 func (s slowSnapshotStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s slowSnapshotStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s slowSnapshotStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if strings.Contains(key, fmt.Sprintf("/ltx/%d/", backup.SnapshotLevel)) && s.paused.Load() {
 		select {
 		case s.entered <- struct{}{}:
@@ -875,7 +920,7 @@ func (s slowSnapshotStore) Put(ctx context.Context, key string, r io.Reader) err
 			}
 		}
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // Writes are not refused while a periodic snapshot takes longer than

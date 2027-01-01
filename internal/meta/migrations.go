@@ -51,9 +51,20 @@ SELECT id, 0, 1 FROM databases WHERE purged_at IS NULL
 ON CONFLICT(database_id) DO UPDATE SET manifest_pending = 1;
 `
 
+const schemaV7 = `
+ALTER TABLE databases ADD COLUMN state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','offloaded','released'));
+ALTER TABLE databases ADD COLUMN last_used_at INTEGER;
+ALTER TABLE databases ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;
+`
+
+const schemaV8 = `
+ALTER TABLE databases ADD COLUMN offload_txid INTEGER;
+ALTER TABLE databases ADD COLUMN offload_checksum INTEGER;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

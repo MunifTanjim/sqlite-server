@@ -100,6 +100,18 @@ type Config struct {
 	BackupUploadConcurrency int
 	// DeletedRetention is how long a deleted database's backups are kept.
 	DeletedRetention time.Duration
+	// OffloadAfter is how long a database may go unopened before it is
+	// offloaded to the backup bucket; 0 disables offload. It is ignored
+	// while backups are off.
+	OffloadAfter time.Duration
+	// OffloadConcurrency bounds the offloads the idle sweep runs at once.
+	OffloadConcurrency int
+	// ColdStartTimeout is how long a request waits for an offloaded
+	// database to be restored before it gets a retryable error.
+	ColdStartTimeout time.Duration
+	// RestoreDownloadConcurrency bounds the range requests of a cold start's
+	// restore.
+	RestoreDownloadConcurrency int
 	// LogFormat is the log output format: "text" or "json".
 	LogFormat string
 }
@@ -141,6 +153,11 @@ const (
 	DefaultMaxOpen                 = 10000
 	DefaultDeletedRetention        = 168 * time.Hour
 	DefaultLogFormat               = "text"
+	DefaultOffloadAfter            = 168 * time.Hour
+	DefaultOffloadConcurrency      = 4
+
+	DefaultColdStartTimeout           = 10 * time.Second
+	DefaultRestoreDownloadConcurrency = 8
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -194,6 +211,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxOpen:                 DefaultMaxOpen,
 		DeletedRetention:        DefaultDeletedRetention,
 		LogFormat:               DefaultLogFormat,
+		OffloadAfter:            DefaultOffloadAfter,
+		OffloadConcurrency:      DefaultOffloadConcurrency,
+
+		ColdStartTimeout:           DefaultColdStartTimeout,
+		RestoreDownloadConcurrency: DefaultRestoreDownloadConcurrency,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -242,13 +264,20 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
 	fs.IntVar(&c.BackupUploadConcurrency, "backup-upload-concurrency", c.BackupUploadConcurrency, "maximum backup uploads in flight")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention, "how long a deleted database's backups are kept")
+	fs.DurationVar(&c.OffloadAfter, "offload-after", c.OffloadAfter, "offload a database to the backup bucket after it goes this long unopened; 0 disables (needs --backup-url)")
+	fs.IntVar(&c.OffloadConcurrency, "offload-concurrency", c.OffloadConcurrency, "maximum offloads the idle sweep runs at once")
+	fs.DurationVar(&c.ColdStartTimeout, "cold-start-timeout", c.ColdStartTimeout, "how long a request waits for an offloaded database to be restored before it gets HTTP 503")
+	fs.IntVar(&c.RestoreDownloadConcurrency, "restore-download-concurrency", c.RestoreDownloadConcurrency, "maximum range requests in flight while an offloaded database is restored")
 	fs.StringVar(&c.LogFormat, "log-format", c.LogFormat, `log format: "text" or "json"`)
 
 	// Apply env values as defaults, so explicit flags override them.
+	// explicit records the flags set by either.
 	var envErr error
+	explicit := map[string]bool{}
 	fs.VisitAll(func(f *flag.Flag) {
 		name := "SQLITE_SERVER_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
 		if v := env(name); v != "" {
+			explicit[f.Name] = true
 			if err := f.Value.Set(v); err != nil && envErr == nil {
 				envErr = fmt.Errorf("config: %s: %w", name, err)
 			}
@@ -262,6 +291,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 	}
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("config: unexpected argument %q", fs.Arg(0))
+	}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	// The default applies only with backups; an explicit value needs them.
+	if explicit["offload-after"] && c.OffloadAfter > 0 && c.BackupURL == "" {
+		return Config{}, errors.New("config: offload-after needs backup-url; set offload-after to 0 or set backup-url")
 	}
 	if c.EngineLib == "" {
 		c.EngineLib = capi.DefaultLibPath(capi.Profile(c.Engine))
@@ -305,6 +339,7 @@ func (c Config) validateLimits() error {
 		{"backup-snapshot-interval", c.BackupSnapshotInterval},
 		{"backup-retention", c.BackupRetention},
 		{"deleted-retention", c.DeletedRetention},
+		{"cold-start-timeout", c.ColdStartTimeout},
 	} {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)
@@ -338,10 +373,15 @@ func (c Config) validateLimits() error {
 		{"min-wal-cap", c.MinWALCapBytes},
 		{"max-db-size", c.MaxDBSize},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
+		{"offload-concurrency", int64(c.OffloadConcurrency)},
+		{"restore-download-concurrency", int64(c.RestoreDownloadConcurrency)},
 	} {
 		if n.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)
 		}
+	}
+	if c.OffloadAfter < 0 {
+		return fmt.Errorf("config: offload-after must not be negative, got %s", c.OffloadAfter)
 	}
 	if c.EngineHeapLimit < 0 {
 		return fmt.Errorf("config: engine-heap-limit must not be negative, got %d", c.EngineHeapLimit)

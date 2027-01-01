@@ -34,6 +34,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
 	"github.com/MunifTanjim/sqlite-server/internal/metrics"
+	"github.com/MunifTanjim/sqlite-server/internal/tier"
 	"github.com/MunifTanjim/sqlite-server/internal/version"
 )
 
@@ -61,6 +62,9 @@ type Server struct {
 	backups     *backup.Service
 	backupStore backup.Store
 	metaBackup  *backup.MetaBackup
+	// tier offloads idle databases and records last use; offload is off
+	// when backups are.
+	tier *tier.Tierer
 
 	sinkCloser io.Closer
 	bgCancel   context.CancelFunc
@@ -99,6 +103,9 @@ var flushStatesTimeout = 2 * time.Second
 
 // storageFlushInterval is how often size samples taken on close are written.
 const storageFlushInterval = 5 * time.Second
+
+// offloadSweepInterval is how often idle databases are offloaded.
+const offloadSweepInterval = 10 * time.Minute
 
 // trimInterval is the most often freed engine memory is returned to the OS.
 const trimInterval = 30 * time.Second
@@ -173,14 +180,15 @@ func New(cfg config.Config) (*Server, error) {
 		}
 		backupStore = wrapBackupStore(backupStore)
 		backups = backup.NewService(backup.Options{
-			Store:            backupStore,
-			Meta:             store,
-			Engine:           eng,
-			DataDir:          cfg.DataDir,
-			SyncInterval:     cfg.BackupSyncInterval,
-			SnapshotInterval: cfg.BackupSnapshotInterval,
-			Retention:        cfg.BackupRetention,
-			OnSync:           mx.ObserveBackupSync,
+			Store:             backupStore,
+			Meta:              store,
+			Engine:            eng,
+			DataDir:           cfg.DataDir,
+			SyncInterval:      cfg.BackupSyncInterval,
+			SnapshotInterval:  cfg.BackupSnapshotInterval,
+			Retention:         cfg.BackupRetention,
+			OnSync:            mx.ObserveBackupSync,
+			OnSnapshotFailure: mx.ObserveSnapshotFailure,
 		})
 		metaBackup = &backup.MetaBackup{
 			Store:    backupStore,
@@ -188,12 +196,21 @@ func New(cfg config.Config) (*Server, error) {
 			MetaPath: filepath.Join(cfg.DataDir, "meta.db"),
 		}
 	}
-	// The manager is built before the sampler; OnClose reads s.sampler, which
-	// is set below before any database can open.
+	offloadAfter := cfg.OffloadAfter
+	if backups == nil && offloadAfter > 0 {
+		slog.Info("offload is disabled because backups are off")
+		offloadAfter = 0
+	}
+	// The manager is built before the sampler and the tierer; its hooks read
+	// s.sampler and tr, which are set below before any database can open.
 	var s *Server
+	var tr *tier.Tierer
 	mopts := dbmanager.Options{
 		IdleTimeout: cfg.IdleTimeout,
 		MaxOpen:     cfg.MaxOpen,
+		Prepare:     func(ctx context.Context, id string) error { return tr.Prepare(ctx, id) },
+		// Client opens and closes; an offload's own do not count.
+		OnUse: func(id string) { tr.Touch(id) },
 		OnClose: func(id string) {
 			s.sampleOnClose(id)
 			s.trimmer.Notify()
@@ -205,6 +222,27 @@ func New(cfg config.Config) (*Server, error) {
 		mopts.CanIdleClose = backups.CaughtUp
 	}
 	mgr := dbmanager.New(eng, cfg.DataDir, mopts)
+	tr = tier.New(tier.Options{
+		Store:        store,
+		Backups:      backups,
+		Manager:      mgr,
+		Registry:     reg,
+		BucketStore:  backupStore,
+		Engine:       eng,
+		DataDir:      cfg.DataDir,
+		OffloadAfter: offloadAfter,
+		Concurrency:  cfg.OffloadConcurrency,
+		Metrics:      mx,
+
+		RestoreConcurrency: cfg.RestoreDownloadConcurrency,
+		// s is set before any offload can run.
+		OpenOptions: func(d meta.Database) engine.OpenOptions { return s.openOptions(d) },
+	})
+	// Files left by a crashed offload or restore. A failure is logged: the
+	// files of an offloaded row are never opened, and the next start retries.
+	if err := tr.CleanLeftovers(context.Background()); err != nil {
+		slog.Error("server: clean offload and restore leftovers", "err", err)
+	}
 
 	meter := metering.New(store, sink, metering.Options{FlushInterval: cfg.UsageFlushInterval})
 	s = &Server{
@@ -225,6 +263,7 @@ func New(cfg config.Config) (*Server, error) {
 			RequestTimeout:    cfg.RequestTimeout,
 			OnQuotaRejected:   mx.RejectQuota,
 			MaxUnsynced:       cfg.MaxUnsynced,
+			OnBackupRefused:   mx.RefuseBackupWrite,
 		}),
 		limiter:  newDBLimiter(cfg.MaxConcurrentPerDB),
 		tenants:  newDBLimiter(cfg.MaxConcurrentPerTenant),
@@ -240,6 +279,7 @@ func New(cfg config.Config) (*Server, error) {
 		backups:     backups,
 		backupStore: backupStore,
 		metaBackup:  metaBackup,
+		tier:        tr,
 	}
 	s.registerComponentMetrics()
 	adminH := admin.NewHandler(admin.Deps{
@@ -252,6 +292,7 @@ func New(cfg config.Config) (*Server, error) {
 
 		MaxDBSize:        cfg.MaxDBSize,
 		Backups:          backups,
+		Tier:             tr,
 		BackupRetention:  cfg.BackupRetention,
 		DeletedRetention: cfg.DeletedRetention,
 	}, cfg.AdminToken)
@@ -297,6 +338,7 @@ func (s *Server) registerComponentMetrics() {
 		return
 	}
 	m.RegisterBackups()
+	s.registerTieringMetrics()
 	m.GaugeFunc("sqlite_server_backup_states_queued", "Backup-state saves waiting for the metadata writer.",
 		func() float64 { return float64(s.store.QueuedBackupStates()) })
 	m.GaugeFunc("sqlite_server_backup_manifests_pending", "Manifests the last sweep left pending.",
@@ -308,6 +350,57 @@ func (s *Server) registerComponentMetrics() {
 				return 0
 			}
 			return float64(t.UnixNano()) / 1e9
+		})
+}
+
+// ownedCountTTL is how long the owned and offloaded counts are reused. A
+// variable so tests can disable the cache.
+var ownedCountTTL = 10 * time.Second
+
+// registerTieringMetrics exports the tiering counters and the backup lag.
+// It is called only when backups are enabled.
+func (s *Server) registerTieringMetrics() {
+	m := s.metrics
+	stats := s.tier.Stats
+	m.CounterFunc("sqlite_server_offloads_total", "Databases offloaded to the bucket.",
+		func() float64 { return float64(stats().Offloads) })
+	m.CounterFunc("sqlite_server_offload_failures_total", "Offloads that started and failed; the database stays local.",
+		func() float64 { return float64(stats().OffloadFailures) })
+	m.CounterFunc("sqlite_server_cold_starts_total", "Offloaded databases restored on a request.",
+		func() float64 { return float64(stats().ColdStarts) })
+	m.CounterFunc("sqlite_server_cold_start_failures_total", "Cold starts whose restore ran and failed.",
+		func() float64 { return float64(stats().ColdStartFailures) })
+	m.CounterFunc("sqlite_server_cold_start_refusals_total", "Cold starts refused because the database was busy or deleted; not failures.",
+		func() float64 { return float64(stats().ColdStartRefusals) })
+
+	var mu sync.Mutex
+	var owned, offloaded int
+	var at time.Time
+	counts := func() (int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !at.IsZero() && time.Since(at) < ownedCountTTL {
+			return owned, offloaded
+		}
+		o, off, err := s.store.CountOwned(context.Background())
+		if err != nil {
+			slog.Warn("server: count owned databases for metrics", "err", err)
+			return owned, offloaded
+		}
+		owned, offloaded, at = o, off, time.Now()
+		return owned, offloaded
+	}
+	m.GaugeFunc("sqlite_server_databases_owned", "Live databases this node owns, active or offloaded; cached for up to 10s.",
+		func() float64 { o, _ := counts(); return float64(o) })
+	m.GaugeFunc("sqlite_server_databases_offloaded", "Live databases offloaded to the bucket; cached for up to 10s.",
+		func() float64 { _, o := counts(); return float64(o) })
+	m.GaugeFunc("sqlite_server_oldest_unsynced_write_age_seconds", "Largest age of unshipped WAL frames over open databases.",
+		func() float64 {
+			var oldest time.Duration
+			for _, id := range s.manager.OpenIDs() {
+				oldest = max(oldest, s.backups.UnsyncedAge(id))
+			}
+			return oldest.Seconds()
 		})
 }
 
@@ -473,6 +566,15 @@ func withDefaults(cfg config.Config) config.Config {
 	if cfg.DeletedRetention <= 0 {
 		cfg.DeletedRetention = config.DefaultDeletedRetention
 	}
+	if cfg.OffloadConcurrency <= 0 {
+		cfg.OffloadConcurrency = config.DefaultOffloadConcurrency
+	}
+	if cfg.ColdStartTimeout <= 0 {
+		cfg.ColdStartTimeout = config.DefaultColdStartTimeout
+	}
+	if cfg.RestoreDownloadConcurrency <= 0 {
+		cfg.RestoreDownloadConcurrency = config.DefaultRestoreDownloadConcurrency
+	}
 	return cfg
 }
 
@@ -621,43 +723,57 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
+	// Restored before the slots are taken, so requests waiting for the
+	// same cold start do not run out of slot wait.
+	if db.State == meta.StateOffloaded {
+		if err := s.coldStart(ctx, id); err != nil {
+			s.writeColdStartErr(w, id, err)
+			return
+		}
+	}
 	// The slots are held until the hrana handler returns, so they cover the
-	// whole response, including a streamed cursor. The database slot comes
-	// first, so requests queued on a busy database hold no tenant slot.
-	// Every request takes them in this order.
+	// whole response, including a streamed cursor.
 	tenant := tenantKey(db)
-	slotDeadline := time.Now().Add(s.slotWait)
-	releaseSlot, ok := s.limiter.acquire(ctx, id, s.slotWait)
-	if !ok {
-		s.metrics.RejectConcurrency("database")
-		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this database")
-		return
+	var h *dbmanager.Handle
+	var releaseSlots func()
+	for attempt := 0; ; attempt++ {
+		release, ok := s.takeSlots(ctx, w, id, tenant)
+		if !ok {
+			return
+		}
+		h, err = s.manager.Acquire(ctx, id, s.openOptions(db))
+		if attempt > 0 || !errors.Is(err, tier.ErrOffloaded) {
+			releaseSlots = release
+			break
+		}
+		// Offloaded after the row was read: restore it without holding
+		// the slots, then take them again and retry once.
+		release()
+		if err := s.coldStart(ctx, id); err != nil {
+			s.writeColdStartErr(w, id, err)
+			return
+		}
 	}
-	defer releaseSlot()
-	releaseTenant, ok := s.tenants.acquire(ctx, tenant, time.Until(slotDeadline))
-	if !ok {
-		s.metrics.RejectConcurrency("tenant")
-		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this tenant")
-		return
-	}
-	defer releaseTenant()
-	h, err := s.manager.Acquire(ctx, id, engine.OpenOptions{
-		MaxPageCount:     maxPageCount(db.MaxSizeBytes),
-		ManualCheckpoint: s.backups != nil,
-		MaxValueBytes:    s.cfg.MaxValueBytes,
-		MaxSQLBytes:      s.cfg.MaxRequestBytes,
-		MaxWALFactor:     s.cfg.MaxWALFactor,
-		MinWALCapBytes:   s.cfg.MinWALCapBytes,
-		OnWriteWait:      s.metrics.ObserveWriteWait,
-	})
+	defer releaseSlots()
 	if err != nil {
 		if errors.Is(err, dbmanager.ErrUnavailable) {
 			w.Header().Set("Retry-After", "1")
 			writeErr(w, http.StatusServiceUnavailable, "database is being restored")
 			return
 		}
+		if errors.Is(err, tier.ErrOffloaded) {
+			w.Header().Set("Retry-After", "1")
+			writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
+			return
+		}
 		if errors.Is(err, dbmanager.ErrClosed) {
 			writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+			return
+		}
+		if errors.Is(err, tier.ErrReleased) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "database is not on this node", "code": "database_not_on_node"})
 			return
 		}
 		slog.Error("client: acquire database", "db", id, "err", err)
@@ -676,6 +792,72 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 	s.hrana.ServeHTTP(sw, r2)
 	if r.Method == http.MethodPost && sw.ok() && isStreamPath(rest) {
 		s.meter.MarkActive(id)
+	}
+}
+
+// takeSlots takes the database slot of id, then the tenant slot, within
+// slotWait. The database slot comes first, so requests queued on a busy
+// database hold no tenant slot; every request takes them in this order. On
+// failure it answers the request and returns false.
+func (s *Server) takeSlots(ctx context.Context, w http.ResponseWriter, id, tenant string) (release func(), ok bool) {
+	slotDeadline := time.Now().Add(s.slotWait)
+	releaseSlot, ok := s.limiter.acquire(ctx, id, s.slotWait)
+	if !ok {
+		s.metrics.RejectConcurrency("database")
+		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this database")
+		return nil, false
+	}
+	releaseTenant, ok := s.tenants.acquire(ctx, tenant, time.Until(slotDeadline))
+	if !ok {
+		releaseSlot()
+		s.metrics.RejectConcurrency("tenant")
+		writeErr(w, http.StatusServiceUnavailable, "too many concurrent requests for this tenant")
+		return nil, false
+	}
+	return func() { releaseTenant(); releaseSlot() }, true
+}
+
+// coldStart restores the offloaded database id, waiting at most
+// --cold-start-timeout. The restore goes on after the wait ends.
+func (s *Server) coldStart(ctx context.Context, id string) error {
+	cctx, cancel := context.WithTimeout(ctx, s.cfg.ColdStartTimeout)
+	defer cancel()
+	return s.tier.Ensure(cctx, id)
+}
+
+// writeColdStartErr answers a request whose cold start did not complete.
+// The tierer has logged a failed restore.
+func (s *Server) writeColdStartErr(w http.ResponseWriter, id string, err error) {
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "database not found")
+	case errors.Is(err, dbmanager.ErrClosed):
+		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+	case errors.Is(err, tier.ErrBackupsDisabled):
+		writeErr(w, http.StatusServiceUnavailable, "database is offloaded and backups are disabled")
+	case errors.Is(err, tier.ErrColdStartPending):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
+	case errors.Is(err, tier.ErrBusy), errors.Is(err, dbmanager.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "database is busy")
+	default:
+		slog.Warn("client: cold start failed", "db", id, "err", err)
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "database could not be restored from backup")
+	}
+}
+
+// openOptions returns the options database db is opened with.
+func (s *Server) openOptions(db meta.Database) engine.OpenOptions {
+	return engine.OpenOptions{
+		MaxPageCount:     maxPageCount(db.MaxSizeBytes),
+		ManualCheckpoint: s.backups != nil,
+		MaxValueBytes:    s.cfg.MaxValueBytes,
+		MaxSQLBytes:      s.cfg.MaxRequestBytes,
+		MaxWALFactor:     s.cfg.MaxWALFactor,
+		MinWALCapBytes:   s.cfg.MinWALCapBytes,
+		OnWriteWait:      s.metrics.ObserveWriteWait,
 	}
 }
 
@@ -807,6 +989,10 @@ func (s *Server) Serve(ctx context.Context, cl, al net.Listener) error {
 	go func() { defer s.bg.Done(); s.runStorageFlush(bgCtx) }()
 	s.bg.Add(1)
 	go func() { defer s.bg.Done(); s.trimmer.Run(bgCtx) }()
+	if s.tier.Enabled() {
+		s.bg.Add(1)
+		go func() { defer s.bg.Done(); s.runOffloadSweep(bgCtx) }()
+	}
 
 	errc := make(chan error, 2)
 	go func() { errc <- s.client.Serve(cl) }()
@@ -866,7 +1052,27 @@ func (s *Server) runStorageFlush(ctx context.Context) {
 			if err := s.sampler.Flush(fctx); err != nil && ctx.Err() == nil {
 				slog.Error("metering: flush storage samples", "err", err)
 			}
+			if err := s.tier.FlushTouches(fctx); err != nil && ctx.Err() == nil {
+				slog.Error("tier: flush last-use times", "err", err)
+			}
 			cancel()
+		}
+	}
+}
+
+// runOffloadSweep offloads idle databases every offloadSweepInterval until
+// ctx ends.
+func (s *Server) runOffloadSweep(ctx context.Context) {
+	t := time.NewTicker(offloadSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := s.tier.Sweep(ctx); err != nil && ctx.Err() == nil {
+				slog.Error("tier: offload sweep", "err", err)
+			}
 		}
 	}
 }
@@ -888,6 +1094,8 @@ func (s *Server) doCloseResources() error {
 		s.bgCancel()
 		s.bg.Wait()
 	}
+	// Cold starts hold the manager and write to the store: end them first.
+	s.tier.Close()
 	var errs []error
 	deadline := time.Now().Add(s.cfg.ShutdownTimeout)
 	if ns := s.shutdownDeadline.Load(); ns != 0 {
@@ -928,6 +1136,10 @@ func (s *Server) doCloseResources() error {
 	defer scancel()
 	if err := s.sampler.Flush(sfctx); err != nil {
 		errs = append(errs, fmt.Errorf("server: flush storage samples: %w", err))
+	}
+	// The closes above touched last use.
+	if err := s.tier.FlushTouches(sfctx); err != nil {
+		errs = append(errs, fmt.Errorf("server: flush last-use times: %w", err))
 	}
 	if err := s.meter.Close(fctx); err != nil {
 		slog.Warn("server: flush usage at shutdown", "err", err)

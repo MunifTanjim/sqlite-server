@@ -49,6 +49,12 @@ type Options struct {
 	// databases are never closed, so the limit can be exceeded if all open
 	// databases are in use. Default 10000.
 	MaxOpen int
+	// Prepare, if set, is called before each open, outside the manager
+	// lock, with the opening Acquire's context; an error fails the opening
+	// Acquire, and the Acquires waiting on it, without touching the files.
+	// Exclusive holds the id closed, so a state Prepare reads that changes
+	// only under Exclusive cannot change between the check and the open.
+	Prepare func(ctx context.Context, id string) error
 	// OnOpen, if set, is called once after each successful open, outside the
 	// manager lock, before the opening Acquire returns. Other Acquires of the
 	// same id wait for it.
@@ -65,6 +71,11 @@ type Options struct {
 	// idle database; false defers the close to a later tick. It runs outside
 	// the manager lock. Eviction at MaxOpen and Close do not consult it.
 	CanIdleClose func(id string) bool
+	// OnUse, if set, is called outside the manager lock when Acquire (not
+	// AcquireInternal) opens a database, and after a database closes if
+	// Acquire returned a handle to it since it opened. Internal opens and
+	// closes alone do not call it.
+	OnUse func(id string)
 }
 
 type entry struct {
@@ -78,6 +89,9 @@ type entry struct {
 	ready    chan struct{} // closed when the open attempt finishes
 	err      error         // open error, valid after ready is closed
 	closed   chan struct{} // closed after the entry's db has been closed
+	// used is set when Acquire, not AcquireInternal, returns a handle to
+	// this open of the database. Guarded by Manager.mu.
+	used bool
 
 	poolMu     sync.Mutex
 	pool       []engine.Conn // idle connections, all in autocommit
@@ -256,6 +270,8 @@ type Manager struct {
 	maxOpen      int
 	onClose      func(id string)
 	onOpen       func(id string, db engine.DB)
+	onUse        func(id string)
+	prepare      func(ctx context.Context, id string) error
 	beforeClose  func(id string, db engine.DB)
 	canIdleClose func(id string) bool
 	poolIdleTO   time.Duration
@@ -311,6 +327,8 @@ func New(e engine.Engine, dataDir string, o Options) *Manager {
 		maxOpen:      o.MaxOpen,
 		onClose:      o.OnClose,
 		onOpen:       o.OnOpen,
+		onUse:        o.OnUse,
+		prepare:      o.Prepare,
 		beforeClose:  o.BeforeClose,
 		canIdleClose: o.CanIdleClose,
 		poolIdleTO:   poolIdleTimeout,
@@ -337,6 +355,16 @@ type Handle struct {
 // database is already open, it is reused and opts is ignored (options derive
 // from the same metadata record, so they are expected to match).
 func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
+	return m.acquire(ctx, id, opts, false)
+}
+
+// AcquireInternal is Acquire for the server's own use of a database, as an
+// offload's: it does not count as a use for OnUse.
+func (m *Manager) AcquireInternal(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
+	return m.acquire(ctx, id, opts, true)
+}
+
+func (m *Manager) acquire(ctx context.Context, id string, opts engine.OpenOptions, internal bool) (*Handle, error) {
 	if !meta.ValidID(id) {
 		return nil, meta.ErrInvalidID
 	}
@@ -355,7 +383,7 @@ func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOption
 		}
 		e := m.entries[id]
 		if e == nil {
-			return m.openNew(ctx, id, opts) // returns with mu released
+			return m.openNew(ctx, id, opts, internal) // returns with mu released
 		}
 		if e.removed {
 			closed := e.closed
@@ -368,6 +396,9 @@ func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOption
 			}
 		}
 		e.refs++
+		if !internal {
+			e.used = true
+		}
 		m.unlistIdle(e)
 		ready := e.ready
 		m.mu.Unlock()
@@ -387,9 +418,10 @@ func (m *Manager) Acquire(ctx context.Context, id string, opts engine.OpenOption
 }
 
 // openNew is called with m.mu held and releases it.
-func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOptions) (*Handle, error) {
+func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOptions, internal bool) (*Handle, error) {
 	e := &entry{
 		id:        id,
+		used:      !internal,
 		refs:      1,
 		ready:     make(chan struct{}),
 		closed:    make(chan struct{}),
@@ -400,7 +432,14 @@ func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOption
 	m.mu.Unlock()
 	m.finishAll(evicted)
 
-	db, err := m.open(id, opts)
+	var db engine.DB
+	var err error
+	if m.prepare != nil {
+		err = m.prepare(ctx, id)
+	}
+	if err == nil {
+		db, err = m.open(id, opts)
+	}
 	if err == nil {
 		m.opens.Add(1)
 	}
@@ -421,6 +460,9 @@ func (m *Manager) openNew(ctx context.Context, id string, opts engine.OpenOption
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if !internal && m.onUse != nil {
+		m.onUse(id)
 	}
 	return &Handle{m: m, e: e}, nil
 }
@@ -472,6 +514,12 @@ func (m *Manager) finish(p pendingClose) {
 		m.closes.Add(1)
 		if m.onClose != nil {
 			m.onClose(p.e.id)
+		}
+		m.mu.Lock()
+		used := p.e.used
+		m.mu.Unlock()
+		if used && m.onUse != nil {
+			m.onUse(p.e.id)
 		}
 	}
 	m.mu.Lock()

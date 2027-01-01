@@ -218,3 +218,39 @@ func TestPurgeSkipsUndeletedDatabase(t *testing.T) {
 		t.Fatalf("row count %d, want 1", n)
 	}
 }
+
+func TestPurgeIDSkipsReleased(t *testing.T) {
+	f := backupFixture(t)
+	ctx := context.Background()
+	f.createDB("rel")
+	f.mustSQL("rel", "CREATE TABLE t (v)", "INSERT INTO t VALUES (1)")
+	f.waitSynced("rel")
+	if err := f.s.store.DeleteDatabase(ctx, "rel", time.Now().Add(-30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.manager.Remove("rel"); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(-f.s.cfg.DeletedRetention)
+	ids, err := f.s.store.ListPurgeable(ctx, cutoff)
+	if err != nil || len(ids) != 1 || ids[0] != "rel" {
+		t.Fatalf("purgeable: %v, %v", ids, err)
+	}
+	if err := f.s.store.SetState(ctx, "rel", meta.StateReleased); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.purgeID(ctx, "rel", cutoff, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.dbDir("rel")); err != nil {
+		t.Fatalf("local files removed: %v", err)
+	}
+	objs, err := f.s.backupStore.List(ctx, backup.DBRoot("rel")+"/")
+	if err != nil || len(objs) == 0 {
+		t.Fatalf("bucket objects: %d, %v", len(objs), err)
+	}
+	d, err := f.s.store.GetDatabaseIncludingDeleted(ctx, "rel")
+	if err != nil || d.PurgedAt != nil {
+		t.Fatalf("marked purged: %+v, %v", d, err)
+	}
+}
