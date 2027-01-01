@@ -165,9 +165,12 @@ func (s *Store) ManifestPending(ctx context.Context, id string) (pending bool, g
 	return p != 0, gen, err
 }
 
-// ListManifestPending returns the ids flagged by MarkManifestPending, in id order.
+// ListManifestPending returns the ids flagged by MarkManifestPending, in id
+// order. Released databases are left out: their manifest belongs to the node
+// that owns them, so their flag stays set and is never written.
 func (s *Store) ListManifestPending(ctx context.Context) ([]string, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT database_id FROM backups WHERE manifest_pending = 1 ORDER BY database_id`)
+	rows, err := s.r.QueryContext(ctx, `SELECT b.database_id FROM backups b LEFT JOIN databases d ON d.id = b.database_id
+		WHERE b.manifest_pending = 1 AND COALESCE(d.state, '') != 'released' ORDER BY b.database_id`)
 	if err != nil {
 		return nil, err
 	}

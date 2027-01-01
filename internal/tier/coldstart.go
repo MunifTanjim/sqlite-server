@@ -2,6 +2,7 @@ package tier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -18,8 +19,14 @@ import (
 // other operation on id touches its files meanwhile; it keeps running when
 // ctx ends, and Ensure then returns ErrColdStartPending. A failed cold start
 // returns its error to every waiter and leaves the row offloaded with no
-// local files; the next Ensure starts a new one.
+// local files; the next Ensure starts a new one. Before the restore, the
+// cold start runs the ownership check (see CheckOwner); a database another
+// node owns returns ErrNotOnNode, and one whose record cannot be read
+// returns ErrOwnerUnchecked and stays offloaded. Ensure also retries, in the
+// background and at most once every ownerRecheckInterval, the ownership
+// check of an open database whose check could not read the record.
 func (t *Tierer) Ensure(ctx context.Context, id string) error {
+	t.recheckOwner(id)
 	t.mu.Lock()
 	f := t.flights[id]
 	t.mu.Unlock()
@@ -122,6 +129,9 @@ func (t *Tierer) coldStart(id string) error {
 		case d.State != meta.StateOffloaded:
 			return nil
 		}
+		if err := t.verifyOwner(ctx, d, true); err != nil {
+			return err
+		}
 		restored = true
 		return t.restoreOffloaded(ctx, d)
 	})
@@ -129,6 +139,10 @@ func (t *Tierer) coldStart(id string) error {
 	// ErrUnavailable while another operation holds the id or ErrNotFound
 	// for a row deleted first, is not.
 	switch {
+	case err != nil && restored && errors.Is(err, backup.ErrNoBackup):
+		t.coldStartFailures.Add(1)
+		slog.Error("tier: cold start failed: the database has no backup in the bucket; it stays offloaded", "db", id)
+		return err
 	case err != nil && restored:
 		t.coldStartFailures.Add(1)
 		slog.Error("tier: cold start failed; the database stays offloaded", "db", id, "error", err)

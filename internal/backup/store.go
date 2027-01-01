@@ -405,7 +405,7 @@ func (s *bucketStore) ListDirs(ctx context.Context, prefix string) ([]string, er
 }
 
 func (s *bucketStore) Delete(ctx context.Context, key string) error {
-	return s.b.Delete(ctx, key)
+	return mapErr(s.b.Delete(ctx, key))
 }
 
 func (s *bucketStore) DeletePrefix(ctx context.Context, prefix string) error {

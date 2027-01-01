@@ -318,6 +318,10 @@ func (m *Meter) load(ctx context.Context, k key) (Status, error) {
 			return Status{}, err
 		}
 		u, err := m.st.GetUsage(ctx, k.db, k.month)
+		if errors.Is(err, meta.ErrNotFound) {
+			// Released: the new owner enforces its quotas.
+			return Status{}, nil
+		}
 		if err != nil {
 			return Status{}, err
 		}

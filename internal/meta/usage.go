@@ -122,18 +122,30 @@ func scanUsage(r interface{ Scan(...any) error }, month string) (Usage, error) {
 	return u, nil
 }
 
-// GetUsage returns zero counters when the database has no usage row for the month.
+// GetUsage returns zero counters when the database has no usage row for the
+// month. It returns ErrNotFound for a released database: its usage is
+// reported by the node that owns it.
 func (s *Store) GetUsage(ctx context.Context, id, month string) (Usage, error) {
-	u, err := scanUsage(s.r.QueryRowContext(ctx, usageSelect+` WHERE d.id = ?`, month, id), month)
+	u, err := scanUsage(s.r.QueryRowContext(ctx, usageSelect+` WHERE d.id = ? AND d.state != 'released'`, month, id), month)
 	if errors.Is(err, sql.ErrNoRows) {
+		var released bool
+		err := s.r.QueryRowContext(ctx, `SELECT 1 FROM databases WHERE id = ? AND state = 'released'`, id).Scan(&released)
+		switch {
+		case err == nil:
+			return Usage{}, ErrNotFound
+		case !errors.Is(err, sql.ErrNoRows):
+			return Usage{}, err
+		}
 		return Usage{DatabaseID: id, Month: month}, nil
 	}
 	return u, err
 }
 
-// ListUsage returns every non-deleted database plus deleted databases that have usage in the month.
+// ListUsage returns every non-deleted database plus deleted databases that
+// have usage in the month. Released databases are left out: the node that
+// owns them reports their usage.
 func (s *Store) ListUsage(ctx context.Context, month, tenantID string) ([]Usage, error) {
-	q := usageSelect + ` WHERE (d.deleted_at IS NULL OR u.database_id IS NOT NULL)`
+	q := usageSelect + ` WHERE (d.deleted_at IS NULL OR u.database_id IS NOT NULL) AND d.state != 'released'`
 	args := []any{month}
 	if tenantID != "" {
 		q += ` AND d.tenant_id = ?`

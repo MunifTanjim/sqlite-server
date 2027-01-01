@@ -12,18 +12,17 @@ import (
 
 	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
-	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/logging"
 )
 
-// recoverNode rebuilds an empty data directory from a backup bucket.
+// recoverNode rebuilds the meta database of a node in an empty data
+// directory from a backup bucket, marking the node's databases offloaded.
 func recoverNode(args []string) error {
 	fs := flag.NewFlagSet("recover", flag.ContinueOnError)
 	url := fs.String("backup-url", "", "backup bucket URL (required)")
-	nodeID := fs.String("node-id", "", "id of the node whose meta backup is restored (required)")
+	nodeID := fs.String("node-id", "", "id of the node to recover; its old VM must be confirmed terminated (required)")
 	dataDir := fs.String("data-dir", "", "data directory to rebuild; it must not hold a meta.db (required)")
-	lib := fs.String("engine-lib", "", "path of the engine library (default lib/<os>_<arch>/ for the sqlite engine)")
-	retention := fs.Duration("deleted-retention", config.DefaultDeletedRetention, "restore databases deleted within this long")
+	retention := fs.Duration("deleted-retention", config.DefaultDeletedRetention, "recover databases deleted within this long")
 	logFormat := fs.String("log-format", envOr("SQLITE_SERVER_LOG_FORMAT", config.DefaultLogFormat), `log format: "text" or "json"`)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -40,9 +39,6 @@ func recoverNode(args []string) error {
 	if *retention <= 0 {
 		return fmt.Errorf("recover: --deleted-retention must be positive, got %s", *retention)
 	}
-	if *lib == "" {
-		*lib = capi.DefaultLibPath(capi.ProfileSQLite)
-	}
 	logger, err := logging.New(*logFormat, os.Stderr)
 	if err != nil {
 		return fmt.Errorf("recover: --log-format: %w", err)
@@ -51,10 +47,6 @@ func recoverNode(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	l, err := capi.Load(*lib, capi.ProfileSQLite)
-	if err != nil {
-		return fmt.Errorf("recover: load engine library %w (build it with %q)", err, "make engine")
-	}
 	st, err := backup.OpenStore(ctx, *url, 0)
 	if err != nil {
 		return fmt.Errorf("recover: %w", err)
@@ -63,22 +55,26 @@ func recoverNode(args []string) error {
 
 	rep, err := backup.Recover(ctx, backup.RecoverOptions{
 		Store:            st,
-		Engine:           capi.New(l),
 		NodeID:           *nodeID,
 		DataDir:          *dataDir,
 		DeletedRetention: *retention,
 		Now:              time.Now,
 	})
-	fmt.Printf("restored: %d\n", len(rep.Restored))
-	for _, id := range rep.Restored {
-		fmt.Println("  " + id)
+	if err != nil {
+		// Recover removed any meta database it created, so it can run again.
+		return err
 	}
-	fmt.Printf("skipped: %d\n", len(rep.Skipped))
-	for _, id := range rep.Skipped {
-		fmt.Println("  " + id)
+	for _, l := range []struct {
+		name string
+		ids  []string
+	}{{"offloaded", rep.Offloaded}, {"added from manifests", rep.Added}, {"released", rep.Released}, {"skipped", rep.Skipped}} {
+		fmt.Printf("%s: %d\n", l.name, len(l.ids))
+		for _, id := range l.ids {
+			fmt.Println("  " + id)
+		}
 	}
 	fmt.Printf("reconciled from manifests: %d\n", rep.Reconciled)
-	return err
+	return nil
 }
 
 func envOr(name, def string) string {

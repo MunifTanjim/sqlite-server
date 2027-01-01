@@ -15,6 +15,9 @@ var (
 	ErrNotFound  = errors.New("not found")
 	ErrExists    = errors.New("already exists")
 	ErrInvalidID = errors.New("invalid database id")
+	// ErrChanged is returned by MarkReleased when the row or its tokens
+	// changed after the caller read the manifest generation.
+	ErrChanged = errors.New("changed")
 )
 
 // Database states. An offloaded database lives only in the backup bucket; a
@@ -45,8 +48,15 @@ type Database struct {
 	// before ownership records.
 	OwnerGeneration int64
 	// Offload is where the last offload left the database's backup; nil if
-	// it was never offloaded. MarkRestored clears it; SetState keeps it.
+	// it was never offloaded. MarkRestored clears it; SetState keeps it. A
+	// released row holds the point it was released at here.
 	Offload *OffloadPoint
+	// OwnedElsewhere is set on a released row that became a tombstone
+	// because its ownership record named another node, not by a release.
+	OwnedElsewhere bool
+	// PurgeStartedAt is set by MarkPurging before a purge deletes the
+	// backup, and stays until the row is purged; nil otherwise.
+	PurgeStartedAt *time.Time
 }
 
 // OffloadPoint is the backup an offload left: the TXID of its snapshot and
@@ -187,15 +197,15 @@ func (s *Store) CreateDatabase(ctx context.Context, d Database) error {
 	return tx.Commit()
 }
 
-const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum`
+const dbCols = `id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation, offload_txid, offload_checksum, owned_elsewhere, purge_started_at`
 
 func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	var d Database
 	var created, updated int64
-	var deleted, sampled, purged, lastUsed, offTXID, offSum sql.NullInt64
+	var deleted, sampled, purged, lastUsed, offTXID, offSum, purging sql.NullInt64
 	if err := r.Scan(&d.ID, &d.TenantID, &created, &deleted, &d.MaxSizeBytes,
 		&d.RowsReadQuota, &d.RowsWrittenQuota, &d.StorageBytes, &sampled, &purged, &updated,
-		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum); err != nil {
+		&d.State, &lastUsed, &d.OwnerGeneration, &offTXID, &offSum, &d.OwnedElsewhere, &purging); err != nil {
 		return Database{}, err
 	}
 	if offTXID.Valid && offSum.Valid {
@@ -207,6 +217,7 @@ func scanDatabase(r interface{ Scan(...any) error }) (Database, error) {
 	d.StorageSampledAt = toTimePtr(sampled)
 	d.PurgedAt = toTimePtr(purged)
 	d.LastUsedAt = toTimePtr(lastUsed)
+	d.PurgeStartedAt = toTimePtr(purging)
 	return d, nil
 }
 
@@ -419,6 +430,238 @@ func (s *Store) MarkRestored(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
+// MarkReleased sets the live active or offloaded database id to released,
+// records p (nil clears it) as its release point and clears its manifest
+// flag, since the caller has just written the release manifest. It does so
+// only if the manifest generation is still gen, as read by ManifestPending
+// before the manifest was built; otherwise it returns ErrChanged and changes
+// nothing. It returns ErrNotFound when id is unknown, deleted, purged or
+// already released.
+func (s *Store) MarkReleased(ctx context.Context, id string, p *OffloadPoint, gen int64) error {
+	defer s.dbs.remove(id)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var cur int64
+	err = tx.QueryRowContext(ctx, `SELECT manifest_gen FROM backups WHERE database_id = ?`, id).Scan(&cur)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if cur != gen {
+		return ErrChanged
+	}
+	txid, sum := pointArgs(p)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE databases SET state = 'released', offload_txid = ?, offload_checksum = ?, owned_elsewhere = 0
+		WHERE id = ? AND state IN ('active', 'offloaded') AND deleted_at IS NULL AND purged_at IS NULL`,
+		txid, sum, id)
+	if err := requireAffected(res, err); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE backups SET manifest_pending = 0 WHERE database_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkTombstone turns database id, deleted or not, into a released
+// tombstone without a release point. ownedElsewhere records that its
+// ownership record names another node, so this node never writes that record.
+// It returns ErrNotFound for an unknown id.
+func (s *Store) MarkTombstone(ctx context.Context, id string, ownedElsewhere bool) error {
+	defer s.dbs.remove(id)
+	res, err := s.w.ExecContext(ctx,
+		`UPDATE databases SET state = 'released', offload_txid = NULL, offload_checksum = NULL, owned_elsewhere = ? WHERE id = ?`,
+		ownedElsewhere, id)
+	return requireAffected(res, err)
+}
+
+// RemoveDatabase deletes the row of database id with its tokens and usage
+// rows, for a create that failed after the row was inserted. Its backup
+// state is left to DeleteBackupState, which orders the delete after queued
+// saves. A missing row is not an error.
+func (s *Store) RemoveDatabase(ctx context.Context, id string) error {
+	defer s.dbs.remove(id)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var jtis []string
+	rows, err := tx.QueryContext(ctx, `SELECT jti FROM tokens WHERE database_id = ?`, id)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var jti string
+		if err := rows.Scan(&jti); err != nil {
+			rows.Close()
+			return err
+		}
+		jtis = append(jtis, jti)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	defer s.toks.remove(jtis...)
+	for _, q := range []string{
+		`DELETE FROM tokens WHERE database_id = ?`,
+		`DELETE FROM usage WHERE database_id = ?`,
+		`DELETE FROM databases WHERE id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MarkRecoveredOffloaded sets database id, deleted or not, to offloaded
+// with no offload point, for a recover: the node it was recovered from may
+// have shipped writes after the point was recorded. It returns ErrNotFound
+// when id is unknown, purged or released.
+func (s *Store) MarkRecoveredOffloaded(ctx context.Context, id string) error {
+	defer s.dbs.remove(id)
+	res, err := s.w.ExecContext(ctx,
+		`UPDATE databases SET state = 'offloaded', offload_txid = NULL, offload_checksum = NULL
+		WHERE id = ? AND purged_at IS NULL AND state != 'released'`, id)
+	return requireAffected(res, err)
+}
+
+// MergeTokens adds to database dbID the tokens of toks it lacks and the
+// revocations of toks it lacks, without removing or un-revoking any token.
+// A jti held by another database is left as it is. It does not flag the
+// manifest, which toks came from.
+func (s *Store) MergeTokens(ctx context.Context, dbID string, toks []Token) error {
+	if len(toks) == 0 {
+		return nil
+	}
+	jtis := make([]string, 0, len(toks))
+	for _, t := range toks {
+		jtis = append(jtis, t.JTI)
+	}
+	defer s.toks.remove(jtis...)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, t := range toks {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, '', ?, ?, ?, ?)`,
+			t.JTI, dbID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt)); err != nil {
+			return err
+		}
+		if t.RevokedAt != nil {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE tokens SET revoked_at = ? WHERE jti = ? AND database_id = ? AND revoked_at IS NULL`,
+				ms(*t.RevokedAt), t.JTI, dbID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// SetOwnerGeneration records that this node holds generation gen of the
+// ownership record of database id, deleted or not. It returns ErrNotFound for
+// an unknown id.
+func (s *Store) SetOwnerGeneration(ctx context.Context, id string, gen int64) error {
+	defer s.dbs.remove(id)
+	res, err := s.w.ExecContext(ctx, `UPDATE databases SET owner_generation = ? WHERE id = ?`, gen, id)
+	return requireAffected(res, err)
+}
+
+// Adopt records database d, adopted from the bucket, as offloaded: it inserts
+// the row, or replaces whatever row id has (a tombstone of a database this
+// node gave away, say), with d's limits, deleted state, owner generation and
+// offload point (nil for none). It replaces the database's tokens with toks
+// and its usage rows with usage, clears its local storage sample and
+// owned_elsewhere, and flags its manifest pending, all in one transaction.
+// The DatabaseID and TenantID of toks are taken from d.
+func (s *Store) Adopt(ctx context.Context, d Database, toks []Token, usage []Usage) error {
+	if !ValidID(d.ID) {
+		return ErrInvalidID
+	}
+	defer s.dbs.remove(d.ID)
+	tx, err := s.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	txid, sum := pointArgs(d.Offload)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota,
+			storage_bytes, storage_sampled_at, purged_at, updated_at, state, last_used_at, owner_generation,
+			offload_txid, offload_checksum, owned_elsewhere)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 'offloaded', NULL, ?, ?, ?, 0)
+		ON CONFLICT(id) DO UPDATE SET tenant_id = excluded.tenant_id, created_at = excluded.created_at,
+			deleted_at = excluded.deleted_at, max_size_bytes = excluded.max_size_bytes,
+			rows_read_quota = excluded.rows_read_quota, rows_written_quota = excluded.rows_written_quota,
+			storage_bytes = 0, storage_sampled_at = NULL, purged_at = NULL, updated_at = excluded.updated_at,
+			state = 'offloaded', last_used_at = NULL, owner_generation = excluded.owner_generation,
+			offload_txid = excluded.offload_txid, offload_checksum = excluded.offload_checksum, owned_elsewhere = 0,
+			purge_started_at = NULL`,
+		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota,
+		ms(d.UpdatedAt), d.OwnerGeneration, txid, sum); err != nil {
+		return err
+	}
+	// Every token row of id, old and new, leaves the token cache.
+	var jtis []string
+	rows, err := tx.QueryContext(ctx, `SELECT jti FROM tokens WHERE database_id = ?`, d.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var jti string
+		if err := rows.Scan(&jti); err != nil {
+			rows.Close()
+			return err
+		}
+		jtis = append(jtis, jti)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, t := range toks {
+		jtis = append(jtis, t.JTI)
+	}
+	defer s.toks.remove(jtis...)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE database_id = ?`, d.ID); err != nil {
+		return err
+	}
+	for _, t := range toks {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO tokens (jti, database_id, tenant_id, access, created_at, expires_at, revoked_at) VALUES (?, ?, '', ?, ?, ?, ?)`,
+			t.JTI, d.ID, t.Access, ms(t.CreatedAt), msPtr(t.ExpiresAt), msPtr(t.RevokedAt))
+		if isConstraint(err) {
+			return fmt.Errorf("meta: token %s belongs to another database: %w", t.JTI, ErrExists)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.InsertUsageRows(ctx, tx, d.ID, d.TenantID, usage); err != nil {
+		return err
+	}
+	if err := markManifestPending(ctx, tx, d.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// pointArgs returns the column values of p; NULLs for nil.
+func pointArgs(p *OffloadPoint) (txid, sum any) {
+	if p == nil {
+		return nil, nil
+	}
+	return int64(p.TXID), p.Checksum
+}
+
 // TouchLastUsed moves last_used_at of id forward to t. It never moves it
 // backward and ignores an unknown id.
 func (s *Store) TouchLastUsed(ctx context.Context, id string, t time.Time) error {
@@ -474,28 +717,91 @@ func (s *Store) ListOffloadCandidates(ctx context.Context, idleBefore time.Time,
 	return ids, rows.Err()
 }
 
-// CountOwned returns the number of live databases this node owns, active or
-// offloaded, and the number of those offloaded. Released rows are owned by
-// another node and deleted rows are not counted.
-func (s *Store) CountOwned(ctx context.Context) (owned, offloaded int, err error) {
-	rows, err := s.r.QueryContext(ctx,
-		`SELECT state, COUNT(*) FROM databases WHERE deleted_at IS NULL AND state IN ('active', 'offloaded') GROUP BY state`)
+// ListReleased returns the ids of released databases, deleted or not, in id
+// order.
+func (s *Store) ListReleased(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT id FROM databases WHERE state = 'released' ORDER BY id`)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListUnpurged returns the ids of databases that are not purged, deleted or
+// not, in any state, in id order.
+func (s *Store) ListUnpurged(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT id FROM databases WHERE purged_at IS NULL ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// NodeCounts is the number of live databases in each ownership state.
+type NodeCounts struct {
+	// Owned is the databases this node owns, active or offloaded.
+	Owned int
+	// Offloaded is the owned databases that live only in the bucket.
+	Offloaded int
+	// Released is the databases handed to another node.
+	Released int
+}
+
+// CountNodeDatabases counts live databases by ownership. Released rows are
+// owned by another node, so they are not in Owned; deleted rows are not
+// counted at all.
+func (s *Store) CountNodeDatabases(ctx context.Context) (NodeCounts, error) {
+	var c NodeCounts
+	rows, err := s.r.QueryContext(ctx,
+		`SELECT state, COUNT(*) FROM databases WHERE deleted_at IS NULL AND state IN ('active', 'offloaded', 'released') GROUP BY state`)
+	if err != nil {
+		return c, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var state string
 		var n int
 		if err := rows.Scan(&state, &n); err != nil {
-			return 0, 0, err
+			return c, err
 		}
-		owned += n
-		if state == StateOffloaded {
-			offloaded = n
+		switch state {
+		case StateReleased:
+			c.Released = n
+			continue
+		case StateOffloaded:
+			c.Offloaded = n
 		}
+		c.Owned += n
 	}
-	return owned, offloaded, rows.Err()
+	return c, rows.Err()
+}
+
+// MarkPurging records that a purge of deleted database id is about to
+// delete its backup, unless one already started. It returns ErrNotFound when
+// id is unknown, not deleted or purged.
+func (s *Store) MarkPurging(ctx context.Context, id string, now time.Time) error {
+	defer s.dbs.remove(id)
+	res, err := s.w.ExecContext(ctx,
+		`UPDATE databases SET purge_started_at = COALESCE(purge_started_at, ?) WHERE id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL`, ms(now), id)
+	return requireAffected(res, err)
 }
 
 // MarkPurged records that the files and backups of deleted database id are gone.
@@ -661,24 +967,6 @@ func (s *Store) ListAllDatabases(ctx context.Context) ([]Database, error) {
 		out = append(out, d)
 	}
 	return out, rows.Err()
-}
-
-// InsertRecovered inserts d with its limits unless a row with its id exists.
-// It reports whether it inserted.
-func (s *Store) InsertRecovered(ctx context.Context, d Database) (bool, error) {
-	if !ValidID(d.ID) {
-		return false, ErrInvalidID
-	}
-	defer s.dbs.remove(d.ID)
-	res, err := s.w.ExecContext(ctx,
-		`INSERT OR IGNORE INTO databases (id, tenant_id, created_at, deleted_at, max_size_bytes, rows_read_quota, rows_written_quota, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.TenantID, ms(d.CreatedAt), msPtr(d.DeletedAt), d.MaxSizeBytes, d.RowsReadQuota, d.RowsWrittenQuota, ms(d.UpdatedAt))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
 }
 
 // ApplyManifest overwrites the limits, deleted state and updated_at of the

@@ -215,7 +215,8 @@ func storedSnapshotChecksum(ctx context.Context, st Store, key string, txid uint
 
 // WriteOffloadManifest writes the manifest of id's current row with offload
 // point p, before the row is marked offloaded. It holds the id lock, like
-// WriteManifestOf, and leaves the pending flag as it is.
+// WriteManifestOf, and leaves the pending flag as it is. It returns
+// ErrReleased, writing nothing, for a released row.
 func (s *Service) WriteOffloadManifest(ctx context.Context, id string, p meta.OffloadPoint) error {
 	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	unlock, err := s.locks.lock(lctx, id)
@@ -230,6 +231,9 @@ func (s *Service) WriteOffloadManifest(ctx context.Context, id string, p meta.Of
 	}
 	if d == nil || d.PurgedAt != nil {
 		return meta.ErrNotFound
+	}
+	if d.State == meta.StateReleased {
+		return ErrReleased
 	}
 	m, err := manifestFor(ctx, s.o.Meta, *d, false)
 	if err != nil {

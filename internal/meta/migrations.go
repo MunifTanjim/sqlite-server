@@ -68,9 +68,23 @@ const schemaV9 = `
 ALTER TABLE backups ADD COLUMN manifest_gen INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaV10 adds owned_elsewhere, set on a released row that became a
+// tombstone because its ownership record named another node; such a row was
+// never released by this node.
+const schemaV10 = `
+ALTER TABLE databases ADD COLUMN owned_elsewhere INTEGER NOT NULL DEFAULT 0;
+`
+
+// schemaV11 adds purge_started_at, set before a purge deletes the backup,
+// so a purge cut short after the ownership record is gone is resumed, not
+// taken for a database another node purged.
+const schemaV11 = `
+ALTER TABLE databases ADD COLUMN purge_started_at INTEGER;
+`
+
 // migrations[i] upgrades the schema from user_version i to i+1. Migration 1 is
 // idempotent because plan 1 metadata files are at user_version 0 with its tables present.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11}
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int

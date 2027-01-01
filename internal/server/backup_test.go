@@ -585,6 +585,49 @@ func (s hangingPutStore) put(ctx context.Context, key string, r io.Reader, put f
 	return put(ctx, key, r)
 }
 
+// While uploads are paused, an open database with unshipped frames older than
+// MaxUnsynced makes /readyz report degraded, still with status 200.
+func TestReadyzDegradedWhileBackupsLag(t *testing.T) {
+	var hang atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return pausedPutStore{s, &hang} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
+		c.BackupSyncInterval = testSyncInterval
+		c.MaxUnsynced = 300 * time.Millisecond
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+	cancel, done, _ := f.startServe()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitReady(t, f.s, true, 5*time.Second)
+	checkJSON(t, f.get("GET", "/readyz"), 200, `{"status":"ok"}`)
+
+	hang.Store(true)
+	f.mustSQL("abc", "INSERT INTO t VALUES (1)")
+	waitReadyz(t, f, `{"status":"degraded"}`)
+	hang.Store(false)
+	waitReadyz(t, f, `{"status":"ok"}`)
+}
+
+func waitReadyz(t *testing.T, f *fixture, body string) {
+	t.Helper()
+	var last string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		rec := f.get("GET", "/readyz")
+		if last = rec.Body.String(); rec.Code == 200 && strings.TrimSpace(last) == body {
+			return
+		}
+	}
+	t.Fatalf("/readyz body %q, want %s", last, body)
+}
+
 // A hung database upload uses up the shutdown deadline in the final syncs. The
 // usage counts still reach the local meta store.
 func TestShutdownCommitsUsageWithHungStore(t *testing.T) {

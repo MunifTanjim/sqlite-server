@@ -883,7 +883,7 @@ func TestMarkRestored(t *testing.T) {
 	}
 }
 
-func TestCountOwned(t *testing.T) {
+func TestCountNodeDatabases(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
 	now := time.UnixMilli(1700000000000)
@@ -902,12 +902,12 @@ func TestCountOwned(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	owned, offloaded, err := s.CountOwned(ctx)
+	got, err := s.CountNodeDatabases(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if owned != 2 || offloaded != 1 {
-		t.Fatalf("owned %d offloaded %d, want 2 and 1", owned, offloaded)
+	if want := (NodeCounts{Owned: 2, Offloaded: 1, Released: 1}); got != want {
+		t.Fatalf("counts %+v, want %+v", got, want)
 	}
 }
 
@@ -1023,4 +1023,366 @@ func TestListTokens(t *testing.T) {
 	if got, err := s.ListTokens(ctx, "none"); err != nil || len(got) != 0 {
 		t.Fatalf("unknown db: %v, %v", got, err)
 	}
+}
+
+func TestMarkReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	// Prime the cache so staleness would show.
+	if _, err := s.GetDatabase(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	_, gen, err := s.ManifestPending(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A change after the generation was read refuses the mark.
+	if err := s.CreateToken(ctx, Token{JTI: "j", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(1)}); err != nil {
+		t.Fatal(err)
+	}
+	p := &OffloadPoint{TXID: 42, Checksum: -7}
+	if err := s.MarkReleased(ctx, "a", p, gen); !errors.Is(err, ErrChanged) {
+		t.Fatalf("stale generation: %v", err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.State != StateActive {
+		t.Fatalf("row changed by a refused mark: %+v", d)
+	}
+	_, gen, _ = s.ManifestPending(ctx, "a")
+	if err := s.MarkReleased(ctx, "a", p, gen); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateReleased || d.Offload == nil || *d.Offload != *p {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	// The release manifest is the row's manifest: the flag is cleared.
+	if pending, _, err := s.ManifestPending(ctx, "a"); err != nil || pending {
+		t.Fatalf("pending after mark: %v, %v", pending, err)
+	}
+	// Only a live active or offloaded row is marked.
+	_, gen, _ = s.ManifestPending(ctx, "a")
+	if err := s.MarkReleased(ctx, "a", p, gen); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("released row: %v", err)
+	}
+	mustCreate(t, s, "del", 1000)
+	if err := s.DeleteDatabase(ctx, "del", time.UnixMilli(2000)); err != nil {
+		t.Fatal(err)
+	}
+	_, gen, _ = s.ManifestPending(ctx, "del")
+	if err := s.MarkReleased(ctx, "del", p, gen); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted row: %v", err)
+	}
+	// An offloaded row without a point, and a row without a backups row.
+	mustCreate(t, s, "off", 1000)
+	if err := s.SetState(ctx, "off", StateOffloaded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.w.Exec(`DELETE FROM backups WHERE database_id = 'off'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkReleased(ctx, "off", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "off"); d.State != StateReleased || d.Offload != nil {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestMarkTombstone(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 4, Checksum: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkTombstone(ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDatabase(ctx, "a")
+	if err != nil || d.State != StateReleased || !d.OwnedElsewhere || d.Offload != nil {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	if err := s.MarkTombstone(ctx, "missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	// A release by this node is not owned elsewhere.
+	mustCreate(t, s, "b", 1000)
+	_, gen, _ := s.ManifestPending(ctx, "b")
+	if err := s.MarkReleased(ctx, "b", nil, gen); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "b"); d.OwnedElsewhere {
+		t.Fatalf("got %+v", d)
+	}
+	mustCreate(t, s, "c", 1000)
+	if err := s.MarkTombstone(ctx, "c", false); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "c"); d.State != StateReleased || d.OwnedElsewhere {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+// A released row's flag is never listed: no manifest of it is written.
+func TestListManifestPendingSkipsReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	mustCreate(t, s, "r", 1000)
+	if err := s.SetState(ctx, "r", StateReleased); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkManifestPending(ctx, "r"); err != nil {
+		t.Fatal(err)
+	}
+	wantPending(t, s, "a")
+}
+
+func TestListReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	for _, id := range []string{"a", "r1", "r2"} {
+		mustCreate(t, s, id, 1000)
+	}
+	s.SetState(ctx, "r2", StateReleased)
+	s.DeleteDatabase(ctx, "r1", time.UnixMilli(2000))
+	s.MarkTombstone(ctx, "r1", true)
+	ids, err := s.ListReleased(ctx)
+	if err != nil || !slices.Equal(ids, []string{"r1", "r2"}) {
+		t.Fatalf("got %v, %v", ids, err)
+	}
+}
+
+func TestAdopt(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	created := time.UnixMilli(1_000_000)
+	deleted := time.UnixMilli(3_000_000)
+	exp := time.UnixMilli(9_000_000)
+	d := Database{
+		ID: "a", TenantID: "t1", CreatedAt: created, UpdatedAt: time.UnixMilli(2_000_000), DeletedAt: &deleted,
+		MaxSizeBytes: 4096, RowsReadQuota: 7, RowsWrittenQuota: 8, OwnerGeneration: 3,
+		Offload: &OffloadPoint{TXID: 12, Checksum: -5},
+	}
+	toks := []Token{{JTI: "j1", Access: "rw", CreatedAt: created, ExpiresAt: &exp}, {JTI: "j2", Access: "ro", CreatedAt: created, RevokedAt: &deleted}}
+	usage := []Usage{{Month: "2026-11", RowsRead: 10, RowsWritten: 2, QuotaRowsRead: 4, QuotaRowsWritten: 1, Active: true}}
+	if err := s.Adopt(ctx, d, toks, usage); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetDatabaseIncludingDeleted(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateOffloaded || got.OwnerGeneration != 3 || got.Offload == nil || *got.Offload != *d.Offload ||
+		got.DeletedAt == nil || !got.DeletedAt.Equal(deleted) || got.RowsWrittenQuota != 8 || got.MaxSizeBytes != 4096 || got.TenantID != "t1" {
+		t.Fatalf("row %+v", got)
+	}
+	tk, err := s.GetToken(ctx, "j2")
+	if err != nil || tk.DatabaseID != "a" || tk.Access != "ro" || tk.RevokedAt == nil {
+		t.Fatalf("token %+v, %v", tk, err)
+	}
+	rows, err := s.ListUsageRows(ctx, "a")
+	if err != nil || len(rows) != 1 || rows[0].RowsRead != 10 || rows[0].QuotaRowsWritten != 1 || !rows[0].Active || rows[0].TenantID != "t1" {
+		t.Fatalf("usage %+v, %v", rows, err)
+	}
+	if pending, _, _ := s.ManifestPending(ctx, "a"); !pending {
+		t.Fatal("manifest not flagged")
+	}
+
+	// Replacing a tombstone: the old tokens and usage go, the flag resets,
+	// and a forced adopt stores no point.
+	if err := s.MarkTombstone(ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetToken(ctx, "j1"); err != nil { // cached
+		t.Fatal(err)
+	}
+	d.DeletedAt, d.Offload, d.OwnerGeneration = nil, nil, 5
+	if err := s.Adopt(ctx, d, []Token{{JTI: "j3", Access: "rw", CreatedAt: created}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetDatabase(ctx, "a")
+	if err != nil || got.State != StateOffloaded || got.OwnedElsewhere || got.Offload != nil || got.OwnerGeneration != 5 {
+		t.Fatalf("row %+v, %v", got, err)
+	}
+	if _, err := s.GetToken(ctx, "j1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old token still there: %v", err)
+	}
+	if toks, _ := s.ListTokens(ctx, "a"); len(toks) != 1 || toks[0].JTI != "j3" {
+		t.Fatalf("tokens %+v", toks)
+	}
+	if rows, _ := s.ListUsageRows(ctx, "a"); len(rows) != 0 {
+		t.Fatalf("usage %+v", rows)
+	}
+}
+
+func TestSetOwnerGenerationAndListUnpurged(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	mustCreate(t, s, "b", 1000)
+	if err := s.SetOwnerGeneration(ctx, "a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.OwnerGeneration != 1 {
+		t.Fatalf("generation %d", d.OwnerGeneration)
+	}
+	if err := s.SetOwnerGeneration(ctx, "missing", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if err := s.DeleteDatabase(ctx, "b", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkPurged(ctx, "b", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, s, "c", 1000)
+	if err := s.MarkTombstone(ctx, "c", true); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.ListUnpurged(ctx)
+	if err != nil || strings.Join(ids, ",") != "a,c" {
+		t.Fatalf("ids %v, %v", ids, err)
+	}
+}
+
+func TestMarkPurging(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.MarkPurging(ctx, "a", time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("live row: %v", err)
+	}
+	if err := s.DeleteDatabase(ctx, "a", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	first := time.UnixMilli(5000)
+	if err := s.MarkPurging(ctx, "a", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkPurging(ctx, "a", time.UnixMilli(9000)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDatabaseIncludingDeleted(ctx, "a")
+	if err != nil || d.PurgeStartedAt == nil || !d.PurgeStartedAt.Equal(first) {
+		t.Fatalf("row %+v, %v", d, err)
+	}
+	// An adopt clears it.
+	if err := s.Adopt(ctx, Database{ID: "a", CreatedAt: first, UpdatedAt: first, OwnerGeneration: 2}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.GetDatabase(ctx, "a"); d.PurgeStartedAt != nil {
+		t.Fatalf("row %+v", d)
+	}
+}
+
+func TestMarkRecoveredOffloaded(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.MarkOffloaded(ctx, "a", OffloadPoint{TXID: 4, Checksum: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecoveredOffloaded(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.GetDatabase(ctx, "a"); err != nil || d.State != StateOffloaded || d.Offload != nil {
+		t.Fatalf("got %+v, %v", d, err)
+	}
+	// A deleted row qualifies; released, purged and unknown rows do not.
+	mustCreate(t, s, "del", 1000)
+	s.DeleteDatabase(ctx, "del", time.UnixMilli(2000))
+	if err := s.MarkRecoveredOffloaded(ctx, "del"); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, s, "rel", 1000)
+	s.MarkTombstone(ctx, "rel", true)
+	mustCreate(t, s, "pur", 1000)
+	s.DeleteDatabase(ctx, "pur", time.UnixMilli(2000))
+	s.MarkPurged(ctx, "pur", time.UnixMilli(3000))
+	for _, id := range []string{"rel", "pur", "missing"} {
+		if err := s.MarkRecoveredOffloaded(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: err = %v, want ErrNotFound", id, err)
+		}
+	}
+	if d, _ := s.GetDatabaseIncludingDeleted(ctx, "rel"); d.State != StateReleased {
+		t.Fatalf("rel = %+v", d)
+	}
+}
+
+func TestMergeTokens(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	mustCreate(t, s, "b", 1000)
+	at := func(ms int64) *time.Time { v := time.UnixMilli(ms); return &v }
+	for _, tok := range []Token{
+		{JTI: "kept", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(1)},
+		{JTI: "revoked-here", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(1), RevokedAt: at(5)},
+		{JTI: "revoked-there", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(1)},
+		{JTI: "of-b", DatabaseID: "b", Access: "rw", CreatedAt: time.UnixMilli(1)},
+	} {
+		if err := s.CreateToken(ctx, tok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, gen, _ := s.ManifestPending(ctx, "a")
+	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000), gen); err != nil {
+		t.Fatal(err)
+	}
+	err := s.MergeTokens(ctx, "a", []Token{
+		{JTI: "revoked-here", Access: "rw", CreatedAt: time.UnixMilli(1)},
+		{JTI: "revoked-there", Access: "rw", CreatedAt: time.UnixMilli(1), RevokedAt: at(7)},
+		{JTI: "new", Access: "ro", CreatedAt: time.UnixMilli(2), ExpiresAt: at(9)},
+		{JTI: "of-b", Access: "ro", CreatedAt: time.UnixMilli(2), RevokedAt: at(8)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks, err := s.ListTokens(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Token{}
+	for _, tok := range toks {
+		got[tok.JTI] = tok
+	}
+	if len(got) != 4 || got["kept"].RevokedAt != nil || got["revoked-here"].RevokedAt == nil ||
+		got["revoked-there"].RevokedAt == nil || got["revoked-there"].RevokedAt.UnixMilli() != 7 ||
+		got["new"].Access != "ro" || got["new"].ExpiresAt == nil {
+		t.Fatalf("tokens of a = %+v", toks)
+	}
+	if tok, err := s.GetToken(ctx, "of-b"); err != nil || tok.DatabaseID != "b" || tok.RevokedAt != nil {
+		t.Fatalf("token of b = %+v, %v", tok, err)
+	}
+	if pending, _, _ := s.ManifestPending(ctx, "a"); pending {
+		t.Fatal("MergeTokens flagged the manifest")
+	}
+}
+
+func TestRemoveDatabase(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mustCreate(t, s, "a", 1000)
+	if err := s.CreateToken(ctx, Token{JTI: "j", DatabaseID: "a", Access: "rw", CreatedAt: time.UnixMilli(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetToken(ctx, "j"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveDatabase(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetDatabaseIncludingDeleted(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("row: err = %v", err)
+	}
+	if _, err := s.GetToken(ctx, "j"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("token: err = %v", err)
+	}
+	if err := s.RemoveDatabase(ctx, "missing"); err != nil {
+		t.Fatal(err)
+	}
+	// The id can be created again.
+	mustCreate(t, s, "a", 1000)
 }

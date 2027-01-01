@@ -1118,3 +1118,17 @@ func TestMeterStats(t *testing.T) {
 		t.Fatalf("after a failed publish: %+v, want %+v", got, want)
 	}
 }
+
+// A released database's usage is the new owner's; its status is empty, as
+// for a missing database.
+func TestStatusReleasedDatabase(t *testing.T) {
+	e := newEnv(t, nil)
+	e.mkDB(t, "rel", "t1", 1, 1)
+	if err := e.store.SetState(context.Background(), "rel", meta.StateReleased); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.m.Status(context.Background(), "rel")
+	if err != nil || st != (Status{}) {
+		t.Fatalf("got %+v, %v", st, err)
+	}
+}

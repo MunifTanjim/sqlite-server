@@ -317,7 +317,7 @@ func TestStartCancelsCloseMaintenance(t *testing.T) {
 func TestPurgeCancelsCloseMaintenance(t *testing.T) {
 	h, bs := newBlockingHarness(t)
 	_, blocked := closeWithBlockedMaintenance(t, h, bs)
-	if err := h.svc.Purge(context.Background(), "a"); err != nil {
+	if err := h.svc.Purge(context.Background(), "a", "n"); err != nil {
 		t.Fatal(err)
 	}
 	if got := bs.released.Load(); got < blocked {

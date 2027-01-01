@@ -30,6 +30,16 @@ type failingStore struct {
 	// putHook, when set, is called with the key of every Put and
 	// PutIfNotExist.
 	putHook atomic.Pointer[func(key string)]
+	// failSuffix, when set, fails every put of a key ending in it.
+	failSuffix atomic.Pointer[string]
+}
+
+// failing reports whether a put of key fails.
+func (s *failingStore) failing(key string) bool {
+	if p := s.failSuffix.Load(); p != nil && strings.HasSuffix(key, *p) {
+		return true
+	}
+	return s.fail.Load()
 }
 
 var errPut = errors.New("put failed")
@@ -38,7 +48,7 @@ func (s *failingStore) Put(ctx context.Context, key string, r io.Reader) error {
 	if h := s.putHook.Load(); h != nil {
 		(*h)(key)
 	}
-	if s.fail.Load() {
+	if s.failing(key) {
 		return errPut
 	}
 	return s.Store.Put(ctx, key, r)
@@ -48,7 +58,7 @@ func (s *failingStore) PutIfNotExist(ctx context.Context, key string, r io.Reade
 	if h := s.putHook.Load(); h != nil {
 		(*h)(key)
 	}
-	if s.fail.Load() {
+	if s.failing(key) {
 		return errPut
 	}
 	return s.Store.PutIfNotExist(ctx, key, r)
@@ -58,7 +68,7 @@ func (s *failingStore) PutIfVersion(ctx context.Context, key string, r io.Reader
 	if h := s.putHook.Load(); h != nil {
 		(*h)(key)
 	}
-	if s.fail.Load() {
+	if s.failing(key) {
 		return errPut
 	}
 	return s.Store.PutIfVersion(ctx, key, r, version)

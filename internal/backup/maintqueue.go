@@ -30,7 +30,7 @@ type maintJob struct {
 func (s *Service) queueMaintenance(id string, rep *walReplicator) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.maint[id] != nil {
+	if s.closing || s.maint[id] != nil || s.fenced[id] {
 		return
 	}
 	if at, ok := s.maintFailed[id]; ok && s.o.Now().Sub(at) < maintRetry {

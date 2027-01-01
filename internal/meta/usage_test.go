@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -394,5 +395,37 @@ func TestOpenReadOnlyOlderSchema(t *testing.T) {
 	got, err := ro.ListUsageRows(context.Background(), "a")
 	if err != nil || len(got) != 1 || got[0].RowsRead != 3 || got[0].TenantID != "t1" {
 		t.Fatalf("rows %+v, %v", got, err)
+	}
+}
+
+// Only the node that owns a database reports its usage.
+func TestUsageOmitsReleased(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	mkDB(t, s, "a", "t1")
+	mkDB(t, s, "r", "t1")
+	mkDB(t, s, "rdel", "t1")
+	s.ApplyUsage(ctx, []UsageDelta{
+		{DatabaseID: "a", TenantID: "t1", Month: month, RowsRead: 1},
+		{DatabaseID: "r", TenantID: "t1", Month: month, RowsRead: 2},
+		{DatabaseID: "rdel", TenantID: "t1", Month: month, RowsRead: 3},
+	}, time.UnixMilli(5000))
+	s.DeleteDatabase(ctx, "rdel", time.UnixMilli(6000))
+	for _, id := range []string{"r", "rdel"} {
+		if err := s.SetState(ctx, id, StateReleased); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ListUsage(ctx, month, "")
+	if err != nil || len(got) != 1 || got[0].DatabaseID != "a" {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	for _, id := range []string{"r", "rdel"} {
+		if _, err := s.GetUsage(ctx, id, month); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: %v, want ErrNotFound", id, err)
+		}
+	}
+	if u, err := s.GetUsage(ctx, "a", month); err != nil || u.RowsRead != 1 {
+		t.Fatalf("a: %+v, %v", u, err)
 	}
 }

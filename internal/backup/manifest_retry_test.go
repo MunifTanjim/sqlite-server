@@ -328,7 +328,7 @@ func TestPurgeWinsOverQueuedWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	purged := make(chan error, 1)
-	go func() { purged <- h.svc.Purge(ctx, "a") }()
+	go func() { purged <- h.svc.Purge(ctx, "a", "n") }()
 	assertBlocked(t, "Purge", purged)
 	unlock()
 	if err := waitDone(t, "Purge", purged); err != nil {

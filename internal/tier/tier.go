@@ -70,7 +70,8 @@ const sweepLimit = 1000
 
 // Options configures a Tierer. Backups is nil when backups are disabled;
 // Offload, Sweep and Ensure then do nothing but fail or return. BucketStore,
-// Engine and RestoreConcurrency are for cold starts; NodeID is unused.
+// Engine and RestoreConcurrency are for cold starts; NodeID names this node in
+// the ownership records Release writes.
 type Options struct {
 	Store       *meta.Store
 	Backups     *backup.Service
@@ -109,8 +110,13 @@ type Tierer struct {
 	// flights holds the cold starts in progress, by id.
 	flights map[string]*flight
 	// held counts the Exclude calls running, by id.
-	held   map[string]int
-	closed bool
+	held map[string]int
+	// ownerFailures holds the time of the last failed ownership check, by
+	// id, until a check passes; rechecks the ids a background check runs
+	// for. See CheckOwner.
+	ownerFailures map[string]time.Time
+	rechecks      map[string]bool
+	closed        bool
 
 	// ctx is the context of every cold start; Close cancels it and waits
 	// for wg.
@@ -164,11 +170,17 @@ func New(o Options) *Tierer {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Tierer{
+	t := &Tierer{
 		o: o, touches: map[string]time.Time{},
 		flights: map[string]*flight{}, held: map[string]int{},
+		ownerFailures: map[string]time.Time{}, rechecks: map[string]bool{},
 		ctx: ctx, cancel: cancel,
 	}
+	if o.Backups != nil {
+		t.wg.Add(1)
+		go t.recheckLoop()
+	}
+	return t
 }
 
 // Close cancels the cold starts in progress and waits for them to end. A
@@ -233,12 +245,20 @@ func (t *Tierer) pendingTouch(id string) (time.Time, bool) {
 // node owns. It is the database manager's Prepare hook: the state changes
 // only under Exclusive, so no open can race the change. The caller restores
 // an offloaded database with Ensure and acquires it again.
+//
+// It also runs the ownership check (see CheckOwner) before the database
+// opens, so before its replicator starts and before anything of it is
+// uploaded. A record that takes the database from this node makes it a
+// tombstone and returns ErrNotOnNode. A record that cannot be read lets the
+// database open for reads, still fenced, so its writes are refused once
+// their backup lag passes --max-unsynced; Ensure retries the check.
 func (t *Tierer) Prepare(ctx context.Context, id string) error {
 	// Without cancellation: the result is shared by every Acquire waiting
 	// on this open, so one caller's cancellation must not fail the others.
 	// Deleted rows are read too: an offloaded row deleted after a request
 	// read it must still be refused.
-	d, err := t.o.Store.GetDatabaseIncludingDeleted(context.WithoutCancel(ctx), id)
+	ctx = context.WithoutCancel(ctx)
+	d, err := t.o.Store.GetDatabaseIncludingDeleted(ctx, id)
 	if errors.Is(err, meta.ErrNotFound) {
 		return nil
 	}
@@ -250,6 +270,11 @@ func (t *Tierer) Prepare(ctx context.Context, id string) error {
 		return ErrOffloaded
 	case meta.StateReleased:
 		return ErrReleased
+	}
+	// Held: nothing has the database open while it opens, and Exclusive
+	// waits for the open to finish.
+	if err := t.verifyOwner(ctx, d, true); err != nil && !errors.Is(err, ErrOwnerUnchecked) {
+		return err
 	}
 	return nil
 }
@@ -309,9 +334,9 @@ func (t *Tierer) offload(ctx context.Context, id string, idleBefore time.Time) e
 
 // countOffloadFailure counts err as a failed offload unless it is nil, a
 // refusal because another operation holds the id or the manager is closed,
-// or a cancellation.
+// a database the ownership check found owned elsewhere, or a cancellation.
 func (t *Tierer) countOffloadFailure(ctx context.Context, err error) error {
-	if err != nil && !errors.Is(err, dbmanager.ErrUnavailable) && !errors.Is(err, dbmanager.ErrClosed) && ctx.Err() == nil {
+	if err != nil && !errors.Is(err, dbmanager.ErrUnavailable) && !errors.Is(err, dbmanager.ErrClosed) && !errors.Is(err, ErrNotOnNode) && ctx.Err() == nil {
 		t.offloadFailures.Add(1)
 	}
 	return err
@@ -389,6 +414,11 @@ func (t *Tierer) usedSince(d meta.Database, at time.Time) bool {
 
 // offloadClosed runs the offload steps on the closed database id.
 func (t *Tierer) offloadClosed(ctx context.Context, id string) error {
+	// A database not checked since the start may belong to another node:
+	// nothing is uploaded before the check passes.
+	if err := t.CheckOwnerHeld(ctx, id); err != nil {
+		return err
+	}
 	dir := dbmanager.DBDir(t.o.DataDir, id)
 	path := filepath.Join(dir, "data.db")
 	if !hasFile(path) {
@@ -522,6 +552,9 @@ func (t *Tierer) sweepOne(ctx context.Context, id string, idleBefore time.Time) 
 	case errors.Is(err, dbmanager.ErrUnavailable):
 		// Held by a restore, purge or another offload.
 		return true
+	case errors.Is(err, ErrNotOnNode):
+		slog.Info("tier: database is owned by another node; kept as a tombstone, not offloaded", "db", id)
+		return true
 	case ctx.Err() != nil:
 		return true
 	}
@@ -530,9 +563,10 @@ func (t *Tierer) sweepOne(ctx context.Context, id string, idleBefore time.Time) 
 }
 
 // CleanLeftovers runs at startup, before the server serves. It deletes the
-// local files of offloaded databases, left by a crash between marking the
-// row and removing them, and the temporary files of crashed restores in
-// every database directory. It never deletes the files of an active row.
+// local files of offloaded and released databases, left by a crash between
+// marking the row and removing them, and the temporary files of crashed
+// restores in every database directory. It never deletes the files of an
+// active row.
 func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 	dbs, err := t.o.Store.ListAllDatabases(ctx)
 	if err != nil {
@@ -540,7 +574,7 @@ func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 	}
 	var errs []error
 	for _, d := range dbs {
-		if d.State != meta.StateOffloaded {
+		if d.State != meta.StateOffloaded && d.State != meta.StateReleased {
 			continue
 		}
 		dir := dbmanager.DBDir(t.o.DataDir, d.ID)
@@ -551,7 +585,7 @@ func (t *Tierer) CleanLeftovers(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("remove %s: %w", dir, err))
 			continue
 		}
-		slog.Info("tier: removed files of an offloaded database", "db", d.ID)
+		slog.Info("tier: removed files of a database that is not local", "db", d.ID, "state", d.State)
 	}
 	leftovers, err := filepath.Glob(filepath.Join(t.o.DataDir, "dbs", "*", "restore-*"))
 	if err != nil {

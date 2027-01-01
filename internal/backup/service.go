@@ -54,6 +54,14 @@ type Service struct {
 	dead     map[string]*runner
 	deadline time.Time
 
+	// raw is the store as given; o.Store wraps it in a fencedStore.
+	raw Store
+	// fenced holds the ids whose backups this node must not write; see Fence.
+	// Guarded by mu.
+	fenced map[string]bool
+	// ownerCheck is set by SetOwnerCheck. Guarded by mu.
+	ownerCheck func(ctx context.Context, id string) error
+
 	// locks serializes manifest writes and Purge per database id.
 	locks idLocks
 
@@ -84,7 +92,9 @@ type runner struct {
 	// replicator's snapshot goroutine.
 	onPanic func()
 	// failed is closed by fail to end the loop.
-	failed   chan struct{}
+	failed chan struct{}
+	// kick, buffered, makes the loop sync at once, skipping its back-off.
+	kick     chan struct{}
 	failOnce sync.Once
 	// stoppedAt is when the loop exited without Stop; nil while it runs or
 	// after a normal stop.
@@ -119,11 +129,18 @@ func NewService(o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Service{o: o, reps: map[string]*runner{}, dead: map[string]*runner{}}
+	s := &Service{o: o, raw: o.Store, reps: map[string]*runner{}, dead: map[string]*runner{}}
+	if o.Store != nil {
+		// Replicators, maintenance, snapshots and manifests all write
+		// through o.Store, so a fence covers them all.
+		s.o.Store = fencedStore{Store: o.Store, s: s}
+	}
+	return s
 }
 
-// Store returns the backup store.
-func (s *Service) Store() Store { return s.o.Store }
+// Store returns the backup store, without the fence: ownership records of
+// released databases are written through it.
+func (s *Service) Store() Store { return s.raw }
 
 func (s *Service) dbPath(id string) string {
 	return filepath.Join(s.o.DataDir, "dbs", id, "data.db")
@@ -149,6 +166,7 @@ func (s *Service) Start(id string, db engine.DB) {
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 		failed: make(chan struct{}),
+		kick:   make(chan struct{}, 1),
 	}
 	rep.onFail = ru.fail
 	// A panicked replicator is dropped, so Status stops reporting it as
@@ -228,6 +246,9 @@ func (ru *runner) loop(ctx context.Context, interval time.Duration) {
 		case <-ru.failed:
 			return
 		case <-t.C:
+			attempt()
+		case <-ru.kick:
+			backoff, notBefore = 0, time.Time{}
 			attempt()
 		}
 	}

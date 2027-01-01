@@ -106,13 +106,30 @@ func TestCacheInvalidation(t *testing.T) {
 			t.Fatalf("storage = %d, want 999", got)
 		}
 	})
-	t.Run("InsertRecovered", func(t *testing.T) {
-		s := openTest(t)
-		wantNotFound(t, s, "r1")
-		if ok, err := s.InsertRecovered(ctx, Database{ID: "r1", TenantID: "t", CreatedAt: now, UpdatedAt: now}); err != nil || !ok {
-			t.Fatalf("InsertRecovered = %v, %v", ok, err)
+	t.Run("MarkRecoveredOffloaded", func(t *testing.T) {
+		s := seed(t)
+		if err := s.MarkRecoveredOffloaded(ctx, "d1"); err != nil {
+			t.Fatal(err)
 		}
-		mustGet(t, s, "r1")
+		if d := mustGet(t, s, "d1"); d.State != StateOffloaded || d.Offload != nil {
+			t.Fatalf("row = %+v", d)
+		}
+	})
+	t.Run("MergeTokens", func(t *testing.T) {
+		s := seed(t)
+		if err := s.CreateToken(ctx, Token{JTI: "j1", DatabaseID: "d1", Access: "rw", CreatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := s.GetToken(ctx, "j1"); err != nil || tok.RevokedAt != nil {
+			t.Fatalf("GetToken = %+v, %v", tok, err)
+		}
+		rev := now.Add(time.Second)
+		if err := s.MergeTokens(ctx, "d1", []Token{{JTI: "j1", Access: "rw", CreatedAt: now, RevokedAt: &rev}}); err != nil {
+			t.Fatal(err)
+		}
+		if tok, err := s.GetToken(ctx, "j1"); err != nil || tok.RevokedAt == nil {
+			t.Fatalf("GetToken after merge = %+v, %v", tok, err)
+		}
 	})
 	t.Run("CreateDatabase", func(t *testing.T) {
 		s := openTest(t)

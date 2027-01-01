@@ -472,6 +472,16 @@ func checkPlain(t *testing.T, rec *httptest.ResponseRecorder, code int, body str
 	}
 }
 
+func checkJSON(t *testing.T, rec *httptest.ResponseRecorder, code int, body string) {
+	t.Helper()
+	if rec.Code != code || strings.TrimSpace(rec.Body.String()) != body {
+		t.Fatalf("got %d %q, want %d %q", rec.Code, rec.Body, code, body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type %q", ct)
+	}
+}
+
 func (f *fixture) startServe() (cancel func(), done chan error, addr string) {
 	f.t.Helper()
 	cl, err := net.Listen("tcp", "127.0.0.1:0")
@@ -527,7 +537,7 @@ func TestReadyz(t *testing.T) {
 	})
 	cancel, done, addr := f.startServe()
 	waitReady(t, f.s, true, 5*time.Second)
-	checkPlain(t, f.get("GET", "/readyz"), 200, "ready")
+	checkJSON(t, f.get("GET", "/readyz"), 200, `{"status":"ok"}`)
 
 	// An in-flight request with an unfinished body keeps the drain waiting.
 	pr, pw := io.Pipe()

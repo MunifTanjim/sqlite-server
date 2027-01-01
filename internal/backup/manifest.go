@@ -8,10 +8,20 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
+
+// ErrReleased is returned by the manifest writers for a database released
+// to another node: its manifest belongs to the node that owns it now, so
+// this node no longer writes it.
+var ErrReleased = errors.New("backup: database is released")
+
+// releaseAttempts is how many times Release builds the manifest when the
+// row keeps changing under it.
+const releaseAttempts = 3
 
 // manifestTimeout bounds each manifest write.
 var manifestTimeout = 10 * time.Second
@@ -89,7 +99,9 @@ func ManifestOf(d meta.Database, tokens []meta.Token, usage []meta.Usage) Manife
 		UpdatedAt:        manifestTime(d.UpdatedAt),
 		Tokens:           make([]ManifestToken, 0, len(tokens)),
 	}
-	if d.State == meta.StateOffloaded && d.Offload != nil {
+	// Offloaded rows carry their offload point, released rows the point
+	// they were released at, so the next cold start can be checked.
+	if (d.State == meta.StateOffloaded || d.State == meta.StateReleased) && d.Offload != nil {
 		sum := d.Offload.Checksum
 		m.OffloadTXID, m.OffloadChecksum = d.Offload.TXID, &sum
 	}
@@ -113,6 +125,19 @@ func ManifestOf(d meta.Database, tokens []meta.Token, usage []meta.Usage) Manife
 		})
 	}
 	return m
+}
+
+// UsageRows returns the usage rows m carries; none unless m is a release
+// manifest.
+func (m Manifest) UsageRows() []meta.Usage {
+	out := make([]meta.Usage, 0, len(m.Usage))
+	for _, u := range m.Usage {
+		out = append(out, meta.Usage{
+			Month: u.Month, RowsRead: u.RowsRead, RowsWritten: u.RowsWritten,
+			QuotaRowsRead: u.QuotaRowsRead, QuotaRowsWritten: u.QuotaRowsWritten, Active: u.Active,
+		})
+	}
+	return out
 }
 
 func manifestTimePtr(t *time.Time) *time.Time {
@@ -140,7 +165,8 @@ func writeManifest(ctx context.Context, st Store, m Manifest) error {
 // the generation of the manifest flag read before the row, for
 // ClearManifestPending. After the write it checks the row and the flag: if a
 // change landed in between, the stored manifest may be older than the meta
-// database, so it writes once more. Callers log failures.
+// database, so it writes once more. For a released row it writes nothing and
+// returns ErrReleased. Callers log failures.
 func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, withUsage bool) (written time.Time, gen int64, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		_, g, err := ms.ManifestPending(ctx, id)
@@ -153,6 +179,9 @@ func writeManifestOf(ctx context.Context, st Store, ms *meta.Store, id string, w
 		}
 		if d == nil || d.PurgedAt != nil {
 			return time.Time{}, g, nil
+		}
+		if d.State == meta.StateReleased {
+			return time.Time{}, 0, ErrReleased
 		}
 		if attempt > 0 && g == gen && d.UpdatedAt.Equal(written) {
 			return written, gen, nil
@@ -209,19 +238,14 @@ func putManifest(ctx context.Context, st Store, m Manifest) error {
 
 // WriteManifestOf writes the manifest of the current meta row of id, with its
 // tokens but not its usage, and clears its pending flag for the version
-// written. It holds the id lock throughout, so writes for one id cannot land
+// written. For a released row it uploads nothing, leaves the flag as it is
+// and returns ErrReleased, whether or not the flag is set. It holds the id lock throughout, so writes for one id cannot land
 // out of order and cannot follow Purge; a write that finds the flag set again
 // meanwhile leaves it set, so the next write carries the change. The wait for
 // the lock is bounded by manifestTimeout. It uploads nothing when the flag is
 // not set, or when the row does not exist or is purged.
 func (s *Service) WriteManifestOf(ctx context.Context, id string) error {
 	return s.writeManifestLocked(ctx, id, false)
-}
-
-// WriteManifestWithUsage is WriteManifestOf that writes even when the flag is
-// not set and includes every usage row of the database, as a release needs.
-func (s *Service) WriteManifestWithUsage(ctx context.Context, id string) error {
-	return s.writeManifestOpts(ctx, id, true, true)
 }
 
 // writeManifestLocked is WriteManifestOf; with force set it writes the
@@ -231,6 +255,8 @@ func (s *Service) writeManifestLocked(ctx context.Context, id string, force bool
 }
 
 func (s *Service) writeManifestOpts(ctx context.Context, id string, force, withUsage bool) error {
+	// Before the lock: the check may tombstone the database, which closes it.
+	s.checkOwner(ctx, id)
 	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	unlock, err := s.locks.lock(lctx, id)
 	cancel()
@@ -238,6 +264,16 @@ func (s *Service) writeManifestOpts(ctx context.Context, id string, force, withU
 		return fmt.Errorf("wait for manifest lock: %w", err)
 	}
 	defer unlock()
+	// A released row is refused even without a pending flag, so a token
+	// change that committed after the release is reported, never taken for
+	// written.
+	d, err := manifestRow(ctx, s.o.Meta, id)
+	if err != nil {
+		return err
+	}
+	if d != nil && d.State == meta.StateReleased {
+		return ErrReleased
+	}
 	if !force {
 		pending, _, err := s.o.Meta.ManifestPending(ctx, id)
 		if err != nil {
@@ -251,12 +287,100 @@ func (s *Service) writeManifestOpts(ctx context.Context, id string, force, withU
 	// change that commits after that read makes the clear below a no-op.
 	written, gen, err := writeManifestOf(ctx, s.o.Store, s.o.Meta, id, withUsage)
 	if err != nil {
+		// ErrReleased keeps the flag: the change it marks is in no manifest.
 		return err
 	}
 	if err := s.o.Meta.ClearManifestPending(ctx, id, written, gen); err != nil {
 		return fmt.Errorf("clear manifest pending: %w", err)
 	}
 	return nil
+}
+
+// Release writes the release manifest of id, with its tokens, every usage
+// row and release point p (nil for none), then marks the row released with p
+// and clears its pending flag. It holds the id lock throughout, so no other
+// manifest write for id lands in between, and a writer that waits for the
+// lock afterwards finds the row released and writes nothing. If the row or
+// its tokens change between building the manifest and marking the row, it
+// builds the manifest again. On failure the row is unchanged, and if a
+// release manifest may have been stored, the row's manifest is flagged so the
+// sweeper replaces it. On success the id is fenced (see Fence). The database
+// must be closed and not replicating. It returns meta.ErrNotFound for an
+// unknown, deleted or purged row and ErrReleased for a released one.
+func (s *Service) Release(ctx context.Context, id string, p *meta.OffloadPoint) error {
+	if !meta.ValidID(id) {
+		return meta.ErrInvalidID
+	}
+	s.mu.Lock()
+	_, active := s.reps[id]
+	_, dead := s.dead[id]
+	s.mu.Unlock()
+	if active || dead {
+		return fmt.Errorf("backup: cannot release %s while it is replicating", id)
+	}
+	// Close-time maintenance would write to the bucket after the release.
+	s.cancelMaintenance(id)
+	lctx, cancel := context.WithTimeout(ctx, manifestTimeout)
+	unlock, err := s.locks.lock(lctx, id)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("wait for manifest lock: %w", err)
+	}
+	defer unlock()
+	put := false
+	err = s.release(ctx, id, p, &put)
+	if err == nil {
+		s.Fence(id)
+		return nil
+	}
+	if put {
+		// The stored manifest may be the release manifest of a row that
+		// stays here.
+		if ferr := s.o.Meta.MarkManifestPending(context.WithoutCancel(ctx), id); ferr != nil {
+			slog.Error("backup: flag manifest after a failed release", "id", id, "error", ferr)
+		}
+	}
+	return err
+}
+
+// release is Release under the id lock; put is set once a manifest put was
+// attempted.
+func (s *Service) release(ctx context.Context, id string, p *meta.OffloadPoint, put *bool) error {
+	for attempt := 0; attempt < releaseAttempts; attempt++ {
+		_, gen, err := s.o.Meta.ManifestPending(ctx, id)
+		if err != nil {
+			return fmt.Errorf("read manifest pending: %w", err)
+		}
+		d, err := manifestRow(ctx, s.o.Meta, id)
+		if err != nil {
+			return err
+		}
+		switch {
+		case d == nil || d.DeletedAt != nil || d.PurgedAt != nil:
+			return meta.ErrNotFound
+		case d.State == meta.StateReleased:
+			return ErrReleased
+		}
+		r := *d
+		r.State, r.Offload = meta.StateReleased, p
+		m, err := manifestFor(ctx, s.o.Meta, r, true)
+		if err != nil {
+			return err
+		}
+		*put = true
+		if err := putManifest(ctx, s.o.Store, m); err != nil {
+			return err
+		}
+		err = s.o.Meta.MarkReleased(ctx, id, p, gen)
+		if errors.Is(err, meta.ErrChanged) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("mark released: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("backup: release %s: the database kept changing", id)
 }
 
 // SweepManifests writes the pending manifests of databases, whether
@@ -291,7 +415,7 @@ func (s *Service) sweepManifests(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.WriteManifestOf(ctx, id); err == nil {
+		if err := s.WriteManifestOf(ctx, id); err == nil || errors.Is(err, ErrReleased) {
 			written++
 		} else {
 			failed++
@@ -312,6 +436,21 @@ func (s *Service) sweepManifests(ctx context.Context) {
 // PendingManifests returns the number of manifests the last sweep left
 // pending: the ones that failed, or that it did not reach.
 func (s *Service) PendingManifests() int { return int(s.pendingManifests.Load()) }
+
+// ReadManifest returns the manifest of database id stored in st. It returns
+// ErrNotExist when there is none.
+func ReadManifest(ctx context.Context, st Store, id string) (Manifest, error) {
+	rc, err := st.Get(ctx, ManifestKey(id))
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer rc.Close()
+	var m Manifest
+	if err := json.NewDecoder(rc).Decode(&m); err != nil {
+		return Manifest{}, fmt.Errorf("decode manifest of %s: %w", id, err)
+	}
+	return m, nil
+}
 
 // ReadManifests returns the manifest of every database in st, in id order.
 func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {
@@ -343,11 +482,23 @@ func ReadManifests(ctx context.Context, st Store) ([]Manifest, error) {
 	return out, nil
 }
 
-// Purge deletes the backup of id, including its manifest, and its backup
-// state. It refuses to run while a replicator for id is active.
+// ErrPurgeOwnedElsewhere is returned by Purge when the ownership record of
+// the database names another node. Purge then deletes nothing more.
+var ErrPurgeOwnedElsewhere = errors.New("backup: database is owned by another node")
+
+// Purge deletes the backup of id, owned by node, and its backup state. It refuses to run
+// while a replicator for id is active or id is fenced.
+//
+// The ownership record is the purge's commit point. Purge deletes every
+// other key first and the record last, and only while it still names this
+// node. A missing record therefore means an earlier purge already deleted
+// the backup, and Purge deletes no key: another node may since have created
+// the id, and its keys are not ours. While the record exists, another
+// node's create of the id fails.
+//
 // It holds the id lock, so a manifest write queued behind it finds no
 // pending flag and uploads nothing.
-func (s *Service) Purge(ctx context.Context, id string) error {
+func (s *Service) Purge(ctx context.Context, id, node string) error {
 	if !meta.ValidID(id) {
 		return meta.ErrInvalidID
 	}
@@ -357,14 +508,59 @@ func (s *Service) Purge(ctx context.Context, id string) error {
 	if active {
 		return fmt.Errorf("backup: cannot purge %s while it is replicating", id)
 	}
+	if s.Fenced(id) {
+		return fmt.Errorf("backup: purge %s: %w", id, ErrFenced)
+	}
 	s.cancelMaintenance(id)
 	unlock, err := s.locks.lock(ctx, id)
 	if err != nil {
 		return fmt.Errorf("backup: purge %s: %w", id, err)
 	}
 	defer unlock()
-	if err := s.o.Store.DeletePrefix(ctx, DBRoot(id)+"/"); err != nil {
+	if err := s.purgeKeys(ctx, id, node); err != nil {
 		return fmt.Errorf("backup: purge %s: %w", id, err)
 	}
 	return s.o.Meta.DeleteBackupState(ctx, id)
+}
+
+// purgeKeys deletes the keys of id, the ownership record last. See Purge.
+func (s *Service) purgeKeys(ctx context.Context, id, node string) error {
+	ours := func() (bool, error) {
+		o, _, err := ReadOwner(ctx, s.raw, id)
+		if errors.Is(err, ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if o.Node != node {
+			return false, ErrPurgeOwnedElsewhere
+		}
+		return true, nil
+	}
+	if ok, err := ours(); !ok {
+		return err
+	}
+	objs, err := s.o.Store.List(ctx, DBRoot(id)+"/")
+	if err != nil {
+		return err
+	}
+	owner := OwnerKey(id)
+	for _, o := range objs {
+		// owner.json and the lock file of its conditional writes.
+		if strings.HasPrefix(o.Key, owner) {
+			continue
+		}
+		if err := s.o.Store.Delete(ctx, o.Key); err != nil && !errors.Is(err, ErrNotExist) {
+			return err
+		}
+	}
+	// Read again: a forced adopt may have taken the id meanwhile.
+	if ok, err := ours(); !ok {
+		return err
+	}
+	if err := s.o.Store.Delete(ctx, owner); err != nil && !errors.Is(err, ErrNotExist) {
+		return err
+	}
+	return nil
 }

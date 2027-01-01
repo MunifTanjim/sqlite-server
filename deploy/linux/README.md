@@ -107,9 +107,13 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 
 ## Recover on this host
 
-If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. systemd loads the env file; do not `source` it in a shell.
+If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` rebuilds only the meta database: it marks every database this node owns as offloaded, and each is restored from the bucket on its first request, so it finishes quickly and the first request to each database is slower. It downloads no database files and writes nothing to the bucket.
 
-Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is restored.
+When recovering onto a replacement host, first power off the old VM through your cloud API and confirm it is terminated. A node that is still running can keep writing backups of its databases, and a later restore can then be corrupt. Use the old node's id (`SQLITE_SERVER_NODE_ID`) on the replacement.
+
+`recover` needs an empty data directory (no `meta.db`), takes the data directory lock (so stop the unit first), and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. systemd loads the env file; do not `source` it in a shell.
+
+Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is recovered.
 
 ```sh
 sudo systemctl stop sqlite-server

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +29,7 @@ import (
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/capi"
 	"github.com/MunifTanjim/sqlite-server/internal/hrana"
+	"github.com/MunifTanjim/sqlite-server/internal/httperr"
 	"github.com/MunifTanjim/sqlite-server/internal/memtrim"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
@@ -62,6 +62,9 @@ type Server struct {
 	backups     *backup.Service
 	backupStore backup.Store
 	metaBackup  *backup.MetaBackup
+	// nodeUsage reads other nodes' meta backups for forced adopts; nil
+	// when backups are disabled.
+	nodeUsage *backup.NodeUsageCache
 	// tier offloads idle databases and records last use; offload is off
 	// when backups are.
 	tier *tier.Tierer
@@ -87,6 +90,10 @@ type Server struct {
 	shutdownDeadline atomic.Int64
 	// ready is true from when Serve starts serving until shutdown begins.
 	ready atomic.Bool
+
+	countsMu sync.Mutex
+	counts   meta.NodeCounts
+	countsAt time.Time
 }
 
 // wrapBackupStore lets tests substitute the object store.
@@ -226,6 +233,17 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 			MetaPath: filepath.Join(cfg.DataDir, "meta.db"),
 		}
 	}
+	if backups != nil {
+		// Before anything can open a database or write to the bucket, and
+		// apart from the file cleanup below, which may fail. Each database
+		// stays fenced until its ownership is checked in this process.
+		if err := backups.FenceAtStart(context.Background()); err != nil {
+			backupStore.Close()
+			reg.Close()
+			store.Close()
+			return nil, fmt.Errorf("server: %w", err)
+		}
+	}
 	offloadAfter := cfg.OffloadAfter
 	if backups == nil && offloadAfter > 0 {
 		slog.Info("offload is disabled because backups are off")
@@ -262,12 +280,20 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 		DataDir:      cfg.DataDir,
 		OffloadAfter: offloadAfter,
 		Concurrency:  cfg.OffloadConcurrency,
+		NodeID:       cfg.NodeID,
 		Metrics:      mx,
 
 		RestoreConcurrency: cfg.RestoreDownloadConcurrency,
 		// s is set before any offload can run.
 		OpenOptions: func(d meta.Database) engine.OpenOptions { return s.openOptions(d) },
 	})
+	var nodeUsage *backup.NodeUsageCache
+	if backups != nil {
+		// A manifest write of a database not opened since the start checks
+		// its ownership first.
+		backups.SetOwnerCheck(tr.CheckOwner)
+		nodeUsage = backup.NewNodeUsageCache(backupStore, cfg.EngineTempDir)
+	}
 	// Files left by a crashed offload or restore. A failure is logged: the
 	// files of an offloaded row are never opened, and the next start retries.
 	if err := tr.CleanLeftovers(context.Background()); err != nil {
@@ -309,6 +335,7 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 		backups:     backups,
 		backupStore: backupStore,
 		metaBackup:  metaBackup,
+		nodeUsage:   nodeUsage,
 		tier:        tr,
 	}
 	s.registerComponentMetrics()
@@ -321,9 +348,13 @@ func newLocked(cfg config.Config, key ed25519.PrivateKey) (*Server, error) {
 		Metrics:  s.metrics.Handler(),
 
 		MaxDBSize:        cfg.MaxDBSize,
+		DataDir:          cfg.DataDir,
+		TempDir:          cfg.EngineTempDir,
+		NodeCounts:       s.nodeCounts,
 		Backups:          backups,
 		NodeID:           cfg.NodeID,
 		Tier:             tr,
+		NodeUsage:        nodeUsage,
 		BackupRetention:  cfg.BackupRetention,
 		DeletedRetention: cfg.DeletedRetention,
 	}, cfg.AdminToken)
@@ -388,6 +419,23 @@ func (s *Server) registerComponentMetrics() {
 // variable so tests can disable the cache.
 var ownedCountTTL = 10 * time.Second
 
+// nodeCounts returns the database counts by ownership, reused for up to
+// ownedCountTTL. A failed count returns the previous one.
+func (s *Server) nodeCounts() meta.NodeCounts {
+	s.countsMu.Lock()
+	defer s.countsMu.Unlock()
+	if !s.countsAt.IsZero() && time.Since(s.countsAt) < ownedCountTTL {
+		return s.counts
+	}
+	c, err := s.store.CountNodeDatabases(context.Background())
+	if err != nil {
+		slog.Warn("server: count databases", "err", err)
+		return s.counts
+	}
+	s.counts, s.countsAt = c, time.Now()
+	return c
+}
+
 // registerTieringMetrics exports the tiering counters and the backup lag.
 // It is called only when backups are enabled.
 func (s *Server) registerTieringMetrics() {
@@ -404,27 +452,10 @@ func (s *Server) registerTieringMetrics() {
 	m.CounterFunc("sqlite_server_cold_start_refusals_total", "Cold starts refused because the database was busy or deleted; not failures.",
 		func() float64 { return float64(stats().ColdStartRefusals) })
 
-	var mu sync.Mutex
-	var owned, offloaded int
-	var at time.Time
-	counts := func() (int, int) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !at.IsZero() && time.Since(at) < ownedCountTTL {
-			return owned, offloaded
-		}
-		o, off, err := s.store.CountOwned(context.Background())
-		if err != nil {
-			slog.Warn("server: count owned databases for metrics", "err", err)
-			return owned, offloaded
-		}
-		owned, offloaded, at = o, off, time.Now()
-		return owned, offloaded
-	}
 	m.GaugeFunc("sqlite_server_databases_owned", "Live databases this node owns, active or offloaded; cached for up to 10s.",
-		func() float64 { o, _ := counts(); return float64(o) })
+		func() float64 { return float64(s.nodeCounts().Owned) })
 	m.GaugeFunc("sqlite_server_databases_offloaded", "Live databases offloaded to the bucket; cached for up to 10s.",
-		func() float64 { _, o := counts(); return float64(o) })
+		func() float64 { return float64(s.nodeCounts().Offloaded) })
 	m.GaugeFunc("sqlite_server_oldest_unsynced_write_age_seconds", "Largest age of unshipped WAL frames over open databases.",
 		func() float64 {
 			var oldest time.Duration
@@ -630,11 +661,10 @@ func (s *Server) ClientHandler() http.Handler {
 }
 func (s *Server) AdminHandler() http.Handler { return s.admin.Handler }
 
-func writeErr(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
+func writeErr(w http.ResponseWriter, status int, msg string) { httperr.Write(w, status, msg) }
+
+// writeNotOnNode answers a request for a database this node released.
+func writeNotOnNode(w http.ResponseWriter) { httperr.NotOnNode(w) }
 
 func bearerToken(r *http.Request) (string, bool) {
 	scheme, tok, found := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -707,7 +737,7 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/readyz":
 		sw.class = classHealth
-		s.serveHealth(sw, r, s.ready.Load(), "ready", "not ready")
+		s.serveReadyz(sw, r)
 		return
 	}
 	id, rest, ok := ResolveDB(r, s.cfg.BaseDomain)
@@ -754,13 +784,17 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "database not found")
 		return
 	}
+	if db.State == meta.StateReleased {
+		writeNotOnNode(w)
+		return
+	}
 	// Restored before the slots are taken, so requests waiting for the
-	// same cold start do not run out of slot wait.
-	if db.State == meta.StateOffloaded {
-		if err := s.coldStart(ctx, id); err != nil {
-			s.writeColdStartErr(w, id, err)
-			return
-		}
+	// same cold start do not run out of slot wait. For a local database,
+	// Ensure only retries an ownership check that could not read the
+	// record.
+	if err := s.coldStart(ctx, id); err != nil {
+		s.writeColdStartErr(w, id, err)
+		return
 	}
 	// The slots are held until the hrana handler returns, so they cover the
 	// whole response, including a streamed cursor.
@@ -801,10 +835,10 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, "server shutting down")
 			return
 		}
-		if errors.Is(err, tier.ErrReleased) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusMisdirectedRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": "database is not on this node", "code": "database_not_on_node"})
+		if errors.Is(err, tier.ErrReleased) || errors.Is(err, tier.ErrNotOnNode) {
+			// Released after the row was read, or found owned elsewhere by
+			// the ownership check of this open.
+			writeNotOnNode(w)
 			return
 		}
 		slog.Error("client: acquire database", "db", id, "err", err)
@@ -816,7 +850,19 @@ func (s *Server) serveClient(w http.ResponseWriter, r *http.Request) {
 		// Called by the handler only for a new stream, while h holds the
 		// database open, so the func reports the lag of the instance h
 		// references.
-		target.BackupLag = func() func() time.Duration { return s.backups.UnsyncedAgeFunc(id) }
+		target.BackupLag = func() func() time.Duration {
+			lag := s.backups.UnsyncedAgeFunc(id)
+			return func() time.Duration {
+				// Not confirmed as this node's since the start (see
+				// tier.Tierer.CheckOwner): a write acknowledged now
+				// could be lost to a tombstone, so writes are refused
+				// as if backups were behind.
+				if s.backups.Fenced(id) {
+					return math.MaxInt64
+				}
+				return lag()
+			}
+		}
 	}
 	r2 := r.Clone(hrana.WithTarget(ctx, target))
 	r2.URL = &url.URL{Path: rest, RawQuery: r.URL.RawQuery}
@@ -862,10 +908,21 @@ func (s *Server) writeColdStartErr(w http.ResponseWriter, id string, err error) 
 	switch {
 	case errors.Is(err, meta.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "database not found")
+	case errors.Is(err, tier.ErrNotOnNode), errors.Is(err, tier.ErrReleased):
+		writeNotOnNode(w)
 	case errors.Is(err, dbmanager.ErrClosed):
 		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+	case errors.Is(err, tier.ErrOwnerUnchecked):
+		slog.Warn("client: cold start refused; ownership not checked", "db", id, "err", err)
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusServiceUnavailable, "database could not be restored from backup")
 	case errors.Is(err, tier.ErrBackupsDisabled):
 		writeErr(w, http.StatusServiceUnavailable, "database is offloaded and backups are disabled")
+	case errors.Is(err, backup.ErrNoBackup):
+		// Never served as an empty database: a listing that misses the
+		// snapshot would then hide the data. A retry does not help.
+		slog.Error("client: offloaded database has no backup; it cannot be restored", "db", id)
+		writeErr(w, http.StatusServiceUnavailable, "database has no backup")
 	case errors.Is(err, tier.ErrColdStartPending):
 		w.Header().Set("Retry-After", "1")
 		writeErr(w, http.StatusServiceUnavailable, "database is being restored from backup")
@@ -994,6 +1051,39 @@ func (s *Server) serveHealth(w http.ResponseWriter, r *http.Request, ok bool, ok
 	if r.Method != http.MethodHead {
 		io.WriteString(w, body)
 	}
+}
+
+// serveReadyz answers 503 until the server is serving and after shutdown
+// begins. While serving it answers 200 with status "degraded" when a database
+// is open whose writes are refused for lack of a backup, and "ok" otherwise.
+func (s *Server) serveReadyz(w http.ResponseWriter, r *http.Request) {
+	if !s.ready.Load() || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		s.serveHealth(w, r, s.ready.Load(), "", "not ready")
+		return
+	}
+	body := `{"status":"ok"}`
+	if s.backupsLagging() {
+		body = `{"status":"degraded"}`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodHead {
+		io.WriteString(w, body)
+	}
+}
+
+// backupsLagging reports whether an open database refuses writes: its
+// unshipped frames are older than MaxUnsynced, or its ownership is not
+// confirmed (fenced), as in the client path's BackupLag.
+func (s *Server) backupsLagging() bool {
+	if s.backups == nil {
+		return false
+	}
+	for _, id := range s.manager.OpenIDs() {
+		if s.backups.Fenced(id) || s.backups.UnsyncedAge(id) >= s.cfg.MaxUnsynced {
+			return true
+		}
+	}
+	return false
 }
 
 // Serve serves the client and admin APIs on the given listeners until ctx is
@@ -1154,6 +1244,11 @@ func (s *Server) doCloseResources() error {
 	if s.backups != nil {
 		if err := s.backups.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("server: close backups: %w", err))
+		}
+	}
+	if s.nodeUsage != nil {
+		if err := s.nodeUsage.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("server: close node usage cache: %w", err))
 		}
 	}
 	// The size-sample flush and the usage flush share the shutdown deadline
