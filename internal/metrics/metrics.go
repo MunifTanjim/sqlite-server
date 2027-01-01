@@ -26,6 +26,10 @@ type Metrics struct {
 	backupSyncs        prometheus.Counter
 	backupSyncFailures prometheus.Counter
 	backupSyncDuration prometheus.Histogram
+
+	snapshotFailures prometheus.Counter
+	writesRefused    prometheus.Counter
+	coldStartTime    prometheus.Histogram
 }
 
 // Label values of the component metrics. Each series is exported from the
@@ -82,6 +86,19 @@ func New() *Metrics {
 			Help:    "Backup sync duration.",
 			Buckets: []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30},
 		}),
+		snapshotFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sqlite_server_backup_snapshot_failures_total",
+			Help: "Periodic level-9 snapshot uploads that failed.",
+		}),
+		writesRefused: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sqlite_server_writes_refused_backup_total",
+			Help: "Statements refused with BACKUP_UNAVAILABLE because the backup lagged beyond --max-unsynced.",
+		}),
+		coldStartTime: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "sqlite_server_cold_start_duration_seconds",
+			Help:    "Time from the start of a successful cold start's restore to the database being marked active.",
+			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 30},
+		}),
 	}
 	for _, v := range concurrencyScopes {
 		m.concurrency.WithLabelValues(v)
@@ -109,7 +126,8 @@ func New() *Metrics {
 // RegisterBackups registers the backup families; call it only when backups
 // are enabled. ObserveBackupSync may be called before it.
 func (m *Metrics) RegisterBackups() {
-	m.reg.MustRegister(m.backupSyncs, m.backupSyncFailures, m.backupSyncDuration)
+	m.reg.MustRegister(m.backupSyncs, m.backupSyncFailures, m.backupSyncDuration,
+		m.snapshotFailures, m.writesRefused, m.coldStartTime)
 }
 
 // Registry returns the registry for other packages to register collectors on.
@@ -164,3 +182,12 @@ func (m *Metrics) ObserveBackupSync(d time.Duration, err error) {
 	}
 	m.backupSyncDuration.Observe(d.Seconds())
 }
+
+// ObserveSnapshotFailure counts a failed periodic snapshot upload.
+func (m *Metrics) ObserveSnapshotFailure() { m.snapshotFailures.Inc() }
+
+// RefuseBackupWrite counts a statement refused for the backup lag.
+func (m *Metrics) RefuseBackupWrite() { m.writesRefused.Inc() }
+
+// ObserveColdStart records the duration of a successful cold start.
+func (m *Metrics) ObserveColdStart(d time.Duration) { m.coldStartTime.Observe(d.Seconds()) }

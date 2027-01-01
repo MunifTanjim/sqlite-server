@@ -832,6 +832,31 @@ func TestOpenIDs(t *testing.T) {
 	eventually(t, "b gone", func() bool { return slices.Equal(m.OpenIDs(), []string{"a"}) })
 }
 
+func TestClientOpen(t *testing.T) {
+	f := newFake()
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour})
+	ctx := context.Background()
+	hi, err := m.AcquireInternal(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ClientOpen("a") {
+		t.Fatal("an internal open counts as a client's")
+	}
+	hc, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc.Release()
+	hi.Release()
+	if !m.ClientOpen("a") {
+		t.Fatal("a client's open not reported while the database stays open")
+	}
+	if m.ClientOpen("b") {
+		t.Fatal("unknown database reported open")
+	}
+}
+
 type eventLog struct {
 	mu sync.Mutex
 	ev []string
@@ -1407,4 +1432,94 @@ func TestShutdownIgnoresCaughtUp(t *testing.T) {
 	if len(f.closes) != 1 {
 		t.Fatalf("closes = %v", f.closes)
 	}
+}
+
+func TestPrepareRefusal(t *testing.T) {
+	f := newFake()
+	refuse := errors.New("refused")
+	var refusing atomic.Bool
+	refusing.Store(true)
+	var opened atomic.Int32
+	m, dir := newMgr(t, f, Options{
+		IdleTimeout: time.Hour,
+		Prepare: func(_ context.Context, id string) error {
+			if refusing.Load() {
+				return refuse
+			}
+			return nil
+		},
+		OnOpen: func(string, engine.DB) { opened.Add(1) },
+	})
+	ctx := context.Background()
+	if _, err := m.Acquire(ctx, "a", engine.OpenOptions{}); !errors.Is(err, refuse) {
+		t.Fatalf("got %v, want the Prepare error", err)
+	}
+	if opens, _ := f.counts(dbPath(dir, "a")); opens != 0 || opened.Load() != 0 {
+		t.Fatalf("opened %d times, OnOpen %d", opens, opened.Load())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dbs", "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("directory created on refusal: %v", err)
+	}
+	if n := m.OpenCount(); n != 0 {
+		t.Fatalf("OpenCount = %d", n)
+	}
+	refusing.Store(false)
+	h, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	f.checkFaults(t)
+}
+
+func TestOnUseSkipsInternalOpens(t *testing.T) {
+	f := newFake()
+	l := &eventLog{}
+	m, _ := newMgr(t, f, Options{IdleTimeout: time.Hour, OnUse: func(id string) { l.add("use:" + id) }})
+	ctx := context.Background()
+	// An internal open and close alone are not a use.
+	h, err := m.AcquireInternal(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	if err := m.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.get(); len(got) != 0 {
+		t.Fatalf("internal open and close: %v", got)
+	}
+	// A client acquire of an internally opened database makes its close a use.
+	h, err = m.AcquireInternal(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := m.Acquire(ctx, "a", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.Release()
+	h.Release()
+	if got := l.get(); len(got) != 0 {
+		t.Fatalf("before close: %v", got)
+	}
+	if err := m.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.get(); !slices.Equal(got, []string{"use:a"}) {
+		t.Fatalf("after close: %v", got)
+	}
+	// A client open is a use, and so is its close.
+	h, err = m.Acquire(ctx, "b", engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	if err := m.Remove("b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.get(); !slices.Equal(got, []string{"use:a", "use:b", "use:b"}) {
+		t.Fatalf("client open and close: %v", got)
+	}
+	f.checkFaults(t)
 }

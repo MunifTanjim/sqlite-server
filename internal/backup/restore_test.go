@@ -1,17 +1,26 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	mathrand "math/rand/v2"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/superfly/ltx"
+
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
+	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
 )
 
@@ -442,4 +451,334 @@ func TestRestoreStateSaveFailureStillSucceeds(t *testing.T) {
 	waitFor(t, "new snapshot", func() bool { return len(h.keys("a", SnapshotLevel)) > snaps+1 })
 	h.sync("a")
 	h.assertRestoreMatches("a", h.conn(db))
+}
+
+// partCountStore counts the range reads longer than an LTX header and the
+// most of them open at once. Each is delayed so concurrent reads overlap.
+type partCountStore struct {
+	Store
+	parts, open, maxOpen atomic.Int64
+}
+
+func (s *partCountStore) GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
+	if n <= ltx.HeaderSize {
+		return s.Store.GetRange(ctx, key, off, n)
+	}
+	s.parts.Add(1)
+	cur := s.open.Add(1)
+	for {
+		m := s.maxOpen.Load()
+		if cur <= m || s.maxOpen.CompareAndSwap(m, cur) {
+			break
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	rc, err := s.Store.GetRange(ctx, key, off, n)
+	if err != nil {
+		s.open.Add(-1)
+		return nil, err
+	}
+	return &partReader{ReadCloser: rc, done: func() { s.open.Add(-1) }}, nil
+}
+
+type partReader struct {
+	io.ReadCloser
+	once sync.Once
+	done func()
+}
+
+func (r *partReader) Close() error {
+	r.once.Do(r.done)
+	return r.ReadCloser.Close()
+}
+
+// backUpLargeDB writes a database of about 40 MiB of pseudo-random blobs and
+// stores it as the snapshot of id at TXID 1. It returns the database path.
+func backUpLargeDB(t *testing.T, eng engine.Engine, st Store, id string) string {
+	t.Helper()
+	ctx := context.Background()
+	src := filepath.Join(t.TempDir(), "src.db")
+	db, err := eng.Open(src, engine.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
+	exec(t, c, "BEGIN")
+	rng := mathrand.New(mathrand.NewPCG(1, 2))
+	blob := make([]byte, 64<<10)
+	for i := 0; i < 640; i++ {
+		for j := 0; j < len(blob); j += 8 {
+			binary.LittleEndian.PutUint64(blob[j:], rng.Uint64())
+		}
+		if _, err := c.Execute(ctx, engine.Stmt{SQL: "INSERT INTO t (v) VALUES (?)", Args: []engine.Value{{Kind: engine.KindBlob, Blob: blob}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(t, c, "COMMIT")
+	c.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pageSize, commit, err := snapshotDims(src, src+"-wal", WALPos{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := int64(pageSize) * int64(commit); size < 40<<20 {
+		t.Fatalf("source database is %d bytes", size)
+	}
+	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: 1, Timestamp: time.Now()}
+	err = putLTX(ctx, st, id, LTXKey(id, SnapshotLevel, 1, 1), info, false, func(yield func(uint32, []byte) error) error {
+		_, _, err := ReadSnapshot(src, src+"-wal", WALPos{}, yield)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
+}
+
+func noRestoreLeftovers(t *testing.T, dir string) {
+	t.Helper()
+	matches, _ := filepath.Glob(filepath.Join(dir, "restore-*"))
+	if len(matches) != 0 {
+		t.Fatalf("staging files left: %v", matches)
+	}
+}
+
+func TestRestoreDBWithParallelParts(t *testing.T) {
+	eng := enginetest.Engine(t)
+	st := &partCountStore{Store: cpStore(t)}
+	src := backUpLargeDB(t, eng, st, "a")
+
+	dataDir := t.TempDir()
+	res, err := RestoreDBWith(context.Background(), st, eng, dataDir, "a", nil, RestoreOptions{Concurrency: 4, SkipIntegrityCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "dbs", "a", "data.db")
+	want, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("restored file differs from the source (%d vs %d bytes)", len(got), len(want))
+	}
+	if n := queryInt(t, openRestored(t, eng, path), "SELECT count(*) FROM t"); n != 640 {
+		t.Fatalf("rows = %d", n)
+	}
+	sum, err := fileCRC64(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TXID != 1 || res.PostApplyChecksum != sum {
+		t.Fatalf("result %+v, file checksum %d", res, sum)
+	}
+	if p, m := st.parts.Load(), st.maxOpen.Load(); p < 5 || m < 2 || m > 4 {
+		t.Fatalf("%d part reads, at most %d open at once", p, m)
+	}
+	noRestoreLeftovers(t, filepath.Dir(path))
+}
+
+func TestRestoreDBWithCorruptSnapshot(t *testing.T) {
+	eng := enginetest.Engine(t)
+	bucket := filepath.Join(t.TempDir(), "bucket")
+	st, err := OpenStore(context.Background(), "file://"+bucket+"?create_dir=true", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	backUpLargeDB(t, eng, st, "a")
+
+	obj := filepath.Join(bucket, filepath.FromSlash(LTXKey("a", SnapshotLevel, 1, 1)))
+	b, err := os.ReadFile(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0xff
+	if err := os.WriteFile(obj, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	_, err = RestoreDBWith(context.Background(), st, eng, dataDir, "a", nil, RestoreOptions{Concurrency: 4, SkipIntegrityCheck: true})
+	if !errors.Is(err, ltx.ErrChecksumMismatch) {
+		t.Fatalf("err = %v", err)
+	}
+	dir := filepath.Join(dataDir, "dbs", "a")
+	if _, err := os.Stat(filepath.Join(dir, "data.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data.db: %v", err)
+	}
+	noRestoreLeftovers(t, dir)
+}
+
+// putTrackedLTX stores a level-0 file at txid with checksum tracking whose
+// page 1 holds fill and whose trailer records post.
+func putTrackedLTX(t *testing.T, st Store, txid uint64, fill byte, post ltx.Checksum) {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = enc.EncodeHeader(ltx.Header{
+		Version: ltx.Version, PageSize: cpPageSize, Commit: 1,
+		MinTXID: ltx.TXID(txid), MaxTXID: ltx.TXID(txid), Timestamp: time.Now().UnixMilli(),
+		PreApplyChecksum: ltx.ChecksumFlag | 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, bytes.Repeat([]byte{fill}, cpPageSize)); err != nil {
+		t.Fatal(err)
+	}
+	enc.SetPostApplyChecksum(post)
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Put(context.Background(), LTXKey("db", 0, txid, txid), &buf); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreDBWithChecksPostApplyChecksum(t *testing.T) {
+	right := ltx.ChecksumPage(1, bytes.Repeat([]byte{7}, cpPageSize))
+	for _, tc := range []struct {
+		name string
+		post ltx.Checksum
+		ok   bool
+	}{
+		{"matching", right, true},
+		{"mismatching", right ^ 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := cpStore(t)
+			cpPut(t, st, SnapshotLevel, 1, 1, time.Now(), 1, map[uint32]byte{1: 1})
+			putTrackedLTX(t, st, 2, 7, tc.post)
+			dataDir := t.TempDir()
+			res, err := RestoreDBWith(context.Background(), st, nil, dataDir, "db", nil, RestoreOptions{SkipIntegrityCheck: true})
+			dir := filepath.Join(dataDir, "dbs", "db")
+			if tc.ok {
+				if err != nil || res.TXID != 2 {
+					t.Fatalf("res %+v, err %v", res, err)
+				}
+				return
+			}
+			if !errors.Is(err, ltx.ErrChecksumMismatch) {
+				t.Fatalf("err = %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "data.db")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("data.db: %v", err)
+			}
+			noRestoreLeftovers(t, dir)
+		})
+	}
+}
+
+// failPartStore fails the range read of the second part; the other part
+// reads wait for their context to end and count the cancellations.
+type failPartStore struct {
+	Store
+	cancelled atomic.Int64
+}
+
+var errPartRead = errors.New("part read failed")
+
+func (s *failPartStore) GetRange(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
+	if n <= ltx.HeaderSize {
+		return s.Store.GetRange(ctx, key, off, n)
+	}
+	if off == restorePartSize {
+		return nil, errPartRead
+	}
+	select {
+	case <-ctx.Done():
+		s.cancelled.Add(1)
+		return nil, ctx.Err()
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("part read not cancelled")
+	}
+}
+
+func TestRestoreDBWithPartErrorCancelsOthers(t *testing.T) {
+	eng := enginetest.Engine(t)
+	base := cpStore(t)
+	backUpLargeDB(t, eng, base, "a")
+	st := &failPartStore{Store: base}
+
+	dataDir := t.TempDir()
+	_, err := RestoreDBWith(context.Background(), st, eng, dataDir, "a", nil, RestoreOptions{Concurrency: 4, SkipIntegrityCheck: true})
+	if !errors.Is(err, errPartRead) {
+		t.Fatalf("err = %v", err)
+	}
+	if st.cancelled.Load() == 0 {
+		t.Fatal("no part read was cancelled")
+	}
+	dir := filepath.Join(dataDir, "dbs", "a")
+	if _, err := os.Stat(filepath.Join(dir, "data.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data.db: %v", err)
+	}
+	noRestoreLeftovers(t, dir)
+}
+
+func TestRestoreDBWithReportsPhases(t *testing.T) {
+	eng := enginetest.Engine(t)
+	st := cpStore(t)
+	backUpLargeDB(t, eng, st, "a")
+
+	var phases []string
+	_, err := RestoreDBWith(context.Background(), st, eng, t.TempDir(), "a", nil, RestoreOptions{
+		SkipIntegrityCheck: true,
+		OnPhase: func(phase string, d time.Duration) {
+			if d < 0 {
+				t.Errorf("phase %s took %s", phase, d)
+			}
+			phases = append(phases, phase)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"download", "verify", "swap"}; !reflect.DeepEqual(phases, want) {
+		t.Fatalf("phases = %v, want %v", phases, want)
+	}
+}
+
+func TestPutSnapshotFileRoundTrips(t *testing.T) {
+	eng := enginetest.Engine(t)
+	src := filepath.Join(t.TempDir(), "src.db")
+	db, err := eng.Open(src, engine.OpenOptions{ManualCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec(t, c, "INSERT INTO t (v) VALUES ('x'), ('y')")
+	c.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st := cpStore(t)
+	if err := PutSnapshotFile(context.Background(), st, "bench", src); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if _, err := RestoreDB(context.Background(), st, eng, dataDir, "bench", nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "dbs", "bench", "data.db")
+	if n := queryInt(t, openRestored(t, eng, path), "SELECT count(*) FROM t"); n != 2 {
+		t.Fatalf("rows = %d", n)
+	}
 }

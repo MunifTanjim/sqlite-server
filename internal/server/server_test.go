@@ -43,6 +43,23 @@ func newFixture(t *testing.T) *fixture { return newFixtureWith(t, nil) }
 
 func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 	t.Helper()
+	cfg := fixtureConfig(t, mod)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.closeResources() })
+	key, err := auth.LoadPrivateKey(cfg.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+}
+
+// fixtureConfig returns the config newFixtureWith starts a server with, and
+// writes its signing key.
+func fixtureConfig(t *testing.T, mod func(*config.Config)) config.Config {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Config{
 		Listen:           "127.0.0.1:0",
@@ -62,16 +79,7 @@ func newFixtureWith(t *testing.T, mod func(*config.Config)) *fixture {
 		mod(&cfg)
 	}
 	writeTestKey(t, cfg.KeyFile)
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.closeResources() })
-	key, err := auth.LoadPrivateKey(cfg.KeyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &fixture{t: t, s: s, dataDir: cfg.DataDir, issuer: &auth.Issuer{Key: key, Store: s.store}}
+	return cfg
 }
 
 // writeTestKey creates the signing key at path unless one exists: the server
@@ -472,6 +480,16 @@ func checkPlain(t *testing.T, rec *httptest.ResponseRecorder, code int, body str
 	}
 }
 
+func checkJSON(t *testing.T, rec *httptest.ResponseRecorder, code int, body string) {
+	t.Helper()
+	if rec.Code != code || strings.TrimSpace(rec.Body.String()) != body {
+		t.Fatalf("got %d %q, want %d %q", rec.Code, rec.Body, code, body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type %q", ct)
+	}
+}
+
 func (f *fixture) startServe() (cancel func(), done chan error, addr string) {
 	f.t.Helper()
 	cl, err := net.Listen("tcp", "127.0.0.1:0")
@@ -527,7 +545,7 @@ func TestReadyz(t *testing.T) {
 	})
 	cancel, done, addr := f.startServe()
 	waitReady(t, f.s, true, 5*time.Second)
-	checkPlain(t, f.get("GET", "/readyz"), 200, "ready")
+	checkJSON(t, f.get("GET", "/readyz"), 200, `{"status":"ok"}`)
 
 	// An in-flight request with an unfinished body keeps the drain waiting.
 	pr, pw := io.Pipe()
@@ -991,5 +1009,61 @@ func TestNonGetMetricsIsCountedAsAdmin(t *testing.T) {
 	}
 	if body := f.scrape(); !strings.Contains(body, `sqlite_server_http_requests_total{class="admin",code="401"} 1`) {
 		t.Fatalf("POST /metrics not counted:\n%s", body)
+	}
+}
+
+func TestTieringMetrics(t *testing.T) {
+	f := newColdFixture(t, nil)
+	f.offloadedDB("abc", 2)
+	for _, c := range []struct {
+		series string
+		want   float64
+	}{
+		{"sqlite_server_offloads_total", 1},
+		{"sqlite_server_offload_failures_total", 0},
+		{"sqlite_server_cold_starts_total", 0},
+		{"sqlite_server_databases_offloaded", 1},
+		{"sqlite_server_databases_owned", 1},
+	} {
+		if v, ok := series(f.scrape(), c.series); !ok || v != c.want {
+			t.Errorf("%s = %v (present %v), want %v", c.series, v, ok, c.want)
+		}
+	}
+	if n := f.count("abc"); n != 2 {
+		t.Fatalf("rows after cold start = %d", n)
+	}
+	// The counts were cached by the scrape above; refresh them.
+	old := ownedCountTTL
+	ownedCountTTL = 0
+	t.Cleanup(func() { ownedCountTTL = old })
+	body := f.scrape()
+	for _, c := range []struct {
+		series string
+		want   float64
+	}{
+		{"sqlite_server_offloads_total", 1},
+		{"sqlite_server_databases_offloaded", 0},
+		{"sqlite_server_databases_owned", 1},
+		{"sqlite_server_cold_starts_total", 1},
+		{"sqlite_server_cold_start_failures_total", 0},
+		{"sqlite_server_cold_start_refusals_total", 0},
+		{"sqlite_server_cold_start_duration_seconds_count", 1},
+		{"sqlite_server_backup_snapshot_failures_total", 0},
+		{"sqlite_server_writes_refused_backup_total", 0},
+	} {
+		if v, ok := series(body, c.series); !ok || v != c.want {
+			t.Errorf("%s = %v (present %v), want %v", c.series, v, ok, c.want)
+		}
+	}
+	if _, ok := series(body, "sqlite_server_oldest_unsynced_write_age_seconds"); !ok {
+		t.Error("oldest unsynced gauge missing")
+	}
+	if !strings.Contains(body, `sqlite_server_cold_start_duration_seconds_bucket{le="0.05"}`) {
+		t.Error("cold start histogram buckets missing")
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "sqlite_server_") && (strings.Contains(line, `db="`) || strings.Contains(line, `tenant="`)) {
+			t.Errorf("per-database series: %s", line)
+		}
 	}
 }

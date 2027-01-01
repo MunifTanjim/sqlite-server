@@ -12,8 +12,8 @@ import (
 // SnapshotLevel is the LTX level that holds full-database snapshots.
 const SnapshotLevel = 9
 
-// MetaKey is the object key of the backed-up meta database.
-const MetaKey = "meta/meta.db"
+// MetaKey returns the object key of a node's backed-up meta database.
+func MetaKey(nodeID string) string { return "nodes/" + nodeID + "/meta.db" }
 
 // DBRoot returns the key prefix of a database's backup.
 func DBRoot(id string) string { return "dbs/" + id }

@@ -32,12 +32,85 @@ type failStore struct {
 	// failEncode makes the encoder of every Put fail, as a bug in reading
 	// or encoding pages would, so the error is not a store error.
 	failEncode atomic.Bool
+	// block holds Put and List calls that match until it is released.
+	block atomic.Pointer[storeBlock]
+	// beforeCreate runs at the start of each PutIfNotExist, as a concurrent
+	// writer of the key would.
+	beforeCreate atomic.Pointer[func(key string)]
+}
+
+// storeBlock holds store calls whose op ("put" or "list") and key match
+// until release is closed or their context ends.
+type storeBlock struct {
+	match   func(op, key string) bool
+	release chan struct{}
+	entered chan struct{}
+}
+
+// blockStore holds matching store calls until the test ends or the returned
+// func is called. Each held call sends on entered.
+func (h *harness) blockStore(match func(op, key string) bool) (entered <-chan struct{}, release func()) {
+	b := &storeBlock{match: match, release: make(chan struct{}), entered: make(chan struct{}, 64)}
+	h.store.block.Store(b)
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			h.store.block.Store(nil)
+			close(b.release)
+		})
+	}
+	h.t.Cleanup(release)
+	return b.entered, release
+}
+
+func (s *failStore) wait(ctx context.Context, op, key string) error {
+	b := s.block.Load()
+	if b == nil || !b.match(op, key) {
+		return nil
+	}
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *failStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	if err := s.wait(ctx, "list", prefix); err != nil {
+		return nil, err
+	}
+	return s.Store.List(ctx, prefix)
 }
 
 // failPut makes Put fail for keys that match.
 func (s *failStore) failPut(match func(key string) bool) { s.failKey.Store(&match) }
 
 func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s *failStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	if f := s.beforeCreate.Load(); f != nil {
+		(*f)(key)
+	}
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s *failStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s *failStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	if err := s.wait(ctx, "put", key); err != nil {
+		return err
+	}
 	if f := s.failKey.Load(); f != nil && (*f)(key) {
 		return errors.New("injected put failure")
 	}
@@ -48,7 +121,7 @@ func (s *failStore) Put(ctx context.Context, key string, r io.Reader) error {
 	if s.fail.Load() || s.failNext.Add(-1) >= 0 {
 		return errors.New("injected put failure")
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 type harness struct {
@@ -877,7 +950,7 @@ func TestPutLTXRecoversEncoderPanic(t *testing.T) {
 	r := newWALReplicator("p", nil, h.dbPath("p"), h.svc.o)
 	key := LTXKey("p", 0, 2, 2)
 	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 2, MaxTXID: 2, Timestamp: time.Now()}
-	err := r.putLTX(context.Background(), key, info, func(func(uint32, []byte) error) error { panic("boom") })
+	err := r.putLTX(context.Background(), key, info, false, func(func(uint32, []byte) error) error { panic("boom") })
 	if err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Fatalf("err = %v", err)
 	}
@@ -1073,6 +1146,14 @@ type panicStore struct{ Store }
 
 func (panicStore) Put(context.Context, string, io.Reader) error { panic("injected put panic") }
 
+func (panicStore) PutIfNotExist(context.Context, string, io.Reader) error {
+	panic("injected put panic")
+}
+
+func (panicStore) PutIfVersion(context.Context, string, io.Reader, string) error {
+	panic("injected put panic")
+}
+
 func TestLoopPanicStopsReplicating(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Store = panicStore{o.Store} })
 	db := h.open("a")
@@ -1092,6 +1173,14 @@ func (panicAfterReadStore) Put(ctx context.Context, key string, r io.Reader) err
 	panic("injected put panic")
 }
 
+func (s panicAfterReadStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.Put(ctx, key, r)
+}
+
+func (s panicAfterReadStore) PutIfVersion(ctx context.Context, key string, r io.Reader, _ string) error {
+	return s.Put(ctx, key, r)
+}
+
 func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
 	before := runtime.NumGoroutine()
 	info := LTXInfo{PageSize: 4096, Commit: 1, MinTXID: 1, MaxTXID: 1, Timestamp: time.Now()}
@@ -1101,7 +1190,7 @@ func TestPutLTXPanickingStoreDoesNotLeak(t *testing.T) {
 				t.Fatal("Put did not panic")
 			}
 		}()
-		_ = putLTX(context.Background(), panicAfterReadStore{}, "a", "k", info, func(yield func(uint32, []byte) error) error {
+		_ = putLTX(context.Background(), panicAfterReadStore{}, "a", "k", info, false, func(yield func(uint32, []byte) error) error {
 			return yield(1, make([]byte, 4096))
 		})
 	}()
@@ -1294,6 +1383,9 @@ func (h *harness) recordPuts(id string) (urgent func() []bool) {
 func TestCloseSavesAreUrgent(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
 	db := h.open("a")
+	// The runner's first sync comes from its own goroutine; let it happen
+	// before recording, so its routine save is not taken for one by Close.
+	h.waitFirstSync("a")
 	c := h.conn(db)
 	exec(t, c, "CREATE TABLE t (v TEXT)")
 	h.sync("a")
@@ -1576,4 +1668,770 @@ func TestReplicatorShrinksWALOfReopenedDatabase(t *testing.T) {
 		t.Fatalf("WAL size %d after sync, was %d", after.Size(), before.Size())
 	}
 	exec(t, h.conn(db2), "UPDATE t SET b = randomblob(200000)")
+}
+
+func TestUnsyncedAge(t *testing.T) {
+	h := newHarness(t, nil)
+	db := h.open("a")
+	c := h.conn(db)
+	h.store.fail.Store(true)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "unsynced age of a second", func() bool { return h.svc.UnsyncedAge("a") >= time.Second })
+	h.store.fail.Store(false)
+	waitFor(t, "unsynced age to clear", func() bool { return h.svc.UnsyncedAge("a") == 0 })
+	if got := h.svc.UnsyncedAge("missing"); got != 0 {
+		t.Fatalf("UnsyncedAge of a database without a replicator = %v, want 0", got)
+	}
+}
+
+func TestUnsyncedAgeZeroWhenNothingUnshipped(t *testing.T) {
+	t.Run("idle while the store fails", func(t *testing.T) {
+		h := newHarness(t, nil)
+		db := h.open("a")
+		exec(t, h.conn(db), "CREATE TABLE t(x)")
+		waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+		h.store.fail.Store(true)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if got := h.svc.UnsyncedAge("a"); got != 0 {
+				t.Fatalf("UnsyncedAge = %v, want 0", got)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	t.Run("shipped but the snapshot fails", func(t *testing.T) {
+		// Syncs every 100ms with retries within 20ms keep the published
+		// state fresh, so the age comes from the syncs, not a WAL check.
+		h := newHarness(t, func(o *Options) {
+			o.SnapshotInterval = time.Millisecond
+			o.SyncInterval = 100 * time.Millisecond
+		})
+		db := h.open("a")
+		c := h.conn(db)
+		exec(t, c, "CREATE TABLE t(x)")
+		waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+		h.store.failPut(func(key string) bool { return strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel)) })
+		txid := h.state("a").TXID
+		exec(t, c, "INSERT INTO t VALUES (1)")
+		waitFor(t, "write shipped and snapshot failing", func() bool {
+			return h.state("a").TXID > txid && h.lastErr("a") != ""
+		})
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if got := h.svc.UnsyncedAge("a"); got != 0 {
+				t.Fatalf("UnsyncedAge = %v, want 0", got)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
+
+// The age counts from the start of the last sync that found everything
+// shipped, so it is never lower than the time the frames may have waited.
+func TestUnsyncedAgeCountsFromLastCleanSync(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	h := newHarness(t, func(o *Options) { o.SyncInterval = interval })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	h.store.fail.Store(true)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	writeAt := time.Now()
+	var age, d time.Duration
+	waitFor(t, "unsynced age", func() bool {
+		d = time.Since(writeAt)
+		age = h.svc.UnsyncedAge("a")
+		return age > 0
+	})
+	if age < d {
+		t.Fatalf("first unsynced age = %v, want >= %v since the write", age, d)
+	}
+}
+
+func TestUnsyncedAgeFunc(t *testing.T) {
+	h := newHarness(t, nil)
+	if got := h.svc.UnsyncedAgeFunc("missing")(); got != 0 {
+		t.Fatalf("UnsyncedAgeFunc of a database without a replicator = %v, want 0", got)
+	}
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	age := h.svc.UnsyncedAgeFunc("a")
+	if got := age(); got != 0 {
+		t.Fatalf("age = %v, want 0", got)
+	}
+	h.store.fail.Store(true)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "lag through the resolved func", func() bool { return age() >= 100*time.Millisecond })
+	h.store.fail.Store(false)
+	waitFor(t, "lag to clear through the resolved func", func() bool { return age() == 0 })
+}
+
+func waitEntered(t *testing.T, entered <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// A sync held up after a clean one must not hide writes made meanwhile.
+func TestUnsyncedAgeWhileSyncBlocked(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	h := newHarness(t, func(o *Options) { o.SyncInterval = interval })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	entered, _ := h.blockStore(func(op, key string) bool { return op == "put" })
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitEntered(t, entered, "the sync to reach the store")
+	start := time.Now()
+	waitFor(t, "unsynced age past the sync interval", func() bool { return h.svc.UnsyncedAge("a") > interval })
+	if d := time.Since(start); d > 10*interval {
+		t.Fatalf("age took %v to pass %v", d, interval)
+	}
+}
+
+// A sync held up with nothing written, as by a slow maintenance pass on an
+// idle database, keeps the age at 0.
+func TestUnsyncedAgeZeroWhileIdleSyncBlocked(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	var offset atomic.Int64
+	h := newHarness(t, func(o *Options) {
+		o.SyncInterval = interval
+		o.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	})
+	db := h.open("a")
+	exec(t, h.conn(db), "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	waitFor(t, "a clean sync", func() bool { snap := h.rep("a").snap.Load(); return snap.synced && snap.clean })
+	entered, _ := h.blockStore(func(op, key string) bool { return op == "list" })
+	offset.Store(int64(2 * time.Hour)) // maintenance is due
+	waitEntered(t, entered, "maintenance to reach the store")
+	time.Sleep(4 * interval) // the published state goes stale
+	deadline := time.Now().Add(10 * interval)
+	for time.Now().Before(deadline) {
+		if got := h.svc.UnsyncedAge("a"); got != 0 {
+			t.Fatalf("UnsyncedAge = %v, want 0", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Before the first sync completes, a write is counted from when replication
+// started.
+func TestUnsyncedAgeBeforeFirstSync(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	h := newHarness(t, func(o *Options) { o.SyncInterval = interval })
+	entered, _ := h.blockStore(func(op, key string) bool { return op == "list" })
+	opened := time.Now()
+	db := h.open("a")
+	exec(t, h.conn(db), "CREATE TABLE t(x)")
+	waitEntered(t, entered, "the first sync to reach the store")
+	var age time.Duration
+	waitFor(t, "unsynced age past the sync interval", func() bool { age = h.svc.UnsyncedAge("a"); return age > interval })
+	if since := time.Since(opened); age > since {
+		t.Fatalf("age %v exceeds the time since opening %v", age, since)
+	}
+}
+
+// shippedThenMaintenanceBlocked writes a row and holds the maintenance pass
+// that runs right after the sync that ships it. checkpoint makes that sync
+// also checkpoint the WAL. It returns the harness, a connection and the
+// sync interval.
+func shippedThenMaintenanceBlocked(t *testing.T, checkpoint bool) (*harness, engine.Conn, time.Duration) {
+	t.Helper()
+	const interval = 50 * time.Millisecond
+	var offset atomic.Int64
+	var target atomic.Uint64
+	var h *harness
+	h = newHarness(t, func(o *Options) {
+		o.SyncInterval = interval
+		o.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+		o.OnSync = func(_ time.Duration, err error) {
+			// Runs on the sync goroutine just before maintenance.
+			if tx := target.Load(); err == nil && tx != 0 && offset.Load() == 0 && h.state("a").TXID >= tx {
+				offset.Store(int64(2 * time.Hour))
+			}
+		}
+	})
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	if checkpoint {
+		old := h.setCheckpointThreshold("a", 0)
+		t.Cleanup(func() { checkpointThreshold = old })
+	}
+	checkpoints := h.rep("a").checkpoints.Load()
+	entered, _ := h.blockStore(func(op, key string) bool { return op == "list" })
+	target.Store(h.state("a").TXID + 1)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitEntered(t, entered, "maintenance after the shipping sync")
+	if checkpoint && h.rep("a").checkpoints.Load() == checkpoints {
+		t.Fatal("the shipping sync did not checkpoint")
+	}
+	time.Sleep(4 * interval) // the published state goes stale
+	return h, c, interval
+}
+
+func assertAgeStaysZero(t *testing.T, h *harness, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if got := h.svc.UnsyncedAge("a"); got != 0 {
+			t.Fatalf("UnsyncedAge = %v, want 0", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestUnsyncedAgeAfterShipWhileMaintenanceBlocked(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		name := "ship"
+		if checkpoint {
+			name = "ship and checkpoint"
+		}
+		t.Run(name+", no writes", func(t *testing.T) {
+			h, _, interval := shippedThenMaintenanceBlocked(t, checkpoint)
+			assertAgeStaysZero(t, h, 10*interval)
+		})
+		t.Run(name+", write during the block", func(t *testing.T) {
+			h, c, interval := shippedThenMaintenanceBlocked(t, checkpoint)
+			assertAgeStaysZero(t, h, 2*interval)
+			exec(t, c, "INSERT INTO t VALUES (2)")
+			waitFor(t, "unsynced age past the sync interval", func() bool { return h.svc.UnsyncedAge("a") > interval })
+		})
+	}
+}
+
+func TestWALHasFramesPast(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-wal")
+	if !walHasFramesPast(missing, WALPos{}) {
+		t.Fatal("a missing WAL must count as changed")
+	}
+	empty := filepath.Join(dir, "empty-wal")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if walHasFramesPast(empty, WALPos{}) {
+		t.Fatal("an empty WAL at the zero position has no frames past it")
+	}
+	if !walHasFramesPast(empty, WALPos{Salt1: 1, Offset: walHeaderSize}) {
+		t.Fatal("an empty WAL behind a held position must count as changed")
+	}
+}
+
+// staleSnapshot ages the published sync state past the point where
+// unsyncedAge trusts it, as when the next sync is held up.
+func staleSnapshot(r *walReplicator) {
+	s := *r.snap.Load()
+	s.publishedAt = time.Now().Add(-3 * r.syncInterval)
+	r.snap.Store(&s)
+}
+
+// A sync that ships a WAL restarted over checkpointed frames, which leaves
+// old frames past the shipped position, then no writes: age 0.
+func TestUnsyncedAgeAfterShippingRestartedWAL(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	for i := 0; i < 20; i++ {
+		exec(t, c, "INSERT INTO t VALUES (randomblob(1000))")
+	}
+	old := h.setCheckpointThreshold("a", 0)
+	h.sync("a")
+	h.setCheckpointThreshold("a", old)
+	r := h.rep("a")
+	if r.checkpoints.Load() == 0 {
+		t.Fatal("the sync did not checkpoint")
+	}
+	before := r.snap.Load().pos
+	exec(t, c, "INSERT INTO t VALUES (1)") // restarts the WAL
+	h.sync("a")
+	snap := r.snap.Load()
+	if snap.pos.Salt1 == before.Salt1 && snap.pos.Salt2 == before.Salt2 {
+		t.Fatal("the write did not restart the WAL")
+	}
+	fi, err := os.Stat(r.walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() <= snap.pos.Offset {
+		t.Fatalf("WAL size %d, want old frames past the shipped offset %d", fi.Size(), snap.pos.Offset)
+	}
+	if !snap.clean {
+		t.Fatal("the sync was not clean")
+	}
+	staleSnapshot(r)
+	if got := r.unsyncedAge(); got != 0 {
+		t.Fatalf("UnsyncedAge = %v, want 0", got)
+	}
+	exec(t, c, "INSERT INTO t VALUES (2)")
+	time.Sleep(walCheckTTL) // the cached check of the same state
+	if got := r.unsyncedAge(); got == 0 {
+		t.Fatal("UnsyncedAge = 0 after a write, want > 0")
+	}
+}
+
+// A sync that truncates the WAL, then no writes: age 0.
+func TestUnsyncedAgeAfterTruncatingSync(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.openWith("a", engine.OpenOptions{ManualCheckpoint: true, MaxPageCount: 256, MaxWALFactor: 4, MinWALCapBytes: 1 << 20})
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(b)")
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	h.sync("a")
+	full := false
+	for i := 0; i < 200 && !full; i++ {
+		_, err := c.Execute(context.Background(), engine.Stmt{SQL: "UPDATE t SET b = randomblob(200000)"}, nil)
+		var ee *engine.Error
+		full = errors.As(err, &ee) && ee.Code == "SQLITE_FULL"
+		if err != nil && !full {
+			t.Fatal(err)
+		}
+	}
+	if !full {
+		t.Fatal("WAL did not reach the cap")
+	}
+	h.sync("a")
+	r := h.rep("a")
+	fi, err := os.Stat(r.walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := r.snap.Load()
+	if fi.Size() != 0 || snap.pos != (WALPos{}) {
+		t.Fatalf("WAL size %d, pos %+v: the sync did not truncate the WAL", fi.Size(), snap.pos)
+	}
+	if !snap.clean {
+		t.Fatal("the sync was not clean")
+	}
+	staleSnapshot(r)
+	if got := r.unsyncedAge(); got != 0 {
+		t.Fatalf("UnsyncedAge = %v, want 0", got)
+	}
+	exec(t, c, "UPDATE t SET b = 2")
+	time.Sleep(walCheckTTL) // the cached check of the same state
+	if got := r.unsyncedAge(); got == 0 {
+		t.Fatal("UnsyncedAge = 0 after a write, want > 0")
+	}
+}
+
+// togglePanicStore panics in Put while panicking is set.
+type togglePanicStore struct {
+	Store
+	panicking *atomic.Bool
+}
+
+func (s togglePanicStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s togglePanicStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s togglePanicStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s togglePanicStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	if s.panicking.Load() {
+		panic("injected put panic")
+	}
+	return put(ctx, key, r)
+}
+
+// A replicator that stopped without Stop leaves the database without
+// backups: its age counts from the last clean sync, for funcs resolved before
+// and after the stop, until Stop and a new Start.
+func TestUnsyncedAgeAfterReplicatorPanic(t *testing.T) {
+	var panicking atomic.Bool
+	h := newHarness(t, func(o *Options) { o.Store = togglePanicStore{o.Store, &panicking} })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	before := h.svc.UnsyncedAgeFunc("a")
+	panicking.Store(true)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "replication to stop", func() bool {
+		st, err := h.svc.Status(context.Background(), "a")
+		return err == nil && !st.Replicating
+	})
+	stopped := time.Now()
+	after := h.svc.UnsyncedAgeFunc("a")
+	time.Sleep(50 * time.Millisecond)
+	for name, age := range map[string]func() time.Duration{
+		"UnsyncedAge": func() time.Duration { return h.svc.UnsyncedAge("a") },
+		"func before": before,
+		"func after":  after,
+	} {
+		if got, min := age(), time.Since(stopped); got < min {
+			t.Fatalf("%s = %v, want at least %v", name, got, min)
+		}
+	}
+	panicking.Store(false)
+	h.close("a", db)
+	if got := h.svc.UnsyncedAge("a"); got != 0 {
+		t.Fatalf("UnsyncedAge after Stop = %v, want 0", got)
+	}
+	db = h.open("a")
+	defer h.close("a", db)
+	waitFor(t, "new replicator caught up", func() bool { return h.svc.CaughtUp("a") })
+	if got := h.svc.UnsyncedAge("a"); got != 0 {
+		t.Fatalf("UnsyncedAge after reopen = %v, want 0", got)
+	}
+}
+
+// Once the published state is stale, the WAL check behind UnsyncedAge runs at
+// most once per walCheckTTL, and again for a newly published state.
+func TestUnsyncedAgeCachesWALCheck(t *testing.T) {
+	var checks int
+	setVar(t, &walFramesCheck, func(string, WALPos) bool { checks++; return false })
+	r := &walReplicator{walPath: filepath.Join(t.TempDir(), "x-wal"), syncInterval: time.Millisecond}
+	old := time.Now().Add(-time.Hour)
+	r.snap.Store(&syncSnapshot{publishedAt: old, cleanAt: old, clean: true})
+	for range 100 {
+		if got := r.unsyncedAge(); got != 0 {
+			t.Fatalf("age = %v, want 0", got)
+		}
+	}
+	if checks != 1 {
+		t.Fatalf("WAL checked %d times, want 1", checks)
+	}
+	time.Sleep(walCheckTTL + 10*time.Millisecond)
+	r.unsyncedAge()
+	if checks != 2 {
+		t.Fatalf("WAL checked %d times after the TTL, want 2", checks)
+	}
+	r.snap.Store(&syncSnapshot{publishedAt: old, cleanAt: old, clean: true})
+	r.unsyncedAge()
+	if checks != 3 {
+		t.Fatalf("WAL checked %d times after a new state, want 3", checks)
+	}
+}
+
+func isSnapshotKey(key string) bool {
+	return strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel))
+}
+
+// snapshotHarness opens database a with a first chain and a periodic
+// snapshot due on every sync.
+func snapshotHarness(t *testing.T) (*harness, engine.DB, engine.Conn) {
+	t.Helper()
+	h := newHarness(t, func(o *Options) { o.SnapshotInterval = time.Millisecond })
+	db := h.open("a")
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	return h, db, c
+}
+
+// A periodic snapshot uploads in the background: commits made meanwhile ship
+// as level-0 files, the unsynced age stays low and no checkpoint runs.
+func TestPeriodicSnapshotShipsWALWhileUploading(t *testing.T) {
+	h, db, c := snapshotHarness(t)
+	defer h.close("a", db)
+	h.setCheckpointThreshold("a", 0)
+	entered, release := h.blockStore(func(op, key string) bool { return op == "put" && isSnapshotKey(key) })
+	exec(t, c, "INSERT INTO t VALUES (0)")
+	<-entered
+	r := h.rep("a")
+	checkpoints := r.checkpoints.Load()
+	txid := h.state("a").TXID
+	for i := 1; i <= 30; i++ {
+		exec(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		time.Sleep(10 * time.Millisecond)
+		if age := h.svc.UnsyncedAge("a"); age >= 500*time.Millisecond {
+			t.Fatalf("UnsyncedAge = %v while a snapshot uploads", age)
+		}
+	}
+	waitFor(t, "writes shipped during the upload", func() bool { return h.state("a").TXID > txid })
+	if got := r.checkpoints.Load(); got != checkpoints {
+		t.Fatalf("%d checkpoints ran while a snapshot uploaded", got-checkpoints)
+	}
+	before := len(h.keys("a", SnapshotLevel))
+	release()
+	waitFor(t, "snapshot recorded", func() bool { return len(h.keys("a", SnapshotLevel)) > before })
+	waitFor(t, "checkpoint after the upload", func() bool { return r.checkpoints.Load() > checkpoints })
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+// A failed background snapshot is retried; meanwhile and afterwards the
+// chain stays restorable.
+func TestPeriodicSnapshotFailureRetried(t *testing.T) {
+	h, db, c := snapshotHarness(t)
+	defer h.close("a", db)
+	// Each level-9 put takes 5 sync intervals, then fails.
+	h.store.failPut(func(key string) bool {
+		if !isSnapshotKey(key) {
+			return false
+		}
+		time.Sleep(5 * h.svc.o.SyncInterval)
+		return true
+	})
+	txid := h.state("a").TXID
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "write shipped during a slow failing snapshot", func() bool { return h.state("a").TXID > txid })
+	waitFor(t, "snapshot failing", func() bool { return strings.Contains(h.lastErr("a"), "snapshot") })
+	if age := h.svc.UnsyncedAge("a"); age >= 500*time.Millisecond {
+		t.Fatalf("UnsyncedAge = %v while snapshots fail", age)
+	}
+	exec(t, c, "INSERT INTO t VALUES (2)")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+	txid = h.state("a").TXID
+	h.store.failPut(func(string) bool { return false })
+	waitFor(t, "snapshot retried", func() bool {
+		for _, k := range h.keys("a", SnapshotLevel) {
+			if k.max >= txid {
+				return true
+			}
+		}
+		return false
+	})
+	h.assertRestoreMatches("a", c)
+}
+
+// Closing the replicator cancels an in-flight snapshot upload instead of
+// waiting for it; the final sync still makes everything restorable.
+func TestCloseCancelsInFlightSnapshot(t *testing.T) {
+	h, db, c := snapshotHarness(t)
+	entered, _ := h.blockStore(func(op, key string) bool { return op == "put" && isSnapshotKey(key) })
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	<-entered
+	exec(t, c, "INSERT INTO t VALUES (2)")
+	done := make(chan struct{})
+	go func() { h.svc.Stop("a"); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop waited for the blocked snapshot")
+	}
+	if st := h.state("a"); st.CleanChecksum == nil {
+		t.Fatal("final sync did not record a clean stop")
+	}
+	h.assertRestoreMatches("a", c)
+	c.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Compaction does not run while a periodic snapshot uploads, so no level-1
+// file spans the snapshot's MaxTXID; it runs once the snapshot ends.
+func TestNoCompactionWhileSnapshotUploads(t *testing.T) {
+	var offset atomic.Int64
+	h := newHarness(t, func(o *Options) {
+		o.SnapshotInterval = time.Millisecond
+		o.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	})
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	entered, release := h.blockStore(func(op, key string) bool { return op == "put" && isSnapshotKey(key) })
+	for i := 0; i < 3; i++ {
+		exec(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		h.sync("a")
+	}
+	waitEntered(t, entered, "snapshot upload")
+	offset.Store(int64(2 * time.Hour)) // the hour of the level-0 files is complete
+	time.Sleep(20 * h.svc.o.SyncInterval)
+	if got := h.keys("a", 1); len(got) != 0 {
+		t.Fatalf("compacted while a snapshot uploads: %+v", got)
+	}
+	release()
+	waitFor(t, "compaction after the snapshot", func() bool { return len(h.keys("a", 1)) > 0 })
+}
+
+// A panic while recording a snapshot does not crash the process: the
+// replicator is marked dead, as after a panic in its loop.
+func TestPanicRecordingSnapshotMarksReplicatorDead(t *testing.T) {
+	h, db, c := snapshotHarness(t)
+	defer h.close("a", db)
+	var once sync.Once
+	setVar(t, &beforeSnapshotRecord, func(*walReplicator) { once.Do(func() { panic("injected record panic") }) })
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "replication to stop", func() bool {
+		st, err := h.svc.Status(context.Background(), "a")
+		return err == nil && !st.Replicating
+	})
+	time.Sleep(10 * time.Millisecond)
+	if got := h.svc.UnsyncedAge("a"); got == 0 {
+		t.Fatal("UnsyncedAge = 0 after the replicator died")
+	}
+}
+
+// A snapshot that finishes after its replicator closed or died does not save
+// state, so it cannot overwrite the state of a reopened database.
+func TestSnapshotAfterCloseDoesNotSave(t *testing.T) {
+	h, db, c := snapshotHarness(t)
+	defer h.close("a", db)
+	r := h.rep("a")
+	before := h.state("a").LastSnapshotAt
+	recorded := make(chan struct{})
+	var once sync.Once
+	setVar(t, &beforeSnapshotRecord, func(r *walReplicator) {
+		once.Do(func() {
+			r.mu.Lock()
+			r.closed = true
+			r.closeConns()
+			r.mu.Unlock()
+			close(recorded)
+		})
+	})
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	<-recorded
+	waitFor(t, "snapshot goroutine to end", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return !r.snapshotting
+	})
+	if after := h.state("a").LastSnapshotAt; !after.Equal(*before) {
+		t.Fatalf("LastSnapshotAt saved after close: %v, was %v", after, before)
+	}
+}
+
+// get returns the stored body of key.
+func (h *harness) get(key string) string {
+	h.t.Helper()
+	rc, err := h.store.Get(context.Background(), key)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
+// A level-0 key already stored, as by another node writing the same
+// database, is never overwritten: the replicator starts a new chain.
+func TestL0CollisionStartsNewChain(t *testing.T) {
+	h := newHarness(t, func(o *Options) { o.SyncInterval = time.Hour })
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	exec(t, c, "CREATE TABLE t (v)")
+	h.sync("a")
+	ctx := context.Background()
+	st, err := h.svc.Status(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := LTXKey("a", 0, st.TXID+1, st.TXID+1)
+	if err := h.store.Store.Put(ctx, key, strings.NewReader("placeholder")); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, c, "INSERT INTO t VALUES ('row')")
+	h.sync("a")
+
+	got, err := h.svc.Status(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Chain != st.Chain+1 {
+		t.Fatalf("chain %d, want %d", got.Chain, st.Chain+1)
+	}
+	if b := h.get(key); b != "placeholder" {
+		t.Fatalf("colliding level-0 file overwritten: %q", b)
+	}
+	h.assertRestoreMatches("a", c)
+	if n := queryInt(t, openRestored(t, h.eng, restoreLatest(t, h.store, "a")), "SELECT count(*) FROM t WHERE v = 'row'"); n != 1 {
+		t.Fatalf("restored rows with the value: %d, want 1", n)
+	}
+}
+
+// A new chain's snapshot key taken after the store was listed is never
+// overwritten: the replicator lists again and retries once above it.
+func TestNewChainCollisionRetriesOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	var calls atomic.Int32
+	hook := func(key string) {
+		if strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel)) && calls.Add(1) == 1 {
+			if err := h.store.Store.Put(context.Background(), key, strings.NewReader("placeholder")); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	h.store.beforeCreate.Store(&hook)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	if got := h.keys("a", SnapshotLevel); !reflect.DeepEqual(got, []ltxKey{{1, 1}, {1, 2}}) {
+		t.Fatalf("snapshots %+v", got)
+	}
+	if b := h.get(LTXKey("a", SnapshotLevel, 1, 1)); b != "placeholder" {
+		t.Fatalf("colliding snapshot overwritten: %q", b)
+	}
+	if h.lastErr("a") != "" {
+		t.Fatalf("error after one collision: %s", h.lastErr("a"))
+	}
+	exec(t, c, "CREATE TABLE t AS SELECT 1 AS x")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+// A second collision fails the sync; a later sync starts the chain.
+func TestNewChainSecondCollisionFails(t *testing.T) {
+	h := newHarness(t, nil)
+	var calls atomic.Int32
+	hook := func(key string) {
+		if strings.Contains(key, fmt.Sprintf("/ltx/%d/", SnapshotLevel)) && calls.Add(1) <= 2 {
+			if err := h.store.Store.Put(context.Background(), key, strings.NewReader("placeholder")); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	h.store.beforeCreate.Store(&hook)
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	waitFor(t, "collision error", func() bool { return strings.Contains(h.lastErr("a"), ErrExists.Error()) })
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 })
+	if got := h.keys("a", SnapshotLevel); !reflect.DeepEqual(got, []ltxKey{{1, 1}, {1, 2}, {1, 3}}) {
+		t.Fatalf("snapshots %+v", got)
+	}
+	exec(t, c, "CREATE TABLE t AS SELECT 1 AS x")
+	h.sync("a")
+	h.assertRestoreMatches("a", c)
+}
+
+// OnSnapshotFailure is called for each failed periodic snapshot upload.
+func TestOnSnapshotFailureCountsFailedSnapshots(t *testing.T) {
+	var failures atomic.Int32
+	h := newHarness(t, func(o *Options) {
+		o.SnapshotInterval = time.Millisecond
+		o.OnSnapshotFailure = func() { failures.Add(1) }
+	})
+	db := h.open("a")
+	defer h.close("a", db)
+	c := h.conn(db)
+	exec(t, c, "CREATE TABLE t(x)")
+	waitFor(t, "first chain", func() bool { return h.state("a").Chain == 1 && h.svc.CaughtUp("a") })
+	if n := failures.Load(); n != 0 {
+		t.Fatalf("%d snapshot failures before any failed", n)
+	}
+	h.store.failPut(isSnapshotKey)
+	exec(t, c, "INSERT INTO t VALUES (1)")
+	waitFor(t, "snapshot failure reported", func() bool { return failures.Load() > 0 })
+	h.store.failPut(func(string) bool { return false })
 }

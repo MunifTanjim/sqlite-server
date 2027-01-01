@@ -2,6 +2,7 @@ package hrana
 
 import (
 	"context"
+	"time"
 
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
 	"github.com/MunifTanjim/sqlite-server/internal/metering"
@@ -23,6 +24,11 @@ type Target struct {
 	Handle   *dbmanager.Handle
 	// Meter records usage and enforces quotas. Nil disables both.
 	Meter Meter
+	// BackupLag, called only when the request creates a stream, returns the
+	// func reporting the backup lag of the database instance Handle
+	// references. The stream keeps that func for its life, since it holds
+	// the handle until it closes. Nil when backups are off.
+	BackupLag func() func() time.Duration
 }
 
 type targetKey struct{}

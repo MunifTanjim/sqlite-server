@@ -316,6 +316,19 @@ func ReadPages(path string, b WALBatch, fn func(pgno uint32, data []byte) error)
 // 2^30. It is never written and is skipped, like EncodeLTX does.
 func lockPgno(pageSize uint32) uint32 { return ltx.LockPgno(pageSize) }
 
+// readSnapshotAs is ReadSnapshot that also fails unless the snapshot has
+// pageSize-byte pages and commit pages.
+func readSnapshotAs(dbPath, walPath string, upTo WALPos, pageSize, commit uint32, fn func(pgno uint32, data []byte) error) error {
+	ps, c, err := ReadSnapshot(dbPath, walPath, upTo, fn)
+	if err != nil {
+		return err
+	}
+	if ps != pageSize || c != commit {
+		return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
+	}
+	return nil
+}
+
 // ReadSnapshot calls fn for pages 1..commit of the database as of upTo, in
 // ascending order, skipping the lock page. A page comes from the latest WAL frame at or before upTo,
 // otherwise from the database file. With a zero upTo only the database file

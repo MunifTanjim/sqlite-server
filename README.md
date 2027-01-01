@@ -30,6 +30,12 @@ curl -X POST localhost:8081/v1/tokens \
   -d '{"database_id":"mydb","access":"rw","expires_in_seconds":3600}'
 ```
 
+Tokens are per database: `database_id` is required. Tenant-scoped tokens
+(`tenant_id`) are not supported and the admin API answers them with 400.
+
+With backups on, token create and revoke are written to the backup bucket before
+they return (see "Admin API").
+
 Connect with `@libsql/client`. With path addressing, end the URL with a trailing
 slash, because the client resolves protocol paths relative to it:
 
@@ -61,7 +67,7 @@ The `sqlite-server started` log line includes it.
 The client listener serves two unauthenticated endpoints that return no tenant or database information:
 
 - `GET` and `HEAD /healthz` return `200 ok` whenever the process is serving requests.
-- `GET` and `HEAD /readyz` return `200 ready` while the server is serving, and `503 not ready` before it starts serving and once shutdown begins.
+- `GET` and `HEAD /readyz` return `503 not ready` before the server starts serving and once shutdown begins. While it is serving they return `200` with a JSON body, `{"status":"ok"}` or `{"status":"degraded"}`. `degraded` means an open database refuses writes: its unshipped backup frames are at least `--max-unsynced` old, or its ownership is not yet confirmed in this process. The status code stays 200, so a load balancer keeps routing to the node; the check reads in-memory state only, with no meta query or bucket call.
 
 `/readyz` reports 503 as soon as shutdown begins; there is no delay before the listener stops accepting, and load balancers are out of scope. Other methods return 405.
 
@@ -94,6 +100,14 @@ With backups enabled:
 - `sqlite_server_backup_states_queued`: backup-state saves waiting for the metadata writer.
 - `sqlite_server_backup_manifests_pending`: manifests the last sweep (every minute) left pending.
 - `sqlite_server_meta_backup_last_success_timestamp_seconds`: Unix time of the last meta database upload; 0 before the first.
+- `sqlite_server_backup_snapshot_failures_total`: periodic level-9 snapshot uploads that failed.
+- `sqlite_server_oldest_unsynced_write_age_seconds`: the largest age of unshipped WAL frames over open databases, computed at scrape time.
+- `sqlite_server_writes_refused_backup_total`: statements refused with `BACKUP_UNAVAILABLE` because the backup lagged beyond `--max-unsynced`.
+- `sqlite_server_offloads_total`, `sqlite_server_offload_failures_total`: databases offloaded, and offloads that started and failed.
+- `sqlite_server_cold_starts_total`, `sqlite_server_cold_start_failures_total`: offloaded databases restored on a request, and restores that ran and failed.
+- `sqlite_server_cold_start_refusals_total`: cold starts refused because the database was busy or deleted; not failures.
+- `sqlite_server_cold_start_duration_seconds`: histogram of successful cold starts, from the start of the restore to the database being marked active; buckets from 50 ms to 30 s.
+- `sqlite_server_databases_owned`, `sqlite_server_databases_offloaded`: live databases this node owns (active or offloaded) and live databases offloaded, read from the metadata store and cached for up to 10 s.
 
 ## Known limitations
 
@@ -211,6 +225,13 @@ and checks that the library links only system libraries. It needs `cc`,
   or with backups on, the backup replicator truncates it on its next sync.
   Writes resume once that succeeds; a long-running read transaction can
   delay it.
+- `--max-db-size BYTES` (default `1073741824`, env
+  `SQLITE_SERVER_MAX_DB_SIZE`): the largest `max_size_bytes` a database can
+  have. `POST /v1/databases` and `PATCH /v1/databases/{id}` reject a larger
+  value with `400`. A database created without `max_size_bytes` gets the
+  smaller of 1 GiB and this cap. Databases that already exceed it keep their
+  stored limit until updated. It also bounds cold start time (see
+  [Size cap](#size-cap)).
 - `--max-txn-age DURATION` (default `30s`, env `SQLITE_SERVER_MAX_TXN_AGE`):
   a transaction left open across requests is rolled back this long after the
   first request that left it open ended (checked while no request is using
@@ -313,6 +334,10 @@ Admin endpoints:
 - `POST /v1/databases/{id}/usage/reset`: reset the quota counters for the
   current month.
 
+A database released to another node is left out of `GET /v1/usage`, and its
+per-database usage endpoints answer `421` with code `database_not_on_node`,
+so only the node that owns a database reports its usage.
+
 ### Usage sink
 
 `--usage-sink` (default `none`, env `SQLITE_SERVER_USAGE_SINK`) publishes a usage record per database on each
@@ -346,11 +371,24 @@ Backups are off unless `--backup-url` is set. With the sqlite engine, the
 server then ships every database's changes to a bucket continuously. With
 `--engine turso` backups are disabled and the server logs a warning.
 
+
 Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP_URL`):
 
+- `--node-id`: names this node in the bucket (`nodes/<node-id>/meta.db` and
+  the node marker `nodes/<node-id>/node.json`, see
+  [Node marker](#node-marker)). Required with `--backup-url`; lowercase letters, digits and hyphens, at most
+  63 characters, starting with a letter or digit. Keep it stable across
+  restarts and use a different one on each node. The server holds an
+  exclusive `flock` on `<data-dir>/.lock` while it runs, so a second server on
+  the same data directory fails to start.
 - `--backup-url`: bucket URL: `file://`, `s3://`, `gs://` or `azblob://`. Empty
-  (the default) disables backups.
+  (the default) disables backups. The bucket must support conditional writes
+  (see [Bucket requirements](#bucket-requirements)).
 - `--backup-sync-interval` (default `1s`): how often new changes are uploaded.
+- `--max-unsynced` (default `2s`): how long a database's changes may wait for
+  an upload before its writes are refused (see below). It must be at least
+  twice `--backup-sync-interval`, since a delayed upload shows only after two
+  sync intervals.
 - `--backup-snapshot-interval` (default `24h`): how often a full snapshot is taken.
 - `--backup-retention` (default `168h`): how far back point-in-time restore
   reaches. It must be at least `--backup-snapshot-interval`.
@@ -359,6 +397,149 @@ Flags (each also reads `SQLITE_SERVER_<FLAG>`, for example `SQLITE_SERVER_BACKUP
 - `--backup-upload-concurrency` (default `64`): the most backup uploads in
   flight at once. Lower it if memory is tight. Each in-flight upload buffers
   data in memory, up to a per-backend limit (see below).
+
+The offload and cold-start flags (`--offload-after`, `--offload-concurrency`,
+`--cold-start-timeout`, `--restore-download-concurrency`) are under
+[Tiering](#tiering); `--max-db-size` is under "Engine and statement timeout".
+
+### Bucket requirements
+
+The bucket must support conditional writes: create-only puts (the object must
+not exist) and version-matched puts (the object must still have the version
+that was read). They are GCS generation match, S3 `If-None-Match` and
+`If-Match` (S3-compatible stores must support both), and Azure ETag matching.
+The server uses them for the ownership record, the backup files and the
+manifests, so two nodes cannot overwrite each other's data. Bucket IAM is
+unchanged: the identity needs to read, write, list and delete objects under
+the URL.
+
+`file://` is for tests and a single process only. Its create-only check is
+per-process, and it emulates version-matched puts with a lock file next to the
+object (`owner.json.lock`). Do not share a `file://` bucket between processes
+or over a network file system.
+
+### Node marker
+
+On its first start with backups on, the server creates
+`nodes/<node-id>/node.json` in the bucket, create-only: `{"node", "instance",
+"started_at", "bucket"}`. It shows that the bucket is the one this node writes
+to. `bucket` is a random id set when the marker is created and kept by every
+later rewrite; the data directory records the id it last checked in
+`<data-dir>/node-bucket`. On every start the server checks it:
+
+- **The marker is missing and the meta database holds a database created
+  with an ownership record** (generation 1 or more, in any state), **or the
+  data directory has a `node-bucket`** (it verified a marker before): the server
+  refuses to start with `bucket does not contain this node's marker: wrong
+  bucket, region or credentials?`, and changes nothing. A mistyped bucket, a
+  wrong S3 region, or credentials that cannot see the bucket would otherwise
+  make every `owner.json` look absent. Check `--backup-url` and the
+  credentials. If you moved the node to a new bucket on purpose, copy the
+  whole old bucket into it first (`dbs/` and `nodes/`), marker included.
+- **The data directory has a `node-bucket` and the marker's `bucket` is
+  another id, or missing**: the
+  server refuses to start with `bucket's node marker belongs to another
+  deployment: wrong bucket or reused node id?`, and changes nothing (the
+  marker is not rewritten). The bucket is not the one this data directory
+  has written to, or another deployment uses the same `--node-id` in it (say
+  staging and production both run `node-1`, and production is pointed at
+  staging's bucket). Without this check every `owner.json` would look absent
+  and every database would become a tombstone. Check `--backup-url`, the
+  credentials and `--node-id`; node ids must be unique per bucket. To point a
+  data directory at another bucket on purpose, copy the old bucket into it
+  as above; only if you mean to use a bucket whose marker was written by
+  another data directory, delete `<data-dir>/node-bucket` before the start.
+  A `node-bucket` that is missing (a new data directory) is written from the
+  marker, and a marker without `bucket` gets one at that start; a data
+  directory never replaces the id it recorded. If `node-bucket` cannot be
+  written, the check fails and is retried as when the bucket is unreachable
+  (below).
+  A bucket copied for another deployment (to seed staging from production,
+  say) must not include `nodes/`, or that deployment must use other node
+  ids: the copied marker carries the bucket id, and the check cannot tell the
+  copy from the original. Only a move of a node to a new bucket keeps
+  `nodes/`.
+- The marker is missing, no database has an ownership record and there is
+  no `node-bucket` (a new node, or the first start of a node whose databases
+  are all from before ownership records): the server creates it.
+- The marker exists: the server rewrites `instance` (a random id per process
+  start) and `started_at` with a version-matched write, and records the
+  instance in `<data-dir>/node-instance`. If the stored instance is not the
+  one this data directory last wrote, and its `started_at` is less than 24
+  hours old, the server logs `another process may be running with the same
+  node id`: two hosts may share a `--node-id` (a cloned VM image or env
+  file). This is detection only; nothing is refused. Stop the duplicate and
+  give each node its own id.
+- The marker cannot be read (the bucket is unreachable): the server starts,
+  logs a warning and checks again about every 2 seconds. Until a check
+  passes, no ownership check passes: every database stays fenced (it opens
+  for reads, writes pause after `--max-unsynced`), nothing of it is written
+  to the bucket, creates, releases and adopts answer `503`, and a missing `owner.json` is never taken to mean that a database is
+  gone (see [Ownership check](#ownership-check)). A later check that finds
+  another deployment's marker (above) logs an error and stops checking: the
+  server keeps running in that state until it is restarted on the right
+  bucket.
+
+`recover` keeps the old node's marker as it is (the replacement rewrites
+`instance` on its first start) and refuses to run when the bucket has no
+marker for the node but the rebuilt meta database would hold databases with
+ownership records.
+
+### Writes paused when backups lag
+
+When a database's uploads fall behind (the bucket is unreachable or slow), its
+writes are paused once its oldest unuploaded change is `--max-unsynced` old
+(default `2s`; it must be at least twice `--backup-sync-interval`), so a node
+lost during an outage loses roughly that window of changes at most. While
+writes are paused, a statement that writes fails with the in-band Hrana error
+code `BACKUP_UNAVAILABLE` and message `writes are paused until backups resume;
+retry`, without running. The error is retryable. Reads keep working, and
+`/readyz` keeps returning 200 with `{"status":"degraded"}` (see "Health
+checks"). Writes resume on their own once an upload catches up. Each
+database backs off between failed uploads (up to a minute), but while any
+upload is failing the server reads its node marker about every 2 seconds,
+and as soon as the bucket answers it retries every failed upload at once, so
+writes resume within a few seconds of the bucket coming back.
+Each upload pass and each hourly compaction and retention pass is cut off
+after 10 times `--backup-sync-interval` or 30 seconds, whichever is longer
+(for an upload pass, at least the time a full snapshot of the database takes
+at 8 MiB/s, since a pass that starts a new chain uploads one), so a bucket call that hangs (a connection that stops answering without a
+reset) fails into the same retry path instead of pausing writes for good.
+
+- `COMMIT` or `END` inside a transaction rolls the transaction back and fails
+  with the same error, so nothing commits while paused; this also applies to a
+  transaction that only read, except on a read-only token. `RELEASE` inside a
+  transaction fails with the same error without running and leaves the
+  transaction open. `ROLLBACK` keeps working.
+- The check runs before each statement, and again at `COMMIT` or `END` of a
+  transaction, but not again at the end of an autocommit write statement (one
+  outside `BEGIN`…`COMMIT`). Such a statement that starts before the limit is
+  reached and keeps running while uploads fail can still commit and be
+  acknowledged. In that overlap, what a forced takeover can lose grows from
+  about `--max-unsynced` to the statement's duration, at most
+  `--statement-timeout` (default `30s`). Run long writes inside a transaction
+  if that matters: the `COMMIT` is checked.
+- With both a write quota block and paused backups, writes fail with
+  `BACKUP_UNAVAILABLE`.
+- Writes are also refused, at once, for a database whose ownership has not
+  been confirmed since this process started, for example because the bucket
+  was unreachable when it was first opened (see
+  [Ownership check](#ownership-check)).
+- If a database's replicator stops unexpectedly (it logs `backup: replicator
+  panicked`), its writes are paused the same way until the database is closed
+  and reopened.
+- The age is counted from the start of the last upload that left nothing
+  pending, so it errs high. While an upload is overdue, the server checks the
+  WAL file for new changes at most every 100 ms, so it can notice a new change
+  up to 100 ms late.
+- A periodic snapshot uploads in the background while changes keep uploading,
+  so it does not pause writes, and no checkpoint runs until it ends. The
+  snapshot that starts a new backup chain (first open, after a restore, or when
+  the WAL cannot be continued) is not restorable until it lands, so writes made
+  during it count as not uploaded and pause if it takes longer than
+  `--max-unsynced`.
+
+### Upload memory and file descriptors
 
 Upload memory depends on the object size and the bucket backend (gocloud.dev
 v0.50.0 defaults):
@@ -386,12 +567,32 @@ that Litestream v0.5 uses:
 - `dbs/<id>/ltx/0/`: one file per sync.
 - `dbs/<id>/ltx/1/`: hourly compactions. They only make restores faster.
 - `dbs/<id>/ltx/9/`: full snapshots.
-- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time.
+- `dbs/<id>/manifest.json`: tenant, limits, creation and deletion time, and
+  `tokens`: every token of the database (`jti`, `access`, `created_at`,
+  `expires_at`, `revoked_at`), revoked and expired ones included. For an
+  offloaded database it also has `offload_txid` and `offload_checksum` (see
+  [Offload](#offload)); the manifest a release writes has the point it was
+  released at in the same fields, and `usage`: every usage row of the database
+  (see [Release](#release)).
+- `dbs/<id>/owner.json`: the ownership record, `{"node", "generation",
+  "state"}` (see [Ownership](#ownership)). Deleting a database keeps it;
+  purging removes it with the rest of `dbs/<id>/`, which frees the id.
 
-The meta database is uploaded to `meta/meta.db` about once a minute when it
-changed, and once more at shutdown.
+Level-0 files and the snapshot that starts a new chain are uploaded only if
+their key is not already in the bucket, so a file written by another node is
+never overwritten. When a level-0 key is taken, the server starts a new chain;
+when a new chain's snapshot key is taken, it retries once above the highest
+stored file.
 
-Litestream can restore a database straight from the bucket:
+The node marker is at `nodes/<node-id>/node.json` (see
+[Node marker](#node-marker)).
+
+The meta database is uploaded to `nodes/<node-id>/meta.db` (it was `meta/meta.db`
+before multi-node support) about once a minute when it changed, and once more
+at shutdown.
+
+The `dbs/<id>` layout is unchanged, so Litestream can restore a database
+straight from the bucket:
 
 ```sh
 litestream restore -o out <url>/dbs/<id>
@@ -416,35 +617,496 @@ before the timestamp, and the server syncs every `--backup-sync-interval`
 (1 s by default). A restore starts a new backup chain with a fresh snapshot,
 uploaded before the response, so the restored state is the latest backup as
 soon as the restore returns. Earlier states stay reachable by timestamp.
+An offloaded database can be restored the same way; it then becomes active
+again.
 
 ### Undelete and purge
 
 `DELETE /v1/databases/{id}` marks a database deleted. Until
 `--deleted-retention` has passed, `POST /v1/databases/{id}/undelete` brings it
 back. Hourly, the server purges databases deleted longer ago than that: it
-removes their files and backups, and the id cannot be reused.
+removes their files and backups, and the id cannot be reused. A purge
+deletes `owner.json` last, and only while it still names this node; until
+then another node's create of the id gets `409`. Deleting a database this
+node released answers `421` and changes nothing, even when the release lands
+while the delete runs.
 
 ### Recovering a node
 
-If the node and its disk are lost, rebuild an empty data directory from the
-bucket:
+If a node and its disk are lost, rebuild its meta database on a replacement
+host from the bucket:
 
 ```sh
-sqlite-server recover --backup-url URL --data-dir DIR [--engine-lib PATH] [--deleted-retention 168h]
+sqlite-server recover --node-id ID --backup-url URL --data-dir DIR [--deleted-retention 168h]
 ```
 
-It refuses to run if `DIR/meta.db` exists. It downloads the meta database and reconciles it with the manifests: it adds
-databases that only have a manifest (created after the last meta upload), and
-for the others keeps whichever of the metadata row and the manifest is newer
-(limits and deleted state). It then restores the latest backup of every
-database that is live or was deleted within `--deleted-retention`. It prints
-the restored and skipped ids and exits 0, or exits 1 on error. Purged
-databases, databases deleted outside the window and databases without a backup
-are skipped. Start `serve` on the directory afterwards, with the same token
-signing key as before so existing tokens stay valid (the key is not in the
-backups); each recovered database starts a new backup chain when first opened.
-Anything written after the last upload is lost, at most about one second per
-database and about one minute of meta changes.
+**Run it only after the old node's VM is confirmed terminated** (powered off
+through your cloud API), the same rule as a forced adopt. A node that is still
+running can keep writing backups of its databases, and a later restore can
+then be corrupt. `--node-id` (required) is the id of the lost node, and the
+replacement serves under that id.
+
+It refuses to run if `DIR/meta.db` exists, and takes the data directory lock
+while it runs, so it cannot run beside a server on the same directory. It
+also refuses, leaving no `meta.db`, if the bucket has no node marker for
+`ID` (`nodes/ID/node.json`) but the rebuilt meta database would hold
+databases created with ownership records: the server would refuse to start
+on it (see [Node marker](#node-marker)). It keeps the old node's marker; the
+replacement rewrites its instance on its first start. It
+restores lazily: it downloads `nodes/ID/meta.db`, reads the ownership record of
+every database in the bucket and the manifests of the databases the record
+gives to `ID`, and marks those databases offloaded. It downloads no database
+files and writes nothing to the bucket. `recover` takes no `--engine-lib`
+(older versions did; passing it is an error). It takes `--log-format` like
+`serve`.
+
+- A database whose record names `ID` as owner is marked offloaded; the first
+  request restores it (a cold start). Its row takes the record's generation,
+  newer limits and deleted state from its manifest, and the manifest's tokens
+  and revocations (token changes reach the manifest before they are
+  acknowledged). It keeps its usage rows from the meta backup. A database
+  from before ownership records (no record, generation 0) is also offloaded;
+  the server creates its record on first open.
+- A database the meta backup lacks whose record names `ID` (created or
+  adopted after the last meta upload) is added from its manifest, with its
+  tokens and, if the manifest is a release manifest, its usage. Otherwise it
+  has no usage rows, and recover logs a warning naming it. The same applies
+  to a database the meta backup holds as released whose record names `ID` as
+  owner at a later generation (released, then adopted back after the last
+  meta upload): its tombstone is replaced. A manifest deleted outside
+  `--deleted-retention` is not added.
+- A row whose record names another node or says released becomes a released
+  tombstone (requests get 421). So does a row of a database created with a
+  record whose record and manifest are both gone (purged by its owner). A row
+  whose record is gone but whose manifest is not is offloaded like the
+  node's databases; its cold start waits until its ownership can be checked.
+  Other rows already released stay as they are.
+- A database created before create stored a first snapshot and never opened
+  has no backup: it is offloaded like the others, and its requests get `503`
+  `database has no backup` (see [Cold start](#cold-start)).
+- Purged databases, databases deleted outside `--deleted-retention`,
+  databases whose purge had started, and databases whose record names `ID`
+  but that have no manifest are skipped. Since create stores the manifest
+  before it returns `201`, a record without a manifest is a create that never
+  returned `201`, or a database created before that.
+
+It prints the offloaded, added, released and skipped ids and exits 0, or exits
+1 on error, leaving no `meta.db`. Start `serve` on the directory afterwards,
+with the same token signing key as before so existing tokens stay valid (the
+key is not in the backups). Cold starts of recovered databases are checked
+against the LTX checksums only, not an offload point, since the old node may
+have shipped writes after its last meta upload. Anything written after the
+last upload is lost, at most about one second per database and about one
+minute of usage counts.
+
+## Multi-node
+
+Several servers can share one bucket, each with its own `--node-id`, data
+directory and meta database. A database is on one node at a time, as
+`owner.json` says. The server does no routing: a parent service decides where
+databases live and moves them with the admin API (`release`, `adopt`; see
+"Admin API"). Requirements:
+
+- Backups on (`--backup-url`) and a different `--node-id` on every node.
+- The same token signing key on every node, so a token issued on one node works
+  on the node that adopts the database.
+- A bucket with conditional writes (see
+  [Bucket requirements](#bucket-requirements)).
+
+A client request for a database that was released to another node gets HTTP
+`421` with `{"error": "database is not on this node", "code":
+"database_not_on_node"}`, so the router can look up the database's node and
+retry there. An id the node never held gets `404`.
+
+**Moving a database: release it on the old node, then adopt it on the new
+one. If the old node cannot release it (it is down), a forced adopt takes it
+over, and the old VM must be confirmed terminated first** (see
+[Adopt](#adopt)).
+
+### Ownership
+
+`dbs/<id>/owner.json` is the ownership record of a database: `{"node",
+"generation", "state"}` with state `owned` or `released`. It is written with
+conditional writes, so at most one node owns an id at a time, and ids are
+unique across all nodes sharing the bucket. Ownership moves with release and
+adopt (below); each adopt raises the generation by one.
+
+With backups on, `POST /v1/databases` does the following before it returns
+`201`:
+
+1. Creates `owner.json`, owned by `--node-id` at generation 1, only if it is
+   absent. If another node already holds the id, the create fails with `409`
+   `database id already exists on another node`. If this node holds it, `409`
+   `database already exists`.
+2. Inserts the row and stores the first backup of the empty database while the
+   id is held exclusively, so no request opens it in between: its local file
+   and a level-9 snapshot at TXID 1, uploaded create-only, with the backup
+   state recorded as a clean stop there, so the first open continues that chain
+   without another snapshot. Every database therefore has a restorable backup
+   from birth.
+3. Writes the manifest.
+
+A `201` means the record, the snapshot and the manifest are all in the bucket.
+If the snapshot or the manifest fails, the create returns `503` `could not back
+up the new database` and removes the local file, the row, any stored files and
+the manifest and, last, the record, so the id can be created again. If the
+record itself cannot be written (for example, the bucket is down), nothing has
+been created and the create returns `503` `could not create the ownership
+record; retry` with `Retry-After`; retry it. Until the node marker is
+verified in this process (see [Node marker](#node-marker)), the create writes
+nothing and returns `503` `the bucket's node marker is not verified yet;
+retry` with `Retry-After`. Databases
+created before ownership records existed have no record until their first open
+(see [Ownership check](#ownership-check)).
+
+### Ownership check
+
+Every database that is not purged is fenced at startup: nothing of it is
+uploaded or deleted in the bucket until its ownership is checked. The first
+open of each database after a start (a client request, an offload, a cold
+start, a restore, a purge or a manifest write) reads its `owner.json` once:
+
+- `owner.json` names this node at the generation the meta database holds:
+  the fence is lifted.
+- It names another node or a later generation, or says `released`: the
+  database becomes a released tombstone, its local files are deleted, and
+  requests get `421`. This covers a node started again with its old disk
+  after its databases were adopted elsewhere: it never uploads them.
+- It is missing although the database was created with one, the bucket
+  answered that the object does not exist (not a permission, missing-bucket
+  or wrong-region error, which count as unreadable, below), the node marker
+  was read in this process (see [Node marker](#node-marker)), and the
+  database's `manifest.json` is missing too, as a purge by the node that
+  owned it leaves them: the database becomes a released tombstone and
+  requests get `421`, but its local directory `dbs/<id>/` is kept for an
+  operator, at every later start too. If a later start finds `owner.json`
+  naming this node again at the same generation, still owned (the node had
+  been pointed at the wrong bucket and is back on the right one), the
+  database is put back as it was: active with its local files, or offloaded
+  (at the offload point of its `manifest.json`) if it had none, and the
+  ownership check runs again before anything of it is uploaded. A database
+  whose release had already marked it released here is put back as
+  released, never local: retry the release to finish it. Otherwise check what happened, then remove the directory by hand.
+  If any of those conditions does not hold, the record counts as unreadable
+  (below).
+- It is missing and the database is from before ownership records: it is
+  created, owned by this node at generation 1.
+- It is missing and the database's purge had started: the purge deleted
+  `owner.json` last, so the bucket part is done. The purge is resumed only to
+  mark the database purged, and deletes nothing in the bucket, since another
+  node may have created the id since.
+- It cannot be read within 2 seconds (the bucket is unreachable, the
+  credentials lack access, the bucket is missing or in another region), or
+  it is missing but the conditions above do not all hold: the
+  database still opens for reads, but stays fenced, and its writes are
+  refused at once with `BACKUP_UNAVAILABLE`, since a write accepted now
+  could be deleted later if the database turns out to be another node's.
+  The check is retried in the background about every 5 seconds, with or
+  without requests; once it passes, uploads and writes resume at once. An
+  offloaded database is not restored until its check passes.
+
+### Release
+
+`POST /v1/databases/{id}/release` hands a database off from this node, so
+another node can adopt it. It returns `200` with `{"released_txid": <n>}`,
+the TXID of the snapshot that holds the database's last state. The release
+closes the database (open streams are closed, new requests wait), uploads a
+snapshot at its current TXID and checks it against the local file, flushes
+the usage counters, writes the manifest with the tokens, every usage row and
+the release point (`offload_txid` and `offload_checksum`), marks the database
+released in the meta database, sets `owner.json` to `released` with a
+conditional write, and deletes the local files. An offloaded database is
+released without opening it: its offload snapshot is the release point.
+
+Once the release has marked the row released it is never reverted: the
+database is unavailable on this node until the release is complete.
+
+The meta database keeps the row and its tokens as a tombstone. Client
+requests with a token of a released database get `421` with
+`{"error": "database is not on this node", "code": "database_not_on_node"}`,
+so the router can look up the database's node and retry there; an id the
+node never held still gets `404`. Admin calls that would change a released
+database (token create and revoke, `PATCH`, `DELETE`, restore, usage
+reset) also answer `421`; a token create or revoke that races the release
+answers `421` too, never success for a change the release manifest lacks.
+Once a database is released, the node writes and deletes nothing under its
+`dbs/<id>/` again: no manifest, sync, snapshot, compaction or retention.
+Purge never deletes a released database's `dbs/<id>/`.
+
+Releasing a released database returns `200` with the same TXID; if an
+earlier release stopped after marking the row and before writing
+`owner.json`, this finishes it. Other answers:
+
+- `404` `database not found`: unknown or deleted database.
+- `409` `backups are not enabled`.
+- `409` `database is owned by another node`: `owner.json` names another node
+  or a later generation, or it and `manifest.json` are both missing although
+  the database was created with a record (its owner purged it; see
+  [Ownership check](#ownership-check) for when a missing record counts).
+  `owner.json` is read before anything is uploaded, nothing is written to
+  the bucket, the row becomes a released tombstone, and every later release
+  of it answers the same without touching `owner.json`. For a missing
+  record the local files are kept for an operator.
+- `409` `database ownership record already says released`: `owner.json`
+  already says released by this node while the database was local here.
+  The row becomes a released tombstone without a snapshot or manifest; a
+  later release returns `200`.
+- `503` `database is busy` (`Retry-After`): an offload, restore, purge or
+  cold start holds the database.
+- `503` `could not back up database` (`Retry-After`): the snapshot, the usage
+  flush or the manifest failed (for example, the bucket is down, or the final
+  sync did not complete). Nothing changed.
+- `503` `could not read database ownership` (`Retry-After`): `owner.json`
+  could not be read before the release started, or it is missing but the
+  missing record is not confirmed (the manifest is still there, or the node
+  marker was not read yet). Nothing changed.
+- `503` `could not record release; retry` (`Retry-After`): the database is
+  released on this node but `owner.json` could not be marked released. The
+  release is never undone, because a write that timed out can still land:
+  the database stays unavailable on this node (clients get `421`) until the
+  release is retried. A retry marks `owner.json` released and returns `200`;
+  if `owner.json` meanwhile names another node, it answers `409`.
+
+- `503` `release interrupted` (`Retry-After`): the release was cancelled or
+  timed out (10 minutes), or the server is shutting down. Retry it.
+
+If the server stops after the row is marked released and before the local
+files are deleted, the next start deletes them (not those of a tombstone for
+a missing record).
+
+### Adopt
+
+`POST /v1/databases/{id}/adopt` with an optional body `{"force": false}`
+takes ownership of a database from the bucket. It writes `owner.json` naming
+this node at the next generation, then records the database in the meta
+database as offloaded, with the tenant, limits, deleted state and tokens of
+its manifest. Nothing is downloaded: the first request restores it (see
+[Cold start](#cold-start)), and tokens issued on the old node keep working,
+since all nodes share the signing key. It returns `200` with
+`{"owner_generation": <n>}`.
+
+- Without `force`, `owner.json` must say `released`. The usage rows come
+  from the release manifest, and the release point becomes the offload point
+  the cold start checks the restored database against. Nothing is lost.
+- **`"force": true` takes a database whose `owner.json` names another node.
+  Only send it after the old node's VM has been powered off through the
+  cloud API and confirmed terminated. sqlite-server cannot check this. If
+  the old node is still running, both nodes write the same database's
+  backups, and a later restore can be corrupt.** The usage rows come from
+  the old node's last meta backup (`nodes/<node>/meta.db`, uploaded about
+  once a minute), so up to about 1.5 minutes of counts can be lost; a node
+  without a meta backup gives none. No offload point is taken: the old node
+  may have uploaded changes after its last manifest, and the cold start
+  restores everything it uploaded, checked by the LTX checksums. Up to about
+  `--max-unsynced` of the old node's last writes can be lost.
+
+Usage moves with the database: the adopting node's usage totals continue
+from the old node's, and a database at its quota stays at it. A deleted
+database stays deleted. Adopting a database this node gave away earlier
+replaces its tombstone. If that tombstone is left by a release whose
+`owner.json` write failed (`owner.json` still names this node), adopt writes
+`owner.json` at the next generation anyway, so a late landing of the failed
+write cannot mark the database released again. Other answers:
+
+- `200` without a change: this node owns the database already.
+- `404` `database not found`: the id is not valid.
+- `404` `database not found in bucket`: the bucket has no manifest of it.
+- `409` `backups are not enabled`.
+- `409` `database is owned by node <node>; release it or force after
+  terminating that node`: without `force`.
+- `409` `database has no ownership record; force after terminating the node
+  that serves it`: a database from before ownership records, without `force`.
+  With `force` the record is created at generation 1.
+- `409` `database ownership changed; retry` (`Retry-After`): `owner.json`
+  changed while adopt wrote it. Nothing changed.
+- `503` `could not read database ownership` or `could not read database from
+  bucket` (`Retry-After`): `owner.json`, the manifest or, with `force`, the
+  old node's meta backup could not be read. Nothing changed.
+- `503` `could not update database ownership; retry` (`Retry-After`): the
+  `owner.json` write failed and may have landed. A retry finishes the adopt.
+- `503` `database is busy` (`Retry-After`): another operation holds the id.
+- `503` `adopt interrupted` (`Retry-After`): the adopt was cancelled or timed
+  out (10 minutes), or the server is shutting down. Retry it.
+- `421` `database_not_on_node`: the node's own copy of a database from before
+  ownership records turned out, on the ownership check, to belong to another
+  node.
+- `500`: `owner.json` names this node but the meta database could not take
+  the row. A retry finishes the adopt at the same generation, without an
+  offload point.
+
+A database created before create stored a first snapshot, and never opened
+on its old node, has no backup; once adopted its requests get `503`
+`database has no backup` (see [Cold start](#cold-start)).
+
+## Tiering
+
+Offloading keeps databases that nobody uses only in the bucket, so a node's
+disk holds the active ones. The first request to an offloaded database
+restores it (a cold start). Tiering needs backups. Flags (each also reads
+`SQLITE_SERVER_<FLAG>`):
+
+- `--offload-after` (default `168h`): offload a database after this long
+  without a client opening or closing it (see [Offload](#offload)). `0`
+  disables offload. Setting it above 0 explicitly (by flag or
+  `SQLITE_SERVER_OFFLOAD_AFTER`) without `--backup-url` is an error; the
+  default is ignored while backups are off, and the server logs that offload is
+  disabled.
+- `--offload-concurrency` (default `4`): the most offloads the idle sweep runs
+  at once.
+- `--cold-start-timeout` (default `10s`): how long a request waits for an
+  offloaded database to be restored before it gets HTTP 503 (see
+  [Cold start](#cold-start)).
+- `--restore-download-concurrency` (default `8`): the most range requests in
+  flight while an offloaded database is restored.
+- `--max-db-size` (default `1073741824`): the largest size limit a database can
+  have; it bounds the cold start time (see [Size cap](#size-cap)).
+
+### Offload
+
+Every 10 minutes the server offloads databases that have had no client open or
+close for `--offload-after`, at most `--offload-concurrency` at a time and at most 1000
+per pass. Inactivity is the time since the last client open or close of the database;
+admin calls that do not open it do not count. After an upgrade from a
+version without tiering, inactivity of existing databases counts from the
+upgrade. Databases open at the time are skipped, and so is a database a
+client opens while the sweep is preparing to offload it: a sweep does not
+close a client's streams. The admin offload below does. `POST /v1/databases/{id}/offload` offloads one database on demand and
+returns 204; it returns 409 with backups disabled (`backups are disabled`), while another restore or
+offload holds the database, or for one owned by another node, and 503 with
+`Retry-After` when the database's backups are not caught up.
+
+A database without a clean last stop (its final sync failed, or it was
+created before create stored a first snapshot and never opened) is first opened by the offload itself, so its backup catches up or
+starts as on any open; this open does not count as a use. If its backup
+cannot catch up (for example, the bucket is down), the offload fails and
+nothing changes. An offload then closes the database (open streams are
+closed and its final sync runs), uploads a snapshot at its current TXID, reads the snapshot back and
+checks that the database it holds matches the local file byte for byte,
+writes the manifest with the offload point (`offload_txid`, the snapshot's
+TXID, and `offload_checksum`, the CRC-64 of the database file), marks the
+database offloaded in the meta database and only then deletes its local files:
+the local copy is deleted only after the bucket copy is verified. If any
+step before the mark fails (including a final sync that did not complete),
+the database stays local and a later sweep retries it. If the server stops
+between the mark and the deletion, the next start deletes the files.
+
+An offloaded database runs no backup maintenance, so retention never deletes
+its snapshot.
+
+### Cold start
+
+The first client request to an offloaded database restores it from the
+bucket. Concurrent requests share one restore. Each request waits at most
+`--cold-start-timeout`, then gets HTTP 503 with `Retry-After: 1`
+(`"database is being restored from backup"`); the restore keeps running, so
+a retry finds the database ready. The restore needs about 1x the database's size of extra free disk, beside
+the space the database takes once restored. It downloads the offload snapshot
+(and any later LTX files) with up to `--restore-download-concurrency` range
+requests, verifies the LTX checksums, and checks that the restored file has
+the offload point's TXID and CRC-64. It does not run `PRAGMA
+integrity_check`; the restore endpoint does. The database then becomes
+active, its offload point is cleared, and its backup continues the existing
+chain from the restored TXID, so no snapshot is uploaded.
+
+If the restore fails, or the restored file does not match the offload point,
+no local file is left, the database stays offloaded, the error is logged,
+and requests get HTTP 503; the next request tries again. A database with no
+snapshot in the bucket is never served as an empty database, since a listing
+that missed the snapshot would then hide its data: requests get HTTP 503
+`database has no backup` and the error is logged. This only happens to a
+database created before create stored a first snapshot and never opened;
+such a database cannot cold start, and it is offloaded through recover or
+adopt. While a restore
+runs, `DELETE /v1/databases/{id}` returns 503 with `Retry-After`, and
+restore and offload return 409. A shutdown cancels the restores in progress;
+their databases stay offloaded.
+
+At startup the server also deletes the temporary files (`restore-*`) left in
+database directories by restores that did not finish.
+
+### Size cap
+
+`--max-db-size` (default 1 GiB) is the largest `max_size_bytes` a database can
+have; larger values are rejected with `400` on create and update. The cold
+start time grows with the size of the database, so the cap sets the worst
+case. Choose it with `bench-restore` (next section): the target is a p99 cold
+start under 5 s at the cap, on the production VM type and bucket class.
+
+#### Measuring cold starts
+
+`sqlite-server bench-restore` measures restore times, to choose
+`--max-db-size` (the target is a p99 cold start under 5 s at the cap). Run it
+on the production VM type against the production bucket class:
+
+```
+sqlite-server bench-restore --backup-url s3://bucket \
+  --sizes 64MiB,256MiB,1GiB --runs 5 --concurrency 8
+```
+
+For each size it builds a database of random 200-byte rows with an index in
+the temporary directory (set `TMPDIR` for a larger disk; it needs the size
+plus the restored copy), uploads it under `bench/<random>/` in the bucket,
+restores it `--runs` times and deletes the prefix, also on errors and on
+interrupt. `--sizes` takes `KiB`, `MiB` and `GiB` suffixes. `--concurrency`
+is the `--restore-download-concurrency` value to test; `--engine` and
+`--engine-lib` select the engine as for `serve`.
+
+Each line has the size, the p50, p99 and max of the whole cold start
+(restore, opening the file, `SELECT count(*)`), then the p50 of each phase:
+`download` (planning and fetching), `verify` (checksums), `swap` and
+`first-query`. Integrity checking is skipped, as in a cold start. With
+`--runs 1` the three totals are the same value. Choose `--max-db-size` as the
+largest size whose p99 is under 5 s, and raise `--cold-start-timeout` if the
+chosen cap needs it. If `download` dominates, try a higher `--concurrency`.
+
+## Admin API
+
+The admin listener (`--admin-listen`, default `127.0.0.1:8081`) takes
+`Authorization: Bearer <admin token>`. Keep it on a private network. Errors are
+JSON, `{"error": "..."}`. A database that was released to another node answers
+`421` with `"code": "database_not_on_node"` on the endpoints that would read or
+change it here, and an unknown or deleted one answers `404`.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/databases` | Create a database (`id`, `tenant_id`, `max_size_bytes`). With backups on see [Ownership](#ownership): `201`, `409` or `503`. |
+| `GET /v1/databases`, `GET /v1/databases/{id}` | List and read. |
+| `PATCH /v1/databases/{id}` | Update limits and quotas. |
+| `DELETE /v1/databases/{id}`, `POST /v1/databases/{id}/undelete` | Delete, and undelete within `--deleted-retention` (see [Undelete and purge](#undelete-and-purge)). |
+| `POST /v1/tokens`, `DELETE /v1/tokens/{jti}` | Create and revoke a database token (see below). |
+| `GET /v1/databases/{id}/usage`, `POST /v1/databases/{id}/usage/reset`, `GET /v1/usage` | Usage (see "Usage metering and quotas"). |
+| `GET /v1/databases/{id}/backup` | Backup status. |
+| `POST /v1/databases/{id}/restore` | Restore from backup (see [Restore](#restore)). |
+| `POST /v1/databases/{id}/offload` | Offload one database: `204`, `409`, `503` (see [Offload](#offload)). |
+| `POST /v1/databases/{id}/release` | Hand a database to another node: `200` `{"released_txid"}` (see [Release](#release)). |
+| `POST /v1/databases/{id}/adopt` | Take a database from the bucket: `200` `{"owner_generation"}` (see [Adopt](#adopt)). |
+| `GET /v1/node` | Node capacity and backup health (below). |
+
+Tokens are per database: tenant tokens were removed, and `POST /v1/tokens`
+requires `database_id` (a `tenant_id` gets `400`). With backups on, creating
+and revoking a token write the database's manifest synchronously before they
+return, so the node that takes the database over knows the token and its
+revocation. If the bucket is down, a create answers `503` `could not record
+token in backup` and the token is not recorded; a revoke answers `503` `could
+not record token revocation in backup`, but the token stays revoked on this
+node and the manifest is written again by the next sweep (every minute).
+
+### Node status
+
+`GET /v1/node` reports the node's capacity and backup health, for the parent's placement decisions:
+
+```json
+{"node_id":"node-a","owned":12,"open":3,"offloaded":7,"released":1,
+ "data_disk_used_bytes":0,"data_disk_free_bytes":0,
+ "temp_disk_used_bytes":0,"temp_disk_free_bytes":0,
+ "memory_bytes":0,"max_db_size_bytes":1073741824,
+ "oldest_unsynced_write_age_seconds":0}
+```
+
+- `owned`: live databases this node owns, active or offloaded. `offloaded`: those held only in the bucket. `released`: live databases handed to another node. The counts are cached for up to 10 seconds. `open`: databases open now.
+- `data_disk_*` and `temp_disk_*`: used and free bytes of the filesystems holding `--data-dir` and the engine temp dir (`--engine-temp-dir`, else the system temp dir). Used is blocks in use times block size; free is what a non-root process can use.
+- `memory_bytes`: memory mapped by the Go runtime. `max_db_size_bytes`: the `--max-db-size` limit.
+- `oldest_unsynced_write_age_seconds`: the largest age of unshipped backup frames over open databases. `node_id` is empty and this is 0 when backups are off.
 
 ## Sizing open databases
 

@@ -37,6 +37,9 @@ func TestDefaults(t *testing.T) {
 		c.MaxStoredSQLBytesPerTenant != 256<<20 || c.MaxStoredSQLBytes != 1<<30 {
 		t.Fatalf("unexpected stored SQL defaults: %+v", c)
 	}
+	if c.MaxDBSize != 1<<30 {
+		t.Fatalf("MaxDBSize = %d, want %d", c.MaxDBSize, 1<<30)
+	}
 	if c.Engine != "sqlite" || c.EngineLib != capi.DefaultLibPath(capi.ProfileSQLite) || c.StatementTimeout != 30*time.Second ||
 		c.RequestTimeout != 60*time.Second {
 		t.Fatalf("unexpected engine defaults: %+v", c)
@@ -126,7 +129,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--shutdown-timeout", "--idle-timeout", "--stream-timeout", "--max-txn-age", "--max-stream-age", "--read-timeout", "--http-idle-timeout", "--statement-timeout", "--request-timeout",
 		"--usage-flush-interval", "--storage-sample-interval",
-		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention",
+		"--backup-sync-interval", "--backup-snapshot-interval", "--backup-retention", "--deleted-retention", "--max-unsynced",
 	} {
 		for _, v := range []string{"0s", "-1s"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -137,7 +140,7 @@ func TestRejectsNonPositive(t *testing.T) {
 	for _, flag := range []string{
 		"--max-request-bytes", "--max-response-bytes", "--max-concurrent-per-db", "--max-streams-per-db", "--max-streams",
 		"--max-stored-sql-per-stream", "--max-stored-sql-bytes-per-stream", "--max-stored-sql-bytes-per-tenant", "--max-stored-sql-bytes", "--max-value-bytes",
-		"--max-wal-factor", "--min-wal-cap",
+		"--max-wal-factor", "--min-wal-cap", "--max-db-size",
 	} {
 		for _, v := range []string{"0", "-1"} {
 			if _, err := Load([]string{"--admin-token", tok, flag, v}, envOf(nil)); err == nil {
@@ -185,18 +188,18 @@ func TestBackupDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.BackupURL != "" || c.BackupSyncInterval != time.Second || c.BackupSnapshotInterval != 24*time.Hour ||
-		c.BackupRetention != 168*time.Hour || c.DeletedRetention != 168*time.Hour {
+		c.BackupRetention != 168*time.Hour || c.DeletedRetention != 168*time.Hour || c.MaxUnsynced != 2*time.Second {
 		t.Fatalf("unexpected backup defaults: %+v", c)
 	}
 }
 
 func TestBackupFlagsAndEnv(t *testing.T) {
 	c, err := Load([]string{"--admin-token", tok, "--backup-sync-interval", "2s"},
-		envOf(map[string]string{"SQLITE_SERVER_BACKUP_URL": "file:///b", "SQLITE_SERVER_BACKUP_RETENTION": "48h"}))
+		envOf(map[string]string{"SQLITE_SERVER_BACKUP_URL": "file:///b", "SQLITE_SERVER_NODE_ID": "n1", "SQLITE_SERVER_BACKUP_RETENTION": "48h", "SQLITE_SERVER_MAX_UNSYNCED": "5s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour || c.BackupSyncInterval != 2*time.Second {
+	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour || c.BackupSyncInterval != 2*time.Second || c.MaxUnsynced != 5*time.Second {
 		t.Fatalf("got %+v", c)
 	}
 }
@@ -281,5 +284,119 @@ func TestLogFormat(t *testing.T) {
 	}
 	if _, err := Load([]string{"--admin-token", tok, "--log-format", "xml"}, envOf(nil)); err == nil {
 		t.Fatal("expected an error for --log-format xml")
+	}
+}
+
+func TestMaxUnsyncedBelowTwoSyncIntervals(t *testing.T) {
+	_, err := Load([]string{"--admin-token", tok, "--max-unsynced", "3s", "--backup-sync-interval", "2s"}, envOf(nil))
+	if err == nil || !strings.Contains(err.Error(), "max-unsynced") || !strings.Contains(err.Error(), "backup-sync-interval") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := Load([]string{"--admin-token", tok, "--max-unsynced", "4s", "--backup-sync-interval", "2s"}, envOf(nil)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOffloadDefaults(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatalf("default offload without backups: %v", err)
+	}
+	if c.OffloadAfter != 168*time.Hour || c.OffloadConcurrency != 4 {
+		t.Fatalf("OffloadAfter = %v, OffloadConcurrency = %d", c.OffloadAfter, c.OffloadConcurrency)
+	}
+}
+
+func TestOffloadAfterRequiresBackupURLWhenExplicit(t *testing.T) {
+	if _, err := Load([]string{"--admin-token", tok, "--offload-after", "1h"}, envOf(nil)); err == nil {
+		t.Fatal("--offload-after 1h without --backup-url accepted")
+	}
+	if _, err := Load([]string{"--admin-token", tok}, envOf(map[string]string{"SQLITE_SERVER_OFFLOAD_AFTER": "1h"})); err == nil {
+		t.Fatal("SQLITE_SERVER_OFFLOAD_AFTER=1h without --backup-url accepted")
+	}
+	c, err := Load([]string{"--admin-token", tok, "--offload-after", "0"}, envOf(nil))
+	if err != nil || c.OffloadAfter != 0 {
+		t.Fatalf("--offload-after 0 without --backup-url: %v, %v", c.OffloadAfter, err)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--node-id", "n1", "--backup-url", "file:///b", "--offload-after", "1h", "--offload-concurrency", "2"}, envOf(nil))
+	if err != nil || c.OffloadAfter != time.Hour || c.OffloadConcurrency != 2 {
+		t.Fatalf("with --backup-url: %+v, %v", c, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{
+		"SQLITE_SERVER_BACKUP_URL":          "file:///b",
+		"SQLITE_SERVER_NODE_ID":             "n1",
+		"SQLITE_SERVER_OFFLOAD_AFTER":       "2h",
+		"SQLITE_SERVER_OFFLOAD_CONCURRENCY": "8",
+	}))
+	if err != nil || c.OffloadAfter != 2*time.Hour || c.OffloadConcurrency != 8 {
+		t.Fatalf("env: %+v, %v", c, err)
+	}
+}
+
+func TestOffloadRejectsBadValues(t *testing.T) {
+	for _, args := range [][]string{
+		{"--node-id", "n1", "--backup-url", "file:///b", "--offload-after", "-1s"},
+		{"--offload-concurrency", "0"},
+	} {
+		if _, err := Load(append([]string{"--admin-token", tok}, args...), envOf(nil)); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+}
+
+func TestColdStartFlags(t *testing.T) {
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ColdStartTimeout != 10*time.Second || c.RestoreDownloadConcurrency != 8 {
+		t.Fatalf("ColdStartTimeout = %v, RestoreDownloadConcurrency = %d", c.ColdStartTimeout, c.RestoreDownloadConcurrency)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--cold-start-timeout", "5s", "--restore-download-concurrency", "3"}, envOf(nil))
+	if err != nil || c.ColdStartTimeout != 5*time.Second || c.RestoreDownloadConcurrency != 3 {
+		t.Fatalf("flags: %+v, %v", c, err)
+	}
+	c, err = Load([]string{"--admin-token", tok}, envOf(map[string]string{
+		"SQLITE_SERVER_COLD_START_TIMEOUT":           "7s",
+		"SQLITE_SERVER_RESTORE_DOWNLOAD_CONCURRENCY": "16",
+	}))
+	if err != nil || c.ColdStartTimeout != 7*time.Second || c.RestoreDownloadConcurrency != 16 {
+		t.Fatalf("env: %+v, %v", c, err)
+	}
+	for _, args := range [][]string{
+		{"--cold-start-timeout", "0"},
+		{"--cold-start-timeout", "-1s"},
+		{"--restore-download-concurrency", "0"},
+		{"--restore-download-concurrency", "-2"},
+	} {
+		if _, err := Load(append([]string{"--admin-token", tok}, args...), envOf(nil)); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+}
+
+func TestNodeID(t *testing.T) {
+	if _, err := Load([]string{"--admin-token", tok, "--backup-url", "file:///b"}, envOf(nil)); err == nil || !strings.Contains(err.Error(), "node-id") {
+		t.Fatalf("backups without node-id: err = %v", err)
+	}
+	c, err := Load([]string{"--admin-token", tok}, envOf(nil))
+	if err != nil || c.NodeID != "" {
+		t.Fatalf("no backups, no node-id: %q, %v", c.NodeID, err)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--backup-url", "file:///b"}, envOf(map[string]string{"SQLITE_SERVER_NODE_ID": "node-1"}))
+	if err != nil || c.NodeID != "node-1" {
+		t.Fatalf("node-id from env: %q, %v", c.NodeID, err)
+	}
+	c, err = Load([]string{"--admin-token", tok, "--node-id", "n2"}, envOf(map[string]string{"SQLITE_SERVER_NODE_ID": "node-1"}))
+	if err != nil || c.NodeID != "n2" {
+		t.Fatalf("flag over env: %q, %v", c.NodeID, err)
+	}
+	for _, bad := range []string{"-a", "A", "a_b", "a/b", "a.b", "a b", strings.Repeat("a", 64)} {
+		if _, err := Load([]string{"--admin-token", tok, "--node-id", bad}, envOf(nil)); err == nil {
+			t.Errorf("node-id %q accepted", bad)
+		}
+	}
+	if _, err := Load([]string{"--admin-token", tok, "--node-id", strings.Repeat("a", 63)}, envOf(nil)); err != nil {
+		t.Errorf("63-character node-id rejected: %v", err)
 	}
 }

@@ -33,13 +33,15 @@ func run(args []string) error {
 		return serve(args)
 	case "token-key":
 		return tokenKey(args)
+	case "bench-restore":
+		return benchRestoreCmd(args)
 	case "recover":
 		return recoverNode(args)
 	case "version":
 		fmt.Println("sqlite-server", version.Version)
 		return nil
 	default:
-		return fmt.Errorf("unknown command %q (want serve, token-key, recover or version)", cmd)
+		return fmt.Errorf("unknown command %q (want serve, token-key, recover, bench-restore or version)", cmd)
 	}
 }
 

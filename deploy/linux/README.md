@@ -38,7 +38,7 @@ sqlite-server token-key --key-file token-key.pem
 
 The key is a secret you manage: the server never generates or backs it up, and refuses to start without it. Deliver it from the secret manager to `/etc/sqlite-server/token-key.pem` (mode 0640, owner `root`, group `sqlite-server`; `setup.sh` creates the directory and does not create the key). `SQLITE_SERVER_KEY_FILE` in `env.example` points there. If the key is lost, every client token must be reissued.
 
-Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`) and `SQLITE_SERVER_BACKUP_URL`. Then:
+Edit `/etc/sqlite-server/env`: set `SQLITE_SERVER_ADMIN_TOKEN` (`openssl rand -hex 24`), and for backups `SQLITE_SERVER_NODE_ID` and `SQLITE_SERVER_BACKUP_URL`. Then:
 
 ```sh
 sudo ./install.sh sqlite-server-<version>-linux-amd64.tar.gz
@@ -75,7 +75,11 @@ Remove old releases with `rm -r /opt/sqlite-server/releases/<version>` (not the 
 
 ## Backups and bucket access
 
-Set `SQLITE_SERVER_BACKUP_URL` to an `s3://`, `gs://` or `azblob://` URL (`env.example` has examples, including S3-compatible endpoints). Prefer the identity of the machine (an instance role or service account attached to the VM) over stored keys: then no credentials appear in the env file. If you must use keys, put them in the env file (mode 0640, `root:sqlite-server`) and restrict them to the one bucket. A `GOOGLE_APPLICATION_CREDENTIALS` key file must be readable by the server: mode 0640, `root:sqlite-server`. The identity needs permission to read, write, list and delete objects under the URL.
+Set `SQLITE_SERVER_BACKUP_URL` to an `s3://`, `gs://` or `azblob://` URL (`env.example` has examples, including S3-compatible endpoints). Prefer the identity of the machine (an instance role or service account attached to the VM) over stored keys: then no credentials appear in the env file. If you must use keys, put them in the env file (mode 0640, `root:sqlite-server`) and restrict them to the one bucket. A `GOOGLE_APPLICATION_CREDENTIALS` key file must be readable by the server: mode 0640, `root:sqlite-server`. The identity needs permission to read, write, list and delete objects under the URL; conditional writes need no extra permission. The bucket must support conditional writes (S3 `If-None-Match` and `If-Match`, GCS generation match, Azure ETag); `file://` URLs are for tests and a single process only.
+
+On its first start with backups on, the server creates the node marker `nodes/<node-id>/node.json` in the bucket. On later starts, if the meta database holds databases created with ownership records but the bucket has no marker, the server refuses to start with `bucket does not contain this node's marker: wrong bucket, region or credentials?` and changes nothing: check `SQLITE_SERVER_BACKUP_URL`, the region and the identity's access. The marker also holds a bucket id, recorded in the data directory as `node-bucket`; if the two differ, or the marker has none, the server refuses to start with `bucket's node marker belongs to another deployment: wrong bucket or reused node id?` and changes nothing: check `SQLITE_SERVER_BACKUP_URL`, the credentials and `SQLITE_SERVER_NODE_ID`. Node ids must be unique per bucket, so never run two deployments (staging and production, say) with the same node id against one bucket. A data directory with `node-bucket` also refuses a bucket without its marker. Delete `node-bucket` from the data directory only when you mean to point it at a bucket whose marker another data directory wrote. When copying a bucket to seed another deployment, leave out `nodes/` (or give that deployment other node ids): a copied marker carries the bucket id. While the marker is not verified, databases stay fenced and nothing is written to the bucket. Databases that became tombstones because their `owner.json` was missing (for example while the node ran against the wrong bucket) keep their local files and are served again once the node starts on the right bucket (one whose release had already started comes back released; retry the release). To move a node to a new bucket, stop it, copy the whole old bucket (`dbs/` and `nodes/`, marker included) into the new one, then change the URL and start it. A log line `another process may be running with the same node id` means two hosts may share `SQLITE_SERVER_NODE_ID` (for example a cloned VM image); stop the duplicate. See "Node marker" in the root README.
+
+A database whose backups lag by more than `SQLITE_SERVER_MAX_UNSYNCED` (default 2s) refuses writes with the Hrana error `BACKUP_UNAVAILABLE` until the bucket recovers. A long autocommit write that started before that limit can still commit, so during an outage a forced takeover can lose up to one statement's duration (at most `SQLITE_SERVER_STATEMENT_TIMEOUT`) rather than 2s. Creating a database while the bucket is unreachable answers `503` with `Retry-After`; retry it. Reads keep working and `/readyz` returns 200 with `{"status":"degraded"}`. Databases idle for `SQLITE_SERVER_OFFLOAD_AFTER` (default 168h) move to the bucket only and are restored on their next request; a restore needs about 1x the database's size of free space on the data disk. See "Multi-node" and "Tiering" in the root README.
 
 ## Metrics
 
@@ -107,16 +111,20 @@ The data disk is the only copy of the live databases. A single-zone or single-ma
 
 ## Recover on this host
 
-If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` needs an empty data directory (no `meta.db`) and does not read `SQLITE_SERVER_BACKUP_URL`, so the command below passes it from the env file. systemd loads the env file; do not `source` it in a shell.
+If the data disk is lost or corrupt and the backup bucket is intact, rebuild from it. `recover` rebuilds only the meta database: it marks every database this node owns as offloaded, and each is restored from the bucket on its first request, so it finishes quickly and the first request to each database is slower. It downloads no database files and writes nothing to the bucket.
 
-Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is restored.
+**When recovering onto a replacement host, the old VM must be confirmed terminated first**: power it off through your cloud API and check that it is gone. A node that is still running can keep writing backups of its databases, and a later restore can then be corrupt. Use the old node's id (`SQLITE_SERVER_NODE_ID`) on the replacement. `recover` keeps the old node's marker (`nodes/<node-id>/node.json`) and refuses to run, leaving nothing behind, if the bucket has no marker for that id but has databases owned by it: check the URL and credentials.
+
+`recover` needs an empty data directory (no `meta.db`), takes the data directory lock (so stop the unit first), requires `--node-id`, and does not read `SQLITE_SERVER_BACKUP_URL` or `SQLITE_SERVER_NODE_ID`, so the command below passes them from the env file. It takes no `--engine-lib`. systemd loads the env file; do not `source` it in a shell.
+
+Before running it, check that the data disk is mounted with `findmnt /var/lib/sqlite-server`; if it is not, recover would write into the empty mountpoint on the root disk (the command's `RequiresMountsFor` makes systemd refuse to start in that case). Clear the old contents of `/var/lib/sqlite-server` first, or mount a fresh disk (see `setup.sh`). See "Recovering a node" in the root README for what is recovered.
 
 ```sh
 sudo systemctl stop sqlite-server
 sudo systemd-run --wait --pty -p User=sqlite-server -p EnvironmentFile=/etc/sqlite-server/env \
   -p RequiresMountsFor=/var/lib/sqlite-server \
   -p ReadWritePaths="/var/lib/sqlite-server /var/lib/sqlite-server-tmp" -p ProtectSystem=strict \
-  /bin/sh -c 'exec /opt/sqlite-server/current/bin/sqlite-server recover --backup-url "$SQLITE_SERVER_BACKUP_URL" --data-dir /var/lib/sqlite-server'
+  /bin/sh -c 'exec /opt/sqlite-server/current/bin/sqlite-server recover --node-id "$SQLITE_SERVER_NODE_ID" --backup-url "$SQLITE_SERVER_BACKUP_URL" --data-dir /var/lib/sqlite-server'
 sudo systemctl start sqlite-server
 ```
 

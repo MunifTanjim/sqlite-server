@@ -30,7 +30,8 @@ const (
 	accessRO = "ro"
 )
 
-// Claims are the JWT claims. Exactly one of DatabaseID/TenantID must be set.
+// Claims are the JWT claims. DatabaseID is required. TenantID is no longer
+// supported and is rejected.
 type Claims struct {
 	DatabaseID string `json:"db,omitempty"`
 	TenantID   string `json:"tid,omitempty"`
@@ -39,8 +40,11 @@ type Claims struct {
 }
 
 func (c Claims) validate() error {
-	if (c.DatabaseID == "") == (c.TenantID == "") {
-		return errors.New("exactly one of database id and tenant id must be set")
+	if c.TenantID != "" {
+		return errors.New("tenant tokens are not supported")
+	}
+	if c.DatabaseID == "" {
+		return errors.New("database id must be set")
 	}
 	if c.Access != accessRW && c.Access != accessRO {
 		return fmt.Errorf("invalid access %q", c.Access)
@@ -80,7 +84,6 @@ func (i *Issuer) Issue(ctx context.Context, c Claims, ttl time.Duration) (string
 	rec := meta.Token{
 		JTI:        jti,
 		DatabaseID: c.DatabaseID,
-		TenantID:   c.TenantID,
 		Access:     c.Access,
 		CreatedAt:  iat,
 	}
@@ -145,17 +148,12 @@ func claimsError(err error) error {
 // Grant is what a verified token allows. Allows checks it against a database.
 type Grant struct {
 	DatabaseID string
-	TenantID   string
 	ReadOnly   bool
 }
 
-// Allows reports whether the grant covers db. A tenant grant never covers a
-// database with no tenant.
+// Allows reports whether the grant covers db.
 func (g Grant) Allows(db meta.Database) bool {
-	if g.DatabaseID != "" {
-		return g.DatabaseID == db.ID
-	}
-	return db.TenantID != "" && g.TenantID == db.TenantID
+	return g.DatabaseID == db.ID
 }
 
 // Authorize verifies token and checks it grants access to db. It returns
@@ -211,8 +209,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Grant, error) {
 	if rec.ExpiresAt != nil && !now(v.Now).Before(*rec.ExpiresAt) {
 		return Grant{}, unauthErr(errExpired)
 	}
-	if rec.DatabaseID != c.DatabaseID || rec.TenantID != c.TenantID || rec.Access != c.Access {
+	if rec.DatabaseID != c.DatabaseID || rec.Access != c.Access {
 		return Grant{}, unauth("token does not match record")
 	}
-	return Grant{DatabaseID: c.DatabaseID, TenantID: c.TenantID, ReadOnly: c.Access == accessRO}, nil
+	return Grant{DatabaseID: c.DatabaseID, ReadOnly: c.Access == accessRO}, nil
 }

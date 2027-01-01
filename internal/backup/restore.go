@@ -1,16 +1,22 @@
 package backup
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc64"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/superfly/ltx"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/MunifTanjim/sqlite-server/internal/engine"
 	"github.com/MunifTanjim/sqlite-server/internal/meta"
@@ -24,14 +30,41 @@ var (
 )
 
 // RestoreResult describes the state a restore produced: the last applied
-// file's TXID and header timestamp.
+// file's TXID and header timestamp, and the checksum of the restored file.
 type RestoreResult struct {
 	TXID      uint64
 	Timestamp time.Time
+	// PostApplyChecksum is the CRC-64 (ISO) of the restored file, the value
+	// backup state records as CleanChecksum.
+	PostApplyChecksum int64
 }
+
+// RestoreOptions tunes RestoreDBWith.
+type RestoreOptions struct {
+	// SkipIntegrityCheck skips PRAGMA integrity_check. The LTX checksums
+	// are verified either way.
+	SkipIntegrityCheck bool
+	// Concurrency is the number of range requests in flight; 0 means 1.
+	Concurrency int
+	// OnPhase, when set, is called with the duration of each phase as it
+	// ends: "download" (planning and fetching), "verify" (integrity check
+	// and checksums) and "swap" (replacing data.db).
+	OnPhase func(phase string, d time.Duration)
+}
+
+func (o RestoreOptions) phase(name string, start time.Time) {
+	if o.OnPhase != nil {
+		o.OnPhase(name, time.Since(start))
+	}
+}
+
+// restorePartSize is the size of one range request. Smaller objects are
+// fetched with a single Get.
+const restorePartSize = 8 << 20
 
 type restoreStep struct {
 	key  string
+	size int64
 	info LTXInfo
 }
 
@@ -70,7 +103,7 @@ func planRestore(ctx context.Context, st Store, id string, at *time.Time) ([]res
 		}
 		if snap == nil || info.Timestamp.After(snap.info.Timestamp) ||
 			(info.Timestamp.Equal(snap.info.Timestamp) && info.MaxTXID > snap.info.MaxTXID) {
-			snap = &restoreStep{key: f.key, info: info}
+			snap = &restoreStep{key: f.key, size: f.size, info: info}
 		}
 	}
 	if snap == nil {
@@ -93,7 +126,7 @@ func planRestore(ctx context.Context, st Store, id string, at *time.Time) ([]res
 				return nil, fmt.Errorf("read %s: %w", cands[j].key, err)
 			}
 			if within(info) {
-				steps = append(steps, restoreStep{cands[j].key, info})
+				steps = append(steps, restoreStep{key: cands[j].key, size: cands[j].size, info: info})
 				next = info.MaxTXID + 1
 				took = true
 				break
@@ -136,7 +169,7 @@ func planRestore(ctx context.Context, st Store, id string, at *time.Time) ([]res
 					return nil, fmt.Errorf("read %s: %w", run[i].key, err)
 				}
 			}
-			steps = append(steps, restoreStep{run[i].key, info})
+			steps = append(steps, restoreStep{key: run[i].key, size: run[i].size, info: info})
 		}
 		if k == 0 {
 			break
@@ -154,13 +187,21 @@ func planRestore(ctx context.Context, st Store, id string, at *time.Time) ([]res
 // integrity with eng, then replaces data.db. The caller must keep the
 // database closed.
 func RestoreDB(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time) (RestoreResult, error) {
-	sr, err := stageRestore(ctx, st, eng, dataDir, id, at)
+	return RestoreDBWith(ctx, st, eng, dataDir, id, at, RestoreOptions{})
+}
+
+// RestoreDBWith is RestoreDB with options. Objects of restorePartSize or
+// more are downloaded in parts, o.Concurrency at a time.
+func RestoreDBWith(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time, o RestoreOptions) (RestoreResult, error) {
+	sr, err := stageRestore(ctx, st, eng, dataDir, id, at, o)
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	start := time.Now()
 	if err := sr.swap(); err != nil {
 		return RestoreResult{}, err
 	}
+	o.phase("swap", start)
 	return sr.result, nil
 }
 
@@ -171,8 +212,9 @@ type stagedRestore struct {
 }
 
 // stageRestore writes the backup of id as of at to a staging file next to
-// data.db and checks its integrity.
-func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time) (*stagedRestore, error) {
+// data.db and verifies it.
+func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id string, at *time.Time, o RestoreOptions) (*stagedRestore, error) {
+	start := time.Now()
 	steps, err := planRestore(ctx, st, id, at)
 	if err != nil {
 		return nil, err
@@ -193,21 +235,31 @@ func stageRestore(ctx context.Context, st Store, eng engine.Engine, dataDir, id 
 		}
 	}()
 
-	if err := downloadRestore(ctx, st, steps, sr.staging); err != nil {
+	post, err := downloadRestore(ctx, st, steps, sr.staging, max(o.Concurrency, 1))
+	if err != nil {
 		return nil, err
 	}
-	if err := checkIntegrity(ctx, eng, sr.staging); err != nil {
-		return nil, err
-	}
-	// Opening and closing the staging file may leave WAL files; the swap
-	// takes only the main file.
-	for _, sfx := range []string{"-wal", "-shm"} {
-		if err := os.Remove(sr.staging + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
+	o.phase("download", start)
+	start = time.Now()
+	if !o.SkipIntegrityCheck {
+		if err := checkIntegrity(ctx, eng, sr.staging); err != nil {
 			return nil, err
 		}
+		// Opening and closing the staging file may leave WAL files; the
+		// swap takes only the main file.
+		for _, sfx := range []string{"-wal", "-shm"} {
+			if err := os.Remove(sr.staging + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		}
 	}
+	sum, err := checkStaged(sr.staging, steps[0].info.PageSize, post)
+	if err != nil {
+		return nil, err
+	}
+	o.phase("verify", start)
 	last := steps[len(steps)-1].info
-	sr.result = RestoreResult{TXID: last.MaxTXID, Timestamp: last.Timestamp}
+	sr.result = RestoreResult{TXID: last.MaxTXID, Timestamp: last.Timestamp, PostApplyChecksum: sum}
 	ok = true
 	return sr, nil
 }
@@ -226,7 +278,7 @@ func (sr *stagedRestore) swap() error {
 	}
 	// Make the removals durable first: if only the rename survived a crash,
 	// SQLite would replay the old WAL onto the restored file.
-	if err := syncDir(sr.dir); err != nil {
+	if err := SyncDir(sr.dir); err != nil {
 		sr.discard()
 		return err
 	}
@@ -234,7 +286,7 @@ func (sr *stagedRestore) swap() error {
 		sr.discard()
 		return err
 	}
-	return syncDir(sr.dir)
+	return SyncDir(sr.dir)
 }
 
 func removeDBFiles(path string) {
@@ -243,33 +295,120 @@ func removeDBFiles(path string) {
 	}
 }
 
-func downloadRestore(ctx context.Context, st Store, steps []restoreStep, path string) error {
+// downloadRestore applies steps in order to a new file at path and returns
+// the post-apply checksum the last file records (zero when it tracks none).
+func downloadRestore(ctx context.Context, st Store, steps []restoreStep, path string, concurrency int) (ltx.Checksum, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer f.Close()
+	var post ltx.Checksum
 	for _, s := range steps {
 		if s.info.PageSize != steps[0].info.PageSize {
-			return fmt.Errorf("restore: %s has page size %d, snapshot has %d", s.key, s.info.PageSize, steps[0].info.PageSize)
+			return 0, fmt.Errorf("restore: %s has page size %d, snapshot has %d", s.key, s.info.PageSize, steps[0].info.PageSize)
 		}
-		rc, err := st.Get(ctx, s.key)
+		info, err := applyStep(ctx, st, s, f, path+"-ltx", concurrency)
 		if err != nil {
-			return fmt.Errorf("get %s: %w", s.key, err)
-		}
-		info, err := ApplyLTX(f, rc)
-		rc.Close()
-		if err != nil {
-			return fmt.Errorf("apply %s: %w", s.key, err)
+			return 0, err
 		}
 		if info.PageSize != steps[0].info.PageSize {
-			return fmt.Errorf("restore: %s has page size %d, snapshot has %d", s.key, info.PageSize, steps[0].info.PageSize)
+			return 0, fmt.Errorf("restore: %s has page size %d, snapshot has %d", s.key, info.PageSize, steps[0].info.PageSize)
 		}
+		post = info.PostApplyChecksum
 	}
 	if err := f.Sync(); err != nil {
+		return 0, err
+	}
+	return post, f.Close()
+}
+
+// applyStep applies the LTX object of s to dst. An object of restorePartSize
+// or more is first downloaded in parts into a temporary file at tmpPath,
+// which is removed before applyStep returns.
+func applyStep(ctx context.Context, st Store, s restoreStep, dst *os.File, tmpPath string, concurrency int) (LTXInfo, error) {
+	var r io.Reader
+	if s.size < restorePartSize {
+		rc, err := st.Get(ctx, s.key)
+		if err != nil {
+			return LTXInfo{}, fmt.Errorf("get %s: %w", s.key, err)
+		}
+		defer rc.Close()
+		r = rc
+	} else {
+		tmp, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return LTXInfo{}, err
+		}
+		defer func() {
+			tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
+		if err := downloadParts(ctx, st, s.key, s.size, tmp, concurrency); err != nil {
+			return LTXInfo{}, fmt.Errorf("get %s: %w", s.key, err)
+		}
+		r = bufio.NewReaderSize(io.NewSectionReader(tmp, 0, s.size), 1<<20)
+	}
+	info, err := ApplyLTX(dst, r)
+	if err != nil {
+		return LTXInfo{}, fmt.Errorf("apply %s: %w", s.key, err)
+	}
+	return info, nil
+}
+
+// downloadParts writes the object key of size bytes into dst with range
+// requests of restorePartSize, concurrency at a time. The first error
+// cancels the requests in flight.
+func downloadParts(ctx context.Context, st Store, key string, size int64, dst *os.File, concurrency int) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for off := int64(0); off < size && gctx.Err() == nil; off += restorePartSize {
+		n := min(restorePartSize, size-off)
+		g.Go(func() error {
+			rc, err := st.GetRange(gctx, key, off, n)
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+			if _, err := io.CopyN(io.NewOffsetWriter(dst, off), rc, n); err != nil {
+				if errors.Is(err, io.EOF) {
+					err = io.ErrUnexpectedEOF
+				}
+				return fmt.Errorf("read range at %d: %w", off, err)
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return err
 	}
-	return f.Close()
+	return ctx.Err()
+}
+
+// checkStaged returns the CRC-64 of the file at path. When post is set, the
+// file's LTX checksum must equal it.
+func checkStaged(path string, pageSize uint32, post ltx.Checksum) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	h := crc64.New(crcTable)
+	r := bufio.NewReaderSize(f, 1<<20)
+	if post == 0 {
+		if _, err := io.Copy(h, r); err != nil {
+			return 0, err
+		}
+		return int64(h.Sum64()), nil
+	}
+	got, err := ltx.ChecksumReader(io.TeeReader(r, h), int(pageSize))
+	if err != nil {
+		return 0, err
+	}
+	if got != post {
+		return 0, fmt.Errorf("restore: %w: restored file has checksum %s, last file records %s", ltx.ErrChecksumMismatch, got, post)
+	}
+	return int64(h.Sum64()), nil
 }
 
 type integritySink struct{ rows []string }
@@ -323,14 +462,50 @@ func mkdirAllSync(dir string) error {
 		return err
 	}
 	for _, d := range created {
-		if err := syncDir(filepath.Dir(d)); err != nil {
+		if err := SyncDir(filepath.Dir(d)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func syncDir(dir string) error {
+// writeFileAtomic writes the contents of r to path durably: it writes and
+// fsyncs tmp, renames it over path and fsyncs path's directory. On failure
+// tmp is removed and path is left as it was, unless only the directory sync
+// failed.
+func writeFileAtomic(path, tmp string, r io.Reader) error {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, r)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return SyncDir(filepath.Dir(path))
+}
+
+// RemoveDir deletes dir and makes the removal durable.
+func RemoveDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return SyncDir(filepath.Dir(dir))
+}
+
+// SyncDir fsyncs directory dir so entries created or removed in it are
+// durable.
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -345,7 +520,7 @@ func syncDir(dir string) error {
 // returns. The caller must hold Manager.Exclusive so the database stays
 // closed.
 func (s *Service) Restore(ctx context.Context, id string, at *time.Time) (RestoreResult, error) {
-	sr, err := stageRestore(ctx, s.o.Store, s.o.Engine, s.o.DataDir, id, at)
+	sr, err := stageRestore(ctx, s.o.Store, s.o.Engine, s.o.DataDir, id, at, RestoreOptions{})
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -398,12 +573,21 @@ const (
 	restoreStateRetryDelay = 100 * time.Millisecond
 )
 
-func saveRestoredState(ctx context.Context, ms *meta.Store, st meta.BackupState) (err error) {
-	for i := 0; i < restoreStateAttempts; i++ {
+func saveRestoredState(ctx context.Context, ms *meta.Store, st meta.BackupState) error {
+	return Retry(restoreStateAttempts, restoreStateRetryDelay, func() error {
+		return putRestoredState(ctx, ms, st)
+	})
+}
+
+// Retry calls fn until it succeeds, at most attempts times, delay apart, and
+// returns fn's last error.
+func Retry(attempts int, delay time.Duration, fn func() error) error {
+	var err error
+	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			time.Sleep(restoreStateRetryDelay)
+			time.Sleep(delay)
 		}
-		if err = putRestoredState(ctx, ms, st); err == nil {
+		if err = fn(); err == nil {
 			return nil
 		}
 	}
@@ -438,15 +622,8 @@ func (s *Service) snapshotRestored(ctx context.Context, id, path string) (meta.B
 		return st, err
 	}
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: txid, Timestamp: ts}
-	err = putLTX(ctx, s.o.Store, id, LTXKey(id, SnapshotLevel, 1, txid), info, func(yield func(uint32, []byte) error) error {
-		ps, c, err := ReadSnapshot(path, path+"-wal", WALPos{}, yield)
-		if err != nil {
-			return err
-		}
-		if ps != pageSize || c != commit {
-			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
-		}
-		return nil
+	err = putLTX(ctx, s.o.Store, id, LTXKey(id, SnapshotLevel, 1, txid), info, false, func(yield func(uint32, []byte) error) error {
+		return readSnapshotAs(path, path+"-wal", WALPos{}, pageSize, commit, yield)
 	})
 	if err != nil {
 		return st, fmt.Errorf("upload snapshot of the restored database: %w", err)
@@ -485,4 +662,34 @@ func ResetBackupState(ctx context.Context, ms *meta.Store, id string, now time.T
 		return fmt.Errorf("restored, but resetting backup state failed: %w", err)
 	}
 	return nil
+}
+
+// SeedRestoredState records that database id's file was just restored from
+// its backup at txid and has the given CRC-64, so the next open continues the
+// stored chain from txid without a snapshot: the state is a clean stop at
+// txid with WAL position zero. The caller must keep the database closed.
+//
+// The restored file is the stored state at txid, so the snapshot interval
+// restarts now: without that, a database idle for longer than the interval
+// would upload a full snapshot on its first sync. A new commit ships as a
+// level-0 file at txid+1; level-0 puts are create-only, so if the store
+// already holds a file there the replicator starts a new chain instead.
+func SeedRestoredState(ctx context.Context, ms *meta.Store, id string, txid uint64, checksum int64, now time.Time) error {
+	st, err := ms.GetBackupState(ctx, id)
+	if err != nil {
+		return fmt.Errorf("read backup state: %w", err)
+	}
+	st.DatabaseID = id
+	if st.Chain == 0 {
+		st.Chain = 1
+	}
+	st.TXID = txid
+	setPos(&st, WALPos{})
+	st.Sealed = false
+	st.CleanChecksum = &checksum
+	if st.LastSnapshotAt == nil || st.LastSnapshotAt.Before(now) {
+		st.LastSnapshotAt = &now
+	}
+	st.UpdatedAt = now
+	return saveRestoredState(ctx, ms, st)
 }

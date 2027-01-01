@@ -227,6 +227,7 @@ func TestShutdownFlushesUsage(t *testing.T) {
 func TestNewRejectsBadUsageSink(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.s.cfg
+	f.s.closeResources() // releases the data directory lock
 	cfg.UsageSink = "bogus"
 	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "--usage-sink") {
 		t.Fatalf("err = %v, want error naming --usage-sink", err)

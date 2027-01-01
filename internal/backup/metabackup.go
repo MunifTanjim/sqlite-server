@@ -15,10 +15,12 @@ import (
 
 const defaultMetaInterval = time.Minute
 
-// MetaBackup uploads snapshots of the meta database to Store under MetaKey.
+// MetaBackup uploads snapshots of the meta database to Store under MetaKey(NodeID).
 type MetaBackup struct {
 	Store Store
-	Meta  *meta.Store
+	// NodeID is the id of the node whose meta database this is.
+	NodeID string
+	Meta   *meta.Store
 	// MetaPath is the path of meta.db; its -wal file is watched for changes.
 	MetaPath string
 	// TempDir holds the snapshot while it uploads; it defaults to the
@@ -131,5 +133,5 @@ func (m *MetaBackup) upload(ctx context.Context) error {
 		return err
 	}
 	defer f.Close()
-	return m.Store.Put(ctx, MetaKey, f)
+	return m.Store.Put(ctx, MetaKey(m.NodeID), f)
 }

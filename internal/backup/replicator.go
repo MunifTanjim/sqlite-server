@@ -58,6 +58,12 @@ var (
 	readerBusyTimeout = 5 * time.Second
 )
 
+// nextBackoff returns the back-off after cur: double it, within retryMin and
+// retryMax.
+func nextBackoff(cur time.Duration) time.Duration {
+	return min(max(cur*2, retryMin), retryMax)
+}
+
 // Replicator ships the changes of one open database to the store.
 type Replicator interface {
 	// Sync uploads the commits made since the last sync, checkpoints when
@@ -84,8 +90,10 @@ type walReplicator struct {
 	meta             *meta.Store
 	now              func() time.Time
 	snapshotInterval time.Duration
+	syncInterval     time.Duration
 	retention        time.Duration
 	onSync           func(time.Duration, error)
+	onSnapshotFail   func()
 
 	// nextMaint is when compaction and retention are next due: an hour
 	// after a successful pass, maintRetry after a failed one. Only the
@@ -129,9 +137,34 @@ type walReplicator struct {
 	lastTS   time.Time
 
 	lastSnapTXID uint64
+	// snapshotting is set while a periodic snapshot uploads in the
+	// background. Meanwhile syncs only ship: no checkpoint runs and R's read
+	// transaction is kept, so the database file and the WAL frames up to the
+	// snapshot's position stay as they were.
+	snapshotting bool
+	// snapCancel cancels the upload; snapDone is closed when it has
+	// finished and its outcome is recorded.
+	snapCancel context.CancelFunc
+	snapDone   chan struct{}
+	// onFail, set by the service, marks the replicator dead after a panic
+	// outside the runner loop.
+	onFail func()
+	// snapNotBefore delays the next periodic snapshot after a failure by
+	// snapBackoff, which doubles from retryMin to retryMax.
+	snapNotBefore time.Time
+	snapBackoff   time.Duration
 	// failingSince is when syncs started failing, for any reason; zero
 	// after a successful sync.
 	failingSince time.Time
+	// cleanAt is the start of the last sync that left no committed WAL
+	// frame unshipped, or when the replicator was created if none has.
+	cleanAt time.Time
+	// unsyncedSince is cleanAt while a sync leaves frames unshipped, zero
+	// otherwise. Frames found by a sync may have been committed at any time
+	// after cleanAt, so counting from it errs high.
+	unsyncedSince time.Time
+	// shipped records how the current sync's shipWAL calls ended.
+	shipped shipOutcome
 
 	errMu     sync.Mutex // guards lastErr and lastErrAt, read by Status
 	lastErr   string
@@ -141,6 +174,15 @@ type walReplicator struct {
 
 	// snap is the outcome of the last Sync, read by Service.CaughtUp.
 	snap atomic.Pointer[syncSnapshot]
+	// walCheck caches unsyncedAge's WAL check of a stale snap.
+	walCheck atomic.Pointer[walCheckResult]
+}
+
+// walCheckResult is a WAL check of one published state.
+type walCheckResult struct {
+	snap   *syncSnapshot
+	at     time.Time
+	frames bool
 }
 
 func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walReplicator {
@@ -153,11 +195,16 @@ func newWALReplicator(id string, db engine.DB, dbPath string, o Options) *walRep
 		meta:             o.Meta,
 		now:              o.Now,
 		snapshotInterval: o.SnapshotInterval,
+		syncInterval:     o.SyncInterval,
 		retention:        o.Retention,
 		onSync:           o.OnSync,
+		onSnapshotFail:   o.OnSnapshotFailure,
 		st:               meta.BackupState{DatabaseID: id},
+		cleanAt:          time.Now(),
 		stopping:         make(chan struct{}),
 	}
+	// Until the first sync ends, nothing is known to be shipped.
+	r.snap.Store(&syncSnapshot{publishedAt: r.cleanAt, cleanAt: r.cleanAt})
 	r.putState = func(ctx context.Context, b meta.BackupState, urgent bool) error {
 		if urgent {
 			return r.meta.PutBackupStateUrgent(ctx, b)
@@ -193,13 +240,25 @@ func (r *walReplicator) syncLocked(ctx context.Context) (err error) {
 	if r.closed {
 		return errClosed
 	}
+	start := time.Now()
+	r.shipped = shipNotRun
 	defer func() {
 		if err == nil {
 			r.failingSince = time.Time{}
 		} else if r.failingSince.IsZero() {
 			r.failingSince = time.Now()
 		}
-		r.snap.Store(&syncSnapshot{failed: err != nil, needChain: r.needChain, idle: r.idle})
+		clean := !r.unshipped()
+		if clean {
+			r.cleanAt, r.unsyncedSince = start, time.Time{}
+		} else {
+			r.unsyncedSince = r.cleanAt
+		}
+		r.snap.Store(&syncSnapshot{
+			synced: true, failed: err != nil, needChain: r.needChain, idle: r.idle,
+			publishedAt: time.Now(), cleanAt: r.cleanAt, unsyncedSince: r.unsyncedSince,
+			clean: clean, pos: r.pos,
+		})
 	}()
 	if err := r.init(ctx); err != nil {
 		return err
@@ -217,11 +276,23 @@ func (r *walReplicator) syncLocked(ctx context.Context) (err error) {
 // was shipped, the WAL was truncated and no other connection wrote meanwhile.
 func (r *walReplicator) Close(ctx context.Context) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
+	// An in-flight snapshot is cancelled, not waited for: the final sync
+	// shares the shutdown deadline, and the snapshot is retried after the
+	// next open. Its goroutine records the outcome under mu, so it is
+	// awaited with mu released.
+	cancel, done := r.snapCancel, r.snapDone
+	r.mu.Unlock()
+	if done != nil {
+		cancel()
+		<-done
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	defer r.closeConns()
 	start := time.Now()
 	err := ctx.Err()
@@ -398,23 +469,111 @@ func (r *walReplicator) ship(ctx context.Context) error {
 		return err
 	}
 	if r.needChain {
+		if r.snapshotting {
+			// newChain restarts R's read, which the upload relies on; the
+			// snapshot fails its WAL check anyway if the WAL restarted.
+			return nil
+		}
 		return r.newChain(ctx)
 	}
 	return nil
 }
 
-// syncSnapshot is the state at the end of a Sync that CaughtUp needs.
+// syncSnapshot is the state at the end of a Sync that CaughtUp and
+// UnsyncedAge need. The replicator publishes one without synced when it is
+// created.
 type syncSnapshot struct {
+	synced    bool
 	failed    bool
 	needChain bool
 	idle      walFingerprint
+
+	publishedAt   time.Time
+	cleanAt       time.Time
+	unsyncedSince time.Time
+	// clean means the sync left no committed frame unshipped past pos, the
+	// shipped position after any checkpoint in the sync.
+	clean bool
+	pos   WALPos
+}
+
+// shipOutcome is how shipWAL ended during one sync.
+type shipOutcome uint8
+
+const (
+	shipNotRun shipOutcome = iota
+	shipOK                 // every commit read was shipped, or the WAL was unchanged
+	shipFailed             // commits were read and not shipped
+)
+
+// unshipped reports whether, at the end of a sync, the WAL may hold committed
+// frames past the shipped position. Frames committed while the sync ran are
+// seen by the next one.
+func (r *walReplicator) unshipped() bool {
+	if r.needChain {
+		return true
+	}
+	switch r.shipped {
+	case shipOK:
+		return false
+	case shipFailed:
+		return true
+	}
+	// The sync failed before shipping: the WAL is unshipped unless it is
+	// unchanged since a sync that found nothing to ship.
+	fi, err := os.Stat(r.walPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return r.pos != (WALPos{})
+	}
+	return err != nil || !r.idle.matches(fingerprintOf(fi, r.pos))
+}
+
+// unsyncedAge is how long the WAL may have held unshipped frames, erring
+// high: the time since the start of the last sync that found none.
+//
+// While the published state is fresh (less than two sync intervals old: one
+// interval plus a margin of one more for the sync's own duration) it is
+// returned as is, without a syscall. Once stale, as when the next sync is
+// held up by a retry back-off, maintenance or a slow store call, a clean
+// state is checked against the WAL file, at most once per walCheckTTL: no
+// frame past the shipped position means 0, otherwise, or when unknown, the
+// time since the last clean sync.
+func (r *walReplicator) unsyncedAge() time.Duration {
+	snap := r.snap.Load()
+	if snap == nil {
+		return 0
+	}
+	if !snap.unsyncedSince.IsZero() {
+		return time.Since(snap.unsyncedSince)
+	}
+	if time.Since(snap.publishedAt) < 2*r.syncInterval {
+		return 0
+	}
+	if snap.clean && !r.framesPast(snap) {
+		return 0
+	}
+	return time.Since(snap.cleanAt)
+}
+
+// framesPast is walFramesCheck for snap's position, reused for walCheckTTL
+// while snap is the published state, so statements gated on the age do not
+// each read the WAL while syncs stall. A cached "no frames" result can hide a
+// new write for up to walCheckTTL; once seen, its age still counts from
+// snap.cleanAt, so it is not reported low after that.
+func (r *walReplicator) framesPast(snap *syncSnapshot) bool {
+	if c := r.walCheck.Load(); c != nil && c.snap == snap && time.Since(c.at) < walCheckTTL {
+		return c.frames
+	}
+	c := &walCheckResult{snap: snap, at: time.Now(), frames: walFramesCheck(r.walPath, snap.pos)}
+	r.walCheck.Store(c)
+	return c.frames
 }
 
 // caughtUp reports whether closing the database now loses no unshipped WAL
 // frames, or whether the last sync failed, so waiting would not help.
 func (r *walReplicator) caughtUp() bool {
 	snap := r.snap.Load()
-	if snap == nil {
+	if snap == nil || !snap.synced {
 		return false
 	}
 	if snap.failed {
@@ -461,10 +620,19 @@ func (fp walFingerprint) matches(o walFingerprint) bool {
 // pos, it returns without reading the WAL. SQLite restarts the WAL without
 // truncating it, so the size alone does not show a change; the mtime does,
 // but only when it was older than the timestamp granularity when recorded.
-func (r *walReplicator) shipWAL(ctx context.Context) error {
+func (r *walReplicator) shipWAL(ctx context.Context) (err error) {
 	if r.needChain {
 		return nil
 	}
+	// When this call sets needChain it records shipOK; unshipped checks
+	// needChain first, so the sync still counts as leaving frames unshipped.
+	defer func() {
+		if err != nil {
+			r.shipped = shipFailed
+		} else if r.shipped != shipFailed {
+			r.shipped = shipOK
+		}
+	}()
 	// A fingerprint is trusted only if the WAL mtime is older than this
 	// cutoff when recorded. This assumes file mtime granularity of 1 s or
 	// finer (true for ext4/xfs, not FAT/exFAT) and no backward wall-clock
@@ -536,9 +704,17 @@ func (r *walReplicator) shipWAL(ctx context.Context) error {
 	}
 	// Pages are streamed from the WAL file: R's read transaction keeps the
 	// WAL from restarting over them, and ReadPages checks that it did not.
-	err = r.putLTX(ctx, LTXKey(r.id, 0, txid, txid), info, func(yield func(uint32, []byte) error) error {
+	// The upload is create-only: a stored file at this txid, as written by
+	// another node or by an earlier sync whose state was never saved, is
+	// never overwritten.
+	err = r.putLTX(ctx, LTXKey(r.id, 0, txid, txid), info, true, func(yield func(uint32, []byte) error) error {
 		return ReadPages(r.walPath, batch, yield)
 	})
+	if errors.Is(err, ErrExists) {
+		slog.Warn("backup: level-0 file already stored; starting a new chain", "id", r.id, "txid", txid)
+		r.needChain = true
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("upload level-0 file: %w", err)
 	}
@@ -571,15 +747,28 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	// A file uploaded by a sync whose state was never saved (a crash or a
 	// failed save) may hold a later txid. The new chain starts above every
 	// stored file, so no file of the old chain looks like its continuation.
-	maxStored, err := r.maxStoredTXID(ctx)
-	if err != nil {
-		return err
-	}
-	txid := max(r.st.TXID, maxStored) + 1
+	// The snapshot is create-only; a file stored at its key after the list,
+	// as by another node, makes it list again and retry once.
+	var txid uint64
+	var pageSize uint32
 	ts := r.timestamp()
-	if err := r.putSnapshot(ctx, end, txid, ts); err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		maxStored, err := r.maxStoredTXID(ctx)
+		if err != nil {
+			return err
+		}
+		txid = max(r.st.TXID, maxStored) + 1
+		pageSize, err = r.putSnapshot(ctx, end, txid, ts, true)
+		if errors.Is(err, ErrExists) && attempt == 0 {
+			slog.Warn("backup: snapshot already stored; retrying above it", "id", r.id, "txid", txid)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
+	r.pageSize = pageSize
 	next := r.st
 	next.Chain++
 	next.TXID = txid
@@ -598,44 +787,135 @@ func (r *walReplicator) newChain(ctx context.Context) error {
 	return nil
 }
 
+// maybeSnapshot starts a periodic snapshot at the shipped position when one
+// is due. It uploads in the background, so syncs keep shipping commits made
+// meanwhile; see snapshotting.
 func (r *walReplicator) maybeSnapshot(ctx context.Context) error {
-	if r.snapshotInterval <= 0 || r.st.Chain == 0 || r.st.TXID == r.lastSnapTXID {
+	if r.snapshotting || r.needChain || r.snapshotInterval <= 0 || r.st.Chain == 0 || r.st.TXID == r.lastSnapTXID {
 		return nil
 	}
 	if last := r.st.LastSnapshotAt; last != nil && r.now().Sub(*last) < r.snapshotInterval {
 		return nil
 	}
-	ts := r.timestamp()
-	if err := r.putSnapshot(ctx, r.pos, r.st.TXID, ts); err != nil {
+	if time.Now().Before(r.snapNotBefore) {
+		return nil
+	}
+	// No checkpoint runs and R keeps its read transaction until the upload
+	// ends, so the database file and the WAL frames up to pos stay as they
+	// are. A WAL restart over a fully backfilled WAL needs no checkpoint;
+	// putSnapshot's header check fails the snapshot if one happens.
+	if err := r.beginRead(ctx); err != nil {
 		return err
 	}
-	next := r.st
-	setPos(&next, r.pos)
-	next.LastSnapshotAt = &ts
-	if err := r.save(ctx, next); err != nil {
-		return err
-	}
-	r.lastSnapTXID = r.st.TXID
+	upTo, txid, ts := r.pos, r.st.TXID, r.timestamp()
+	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	r.snapshotting, r.snapCancel, r.snapDone = true, cancel, done
+	go func() {
+		defer close(done)
+		defer cancel()
+		defer r.recoverSnapshot()
+		pageSize, err := r.uploadSnapshot(sctx, upTo, txid, ts)
+		r.finishSnapshot(sctx, txid, ts, pageSize, err)
+	}()
 	return nil
 }
 
-// putSnapshot uploads the database as of upTo as the level-9 file 1..maxTXID.
-// The caller must hold R's read transaction with its mark at or before upTo,
-// and must not checkpoint during the call.
-func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID uint64, ts time.Time) error {
+// recoverSnapshot ends the snapshot goroutine after a panic while recording
+// the outcome, as the runner loop does after one in a sync: the panic is
+// logged and the replicator is marked dead through onFail. r.mu is not held
+// here: finishSnapshot releases it on every path.
+func (r *walReplicator) recoverSnapshot() {
+	p := recover()
+	if p == nil {
+		return
+	}
+	slog.Error("backup: snapshot goroutine panicked; replication stopped", "id", r.id, "panic", p, "stack", string(debug.Stack()))
+	r.mu.Lock()
+	r.snapshotting, r.snapCancel, r.snapDone = false, nil, nil
+	r.mu.Unlock()
+	if r.onFail != nil {
+		r.onFail()
+	}
+}
+
+// uploadSnapshot runs putSnapshot without r.mu. A panic fails the snapshot.
+func (r *walReplicator) uploadSnapshot(ctx context.Context, upTo WALPos, txid uint64, ts time.Time) (pageSize uint32, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("backup: snapshot upload panicked", "id", r.id, "panic", p, "stack", string(debug.Stack()))
+			err = fmt.Errorf("backup: snapshot upload panicked: %v", p)
+		}
+	}()
+	return r.putSnapshot(ctx, upTo, txid, ts, false)
+}
+
+// finishSnapshot records the outcome of a background snapshot and ends
+// snapshotting. A failed snapshot is retried by a later sync after a
+// back-off; the chain does not depend on it.
+//
+// Once the replicator is closed or dead, nothing is saved: a dead
+// replicator's state is stale and must not overwrite the state of the
+// database reopened after it.
+func (r *walReplicator) finishSnapshot(ctx context.Context, txid uint64, ts time.Time, pageSize uint32, err error) {
+	if beforeSnapshotRecord != nil {
+		beforeSnapshotRecord(r)
+	}
+	closed, retryIn, err := r.recordSnapshot(ctx, txid, ts, pageSize, err)
+	if err == nil {
+		return
+	}
+	if closed {
+		if ctx.Err() == nil {
+			slog.Warn("backup: snapshot failed after the replicator stopped", "id", r.id, "txid", txid, "error", err)
+		}
+		return
+	}
+	slog.Warn("backup: snapshot failed", "id", r.id, "txid", txid, "error", err, "retry_in", retryIn)
+	if r.onSnapshotFail != nil {
+		r.onSnapshotFail()
+	}
+	r.recordError(context.WithoutCancel(ctx), err)
+}
+
+// recordSnapshot is the part of finishSnapshot under r.mu.
+func (r *walReplicator) recordSnapshot(ctx context.Context, txid uint64, ts time.Time, pageSize uint32, err error) (closed bool, retryIn time.Duration, _ error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.snapshotting, r.snapCancel, r.snapDone = false, nil, nil
+	if r.closed {
+		return true, 0, err
+	}
+	if err == nil {
+		if r.pageSize == 0 {
+			r.pageSize = pageSize
+		}
+		next := r.st
+		next.LastSnapshotAt = &ts
+		if err = r.save(context.WithoutCancel(ctx), next); err == nil {
+			r.lastSnapTXID = txid
+			r.snapBackoff, r.snapNotBefore = 0, time.Time{}
+			return false, 0, nil
+		}
+	}
+	r.snapBackoff = nextBackoff(r.snapBackoff)
+	r.snapNotBefore = time.Now().Add(r.snapBackoff)
+	return false, r.snapBackoff, err
+}
+
+// putSnapshot uploads the database as of upTo as the level-9 file 1..maxTXID,
+// with PutIfNotExist when create is set. The caller must hold R's read
+// transaction with its mark at or before upTo, and must not checkpoint
+// during the call.
+func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID uint64, ts time.Time, create bool) (uint32, error) {
 	pageSize, commit, err := snapshotDims(r.dbPath, r.walPath, upTo)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	r.pageSize = pageSize
 	info := LTXInfo{PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: maxTXID, Timestamp: ts}
-	err = r.putLTX(ctx, LTXKey(r.id, SnapshotLevel, 1, maxTXID), info, func(yield func(uint32, []byte) error) error {
-		ps, c, err := ReadSnapshot(r.dbPath, r.walPath, upTo, yield)
-		if err != nil {
+	err = r.putLTX(ctx, LTXKey(r.id, SnapshotLevel, 1, maxTXID), info, create, func(yield func(uint32, []byte) error) error {
+		if err := readSnapshotAs(r.dbPath, r.walPath, upTo, pageSize, commit, yield); err != nil {
 			return err
-		}
-		if ps != pageSize || c != commit {
-			return fmt.Errorf("backup: snapshot is %d pages of %d bytes, expected %d of %d", c, ps, commit, pageSize)
 		}
 		if upTo == (WALPos{}) {
 			return nil
@@ -655,9 +935,9 @@ func (r *walReplicator) putSnapshot(ctx context.Context, upTo WALPos, maxTXID ui
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("upload snapshot: %w", err)
+		return 0, fmt.Errorf("upload snapshot: %w", err)
 	}
-	return nil
+	return pageSize, nil
 }
 
 // maxStoredTXID returns the highest txid of any LTX file stored for the
@@ -682,13 +962,13 @@ func maxStoredTXID(ctx context.Context, st Store, id string) (uint64, error) {
 
 var errUploadEnded = errors.New("backup: upload ended")
 
-// putLTX streams an LTX file to the store. An encoding error aborts the Put,
-// so no partial file is stored.
-func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
-	return putLTX(ctx, r.store, r.id, key, info, pages)
+// putLTX streams an LTX file to the store, with PutIfNotExist when create is
+// set. An encoding error aborts the Put, so no partial file is stored.
+func (r *walReplicator) putLTX(ctx context.Context, key string, info LTXInfo, create bool, pages func(yield func(uint32, []byte) error) error) error {
+	return putLTX(ctx, r.store, r.id, key, info, create, pages)
 }
 
-func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages func(yield func(uint32, []byte) error) error) error {
+func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, create bool, pages func(yield func(uint32, []byte) error) error) error {
 	pr, pw := io.Pipe()
 	// Deferred so a panic in Put also unblocks the encoder.
 	defer pr.CloseWithError(errUploadEnded)
@@ -705,7 +985,11 @@ func putLTX(ctx context.Context, st Store, id, key string, info LTXInfo, pages f
 		}()
 		err = EncodeLTX(pw, info, pages)
 	}()
-	err := st.Put(ctx, key, pr)
+	put := st.Put
+	if create {
+		put = st.PutIfNotExist
+	}
+	err := put(ctx, key, pr)
 	pr.CloseWithError(errUploadEnded)
 	e := <-encErr
 	if e != nil && !errors.Is(e, errUploadEnded) {
@@ -736,6 +1020,11 @@ func (r *walReplicator) walOverCap() bool {
 }
 
 func (r *walReplicator) maybeCheckpoint(ctx context.Context) error {
+	if r.snapshotting {
+		// Past the WAL cap, writes fail with SQLITE_FULL until the
+		// snapshot ends and a checkpoint runs.
+		return nil
+	}
 	if r.frames(r.pos) <= checkpointThreshold && !r.walOverCap() {
 		return nil
 	}
@@ -928,6 +1217,10 @@ func (r *walReplicator) finalSync(ctx context.Context) error {
 	return r.save(sctx, next)
 }
 
+// beforeSnapshotRecord, when set, is called by the snapshot goroutine before
+// it records the outcome. It is nil in production.
+var beforeSnapshotRecord func(*walReplicator)
+
 // beforeShrinkTruncate, when set, is called by shrinkWAL after the barrier is
 // released and before the TRUNCATE checkpoint.
 var beforeShrinkTruncate func()
@@ -998,7 +1291,7 @@ func (r *walReplicator) recordError(ctx context.Context, err error) {
 func (r *walReplicator) checkOutage(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.inited || r.closed || r.failingSince.IsZero() || time.Since(r.failingSince) < outageMinDuration {
+	if !r.inited || r.closed || r.snapshotting || r.failingSince.IsZero() || time.Since(r.failingSince) < outageMinDuration {
 		return
 	}
 	unshipped, err := r.unshippedBytes()
@@ -1254,7 +1547,18 @@ func fileCRC64(path string) (int64, error) {
 // maintain compacts and applies retention. Unless force is set, it runs at
 // most once per hour, or maintRetry after a failure. Failures are logged and
 // reported.
+//
+// It is skipped, staying due, while a periodic snapshot uploads: compaction
+// must not merge level-0 files across the snapshot's MaxTXID before the
+// snapshot is listed. Snapshots start only in a sync, which the runner loop
+// does not run during maintain, so one cannot start during the pass.
 func (r *walReplicator) maintain(ctx context.Context, force bool) (failed bool) {
+	r.mu.Lock()
+	snapshotting := r.snapshotting
+	r.mu.Unlock()
+	if snapshotting {
+		return false
+	}
 	now := r.now()
 	if !force && now.Before(r.nextMaint) {
 		return false
@@ -1277,4 +1581,61 @@ func (r *walReplicator) maintain(ctx context.Context, force bool) (failed bool) 
 		r.nextMaint = now.Add(time.Hour)
 	}
 	return failed
+}
+
+// walCheckTTL is how long unsyncedAge reuses a WAL check of one published
+// state.
+const walCheckTTL = 100 * time.Millisecond
+
+// walFramesCheck is walHasFramesPast; tests replace it to count calls.
+var walFramesCheck = walHasFramesPast
+
+// walHasFramesPast reports whether the WAL may hold frames written after
+// pos, erring towards true. Frames are appended in order, so a frame written
+// after pos in the same WAL generation starts at pos.Offset and carries the
+// header's salts; a WAL restart changes the header's salts. Unlike a size
+// and mtime fingerprint, this cannot miss an in-place rewrite within one
+// mtime tick. Leftover frames of a rolled-back or unfinished transaction
+// also count as written.
+func walHasFramesPast(path string, pos WALPos) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	size := fi.Size()
+	var hb [walHeaderSize]byte
+	if size < walHeaderSize {
+		// No header: nothing was written since a truncation, which is
+		// only a match for the zero position.
+		return pos != (WALPos{}) || size != 0
+	}
+	if _, err := f.ReadAt(hb[:], 0); err != nil {
+		return true
+	}
+	h, ok := parseWALHeader(hb[:])
+	if !ok || pos == (WALPos{}) || h.salt1 != pos.Salt1 || h.salt2 != pos.Salt2 || size < pos.Offset {
+		return true
+	}
+	if size < pos.Offset+walFrameHeaderSize {
+		return size != pos.Offset
+	}
+	var fh [walFrameHeaderSize]byte
+	if _, err := f.ReadAt(fh[:], pos.Offset); err != nil {
+		return true
+	}
+	if binary.BigEndian.Uint32(fh[8:]) == h.salt1 && binary.BigEndian.Uint32(fh[12:]) == h.salt2 {
+		return true
+	}
+	// A restart between the two reads could have put a newer generation's
+	// frame at pos.Offset; it rewrites the header first, so check it again.
+	if _, err := f.ReadAt(hb[:], 0); err != nil {
+		return true
+	}
+	h2, ok := parseWALHeader(hb[:])
+	return !ok || h2.salt1 != h.salt1 || h2.salt2 != h.salt2
 }

@@ -36,7 +36,7 @@ func TestMigratePlan1File(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != len(migrations) {
 		t.Fatalf("user_version = %d", v)
 	}
 	d, err := s.GetDatabase(context.Background(), "old")
@@ -56,7 +56,7 @@ func TestMigratePlan1File(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != len(migrations) {
 		t.Fatalf("user_version after reopen = %d", v)
 	}
 	d, err = s.GetDatabase(context.Background(), "old")
@@ -65,9 +65,9 @@ func TestMigratePlan1File(t *testing.T) {
 	}
 }
 
-func TestFreshOpenIsVersion6(t *testing.T) {
+func TestFreshOpenIsLatestVersion(t *testing.T) {
 	s := openTest(t)
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != len(migrations) {
 		t.Fatalf("user_version = %d", v)
 	}
 }
@@ -97,7 +97,7 @@ func TestMigrateV3ToV4SetsUpdatedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != len(migrations) {
 		t.Fatalf("user_version = %d", v)
 	}
 	ctx := context.Background()
@@ -135,7 +135,7 @@ func TestMigration5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 6 {
+	if v := userVersion(t, s); v != len(migrations) {
 		t.Fatalf("user_version = %d", v)
 	}
 	var flag int
@@ -163,13 +163,17 @@ func TestManifestPendingFlag(t *testing.T) {
 	if got := list(); !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("list = %v", got)
 	}
-	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000)); err != nil {
+	_, gen, err := s.ManifestPending(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearManifestPending(ctx, "a", time.UnixMilli(1000), gen); err != nil {
 		t.Fatal(err)
 	}
 	if got := list(); !slices.Equal(got, []string{"b"}) {
 		t.Fatalf("list = %v", got)
 	}
-	if err := s.ClearManifestPending(ctx, "zzz", time.Time{}); err != nil {
+	if err := s.ClearManifestPending(ctx, "zzz", time.Time{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutBackupState(ctx, BackupState{DatabaseID: "b", TXID: 7, UpdatedAt: time.UnixMilli(5)}); err != nil {
@@ -218,5 +222,50 @@ func TestMigration6FlagsUnpurged(t *testing.T) {
 	b, err := s.GetBackupState(context.Background(), "live")
 	if err != nil || b.TXID != 7 {
 		t.Fatalf("state = %+v, %v", b, err)
+	}
+}
+
+func TestMigrateV6ToLatestKeepsRowsActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO databases (id, tenant_id, created_at, max_size_bytes, updated_at) VALUES ('old', 't', 1000, 99, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v := userVersion(t, s); v != len(migrations) {
+		t.Fatalf("user_version = %d", v)
+	}
+	d, err := s.GetDatabase(context.Background(), "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.State != StateActive || d.OwnerGeneration != 0 || d.MaxSizeBytes != 99 || d.OwnedElsewhere || d.OwnerAbsent {
+		t.Fatalf("got %+v", d)
+	}
+	// Seeded with the migration time, so the first offload sweep does not
+	// take every database as idle since its creation.
+	if d.LastUsedAt == nil || time.Since(*d.LastUsedAt) > time.Minute || time.Since(*d.LastUsedAt) < 0 {
+		t.Fatalf("last_used_at = %v, want the migration time", d.LastUsedAt)
+	}
+	ids, err := s.ListOffloadCandidates(context.Background(), time.Now().Add(-10*time.Minute), 10)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("offload candidates after upgrade: %v, %v", ids, err)
 	}
 }

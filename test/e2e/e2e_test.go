@@ -25,6 +25,7 @@ import (
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
 
 	"github.com/MunifTanjim/sqlite-server/internal/auth"
+	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/config"
 	"github.com/MunifTanjim/sqlite-server/internal/engine/enginetest"
 	"github.com/MunifTanjim/sqlite-server/internal/server"
@@ -35,6 +36,10 @@ const adminToken = "e2e-admin-token-0123456789abcdef0123456789"
 type env struct {
 	client string // host:port
 	admin  string
+	// keyFile is the token signing key, dataDir the data directory.
+	keyFile, dataDir string
+	// stop shuts the server down and waits for it; later calls do nothing.
+	stop func()
 }
 
 // e2eEngine returns the sqlite engine and its library (same lookup as
@@ -95,13 +100,17 @@ func startServerWith(t *testing.T, mod func(*config.Config)) *env {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx, cl, al) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("serve: %v", err)
-		}
-	})
-	return &env{client: cl.Addr().String(), admin: al.Addr().String()}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return &env{client: cl.Addr().String(), admin: al.Addr().String(), keyFile: cfg.KeyFile, dataDir: cfg.DataDir, stop: stop}
 }
 
 func (e *env) adminPost(t *testing.T, path string, body any) map[string]any {
@@ -421,6 +430,7 @@ func TestBackupRestore(t *testing.T) {
 	bucket := t.TempDir()
 	e := startServerWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + bucket
+		c.NodeID = "n1"
 		c.BackupSyncInterval = 50 * time.Millisecond
 	})
 	e.createDB(t, "bk", 1<<30)
@@ -454,5 +464,49 @@ func TestBackupRestore(t *testing.T) {
 	}
 	if n := count(t, d, "SELECT COUNT(*) FROM t"); n != 4 {
 		t.Fatalf("after write: %d rows, want 4", n)
+	}
+
+	// Lose the node, recover it on a new data directory, and serve the
+	// database again through a cold start.
+	tok := e.token(t, "bk", "ro")
+	// Created and never opened: its backup is the snapshot create stored.
+	e.createDB(t, "fresh", 1<<30)
+	freshTok := e.token(t, "fresh", "rw")
+	e.stop()
+	store, err := backup.OpenStore(context.Background(), "file://"+bucket, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dataDir := filepath.Join(t.TempDir(), "recovered")
+	rep, err := backup.Recover(context.Background(), backup.RecoverOptions{
+		Store: store, NodeID: "n1", DataDir: dataDir, DeletedRetention: config.DefaultDeletedRetention,
+	})
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if len(rep.Offloaded) != 2 || rep.Offloaded[0] != "bk" || rep.Offloaded[1] != "fresh" {
+		t.Fatalf("recover report: %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "dbs")); !os.IsNotExist(err) {
+		t.Fatalf("recover wrote database files: %v", err)
+	}
+	e2 := startServerWith(t, func(c *config.Config) {
+		c.DataDir = dataDir
+		c.KeyFile = e.keyFile
+		c.BackupURL = "file://" + bucket
+		c.NodeID = "n1"
+		c.BackupSyncInterval = 50 * time.Millisecond
+	})
+	d2 := e2.open(t, "bk", tok)
+	if n := count(t, d2, "SELECT COUNT(*) FROM t"); n != 4 {
+		t.Fatalf("after recover: %d rows, want 4", n)
+	}
+	fresh := e2.open(t, "fresh", freshTok)
+	if _, err := fresh.Exec("CREATE TABLE t (v)"); err != nil {
+		t.Fatalf("write to the recovered empty database: %v", err)
+	}
+	if n := count(t, fresh, "SELECT COUNT(*) FROM t"); n != 0 {
+		t.Fatalf("recovered empty database: %d rows, want 0", n)
 	}
 }

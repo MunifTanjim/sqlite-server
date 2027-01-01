@@ -135,7 +135,7 @@ func (s *Sampler) Flush(ctx context.Context) error {
 	return nil
 }
 
-// Run samples every non-deleted database once (at most 200 per second), then
+// Run samples every non-deleted active database once (at most 200 per second), then
 // samples the databases returned by openIDs every Interval, until ctx is done.
 func (s *Sampler) Run(ctx context.Context, openIDs func() []string) {
 	interval := s.Interval
@@ -150,6 +150,11 @@ func (s *Sampler) Run(ctx context.Context, openIDs func() []string) {
 	pace := time.NewTicker(time.Second / startupSamplesPerSec)
 	defer pace.Stop()
 	for _, d := range dbs {
+		// An offloaded or released database has no local file; its last
+		// sample stands.
+		if d.State != meta.StateActive {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return

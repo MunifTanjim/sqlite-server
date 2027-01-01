@@ -58,10 +58,24 @@ type onFirstPutStore struct {
 }
 
 func (s *onFirstPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s *onFirstPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s *onFirstPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s *onFirstPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.armed.Load() {
 		s.once.Do(s.fn)
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
 }
 
 // The usage commit must happen before the final syncs start: those can hold
@@ -80,6 +94,7 @@ func TestShutdownFlushesUsageBeforeFinalSyncs(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f = newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = 10 * time.Second
 	})

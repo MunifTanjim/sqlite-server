@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/superfly/ltx"
-	"gocloud.dev/gcerrors"
 )
 
 // ltxFile is a stored LTX file.
@@ -17,6 +16,7 @@ type ltxFile struct {
 	key      string
 	level    int
 	min, max uint64
+	size     int64
 }
 
 // listLTX returns the LTX files of database id, sorted by level, then TXID.
@@ -31,7 +31,7 @@ func listLTX(ctx context.Context, s Store, id string) ([]ltxFile, error) {
 		if !ok {
 			continue
 		}
-		files = append(files, ltxFile{key: o.Key, level: level, min: min, max: max})
+		files = append(files, ltxFile{key: o.Key, level: level, min: min, max: max, size: o.Size})
 	}
 	sort.Slice(files, func(i, j int) bool {
 		a, b := files[i], files[j]
@@ -150,8 +150,15 @@ func compactRun(ctx context.Context, s Store, id string, run []timedFile) (err e
 		readers = append(readers, rc)
 	}
 	pr, pw := io.Pipe()
-	defer pr.Close()
+	done := make(chan struct{})
+	// Registered after the readers' Close, so it runs first: the compactor
+	// is unblocked and has returned before its readers are closed.
+	defer func() {
+		pr.CloseWithError(errUploadEnded)
+		<-done
+	}()
 	go func() {
+		defer close(done)
 		comp, err := ltx.NewCompactor(pw, readers)
 		if err == nil {
 			comp.HeaderFlags = ltx.HeaderFlagNoChecksum
@@ -200,7 +207,7 @@ func applyRetention(ctx context.Context, s Store, id string, now time.Time, rete
 		if f.max > best.max || f.key == best.key {
 			continue
 		}
-		if err := s.Delete(ctx, f.key); err != nil && !errors.Is(err, ErrNotExist) && gcerrors.Code(err) != gcerrors.NotFound {
+		if err := s.Delete(ctx, f.key); err != nil && !errors.Is(err, ErrNotExist) {
 			errs = append(errs, fmt.Errorf("delete %s: %w", f.key, err))
 		}
 	}

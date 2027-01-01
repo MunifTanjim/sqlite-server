@@ -18,6 +18,7 @@ const (
 	defaultMaxResponseBytes  = 10 << 20
 	defaultMaxStoredSQL      = 1000
 	defaultMaxStoredSQLBytes = 4 << 20
+	defaultMaxUnsynced       = 2 * time.Second
 )
 
 type StreamOptions struct {
@@ -49,6 +50,26 @@ type StreamOptions struct {
 	// OnQuotaRejected, if set, is called with "read" or "write" for each
 	// QUOTA_EXCEEDED error returned to the client.
 	OnQuotaRejected func(kind string)
+	// BackupLag reports how long the database's writes have been waiting
+	// for a backup sync. It is called before every statement, so it must be
+	// cheap. While it is at least MaxUnsynced, writes and commits fail with
+	// BACKUP_UNAVAILABLE. Nil disables the check.
+	BackupLag func() time.Duration
+	// MaxUnsynced is the backup lag at which writes are refused. Zero means
+	// 2s.
+	MaxUnsynced time.Duration
+	// OnBackupRefused, if set, is called for each BACKUP_UNAVAILABLE error
+	// returned to the client.
+	OnBackupRefused func()
+}
+
+// ErrCodeBackupUnavailable is the error of a write or commit refused while
+// the database's backups lag.
+var ErrCodeBackupUnavailable = &Error{Code: "BACKUP_UNAVAILABLE", Message: "writes are paused until backups resume; retry"}
+
+func backupUnavailable() *Error {
+	e := *ErrCodeBackupUnavailable
+	return &e
 }
 
 // Stream is the state of one Hrana stream: a connection and its stored SQL.
@@ -62,11 +83,21 @@ type Stream struct {
 	// sqlBudget, set by Registry.Begin, bounds stored SQL across streams.
 	sqlBudget sqlBudget
 	budget    int
+	// writeBlock is why the last gated statement had writes rejected.
+	writeBlock writeBlock
 	// changed is set once a statement that leaves per-connection state
 	// behind (policy.ChangesConnection) may have been prepared, so Close
 	// discards the connection instead of returning it to a pool.
 	changed bool
 }
+
+type writeBlock int
+
+const (
+	writeBlockNone writeBlock = iota
+	writeBlockQuota
+	writeBlockBackup
+)
 
 type sqlBudget interface {
 	reserve(n int) *Error
@@ -118,6 +149,9 @@ func (s *Stream) fitError(herr *Error) *Error {
 		}
 		s.opts.OnQuotaRejected(kind)
 	}
+	if herr != nil && herr.Code == ErrCodeBackupUnavailable.Code && s.opts.OnBackupRefused != nil {
+		s.opts.OnBackupRefused()
+	}
 	if herr == nil || herr.Code == codeResponseTooLarge || s.charge(errorSize(herr)) {
 		return herr
 	}
@@ -138,6 +172,9 @@ func NewStream(conn engine.Conn, o StreamOptions) (*Stream, error) {
 	}
 	if o.MaxStoredSQLBytes <= 0 {
 		o.MaxStoredSQLBytes = defaultMaxStoredSQLBytes
+	}
+	if o.MaxUnsynced <= 0 {
+		o.MaxUnsynced = defaultMaxUnsynced
 	}
 	if o.ReadOnly {
 		// Executed directly: the policy blocks query_only assignments from clients.
@@ -206,10 +243,13 @@ var errQuotaGate = errors.New("hrana: quota gate")
 func quotaError(msg string) *Error { return &Error{Code: engine.QuotaExceededCode, Message: msg} }
 
 // writeRejected is the error for engine.ErrWriteRejected. A read-only stream
-// rejects every write, so there it is not a quota error.
+// rejects every write, so there it is neither a quota nor a backup error.
 func (s *Stream) writeRejected() *Error {
 	if s.opts.ReadOnly {
 		return &Error{Code: "SQLITE_READONLY", Message: "attempt to write a readonly database"}
+	}
+	if s.writeBlock == writeBlockBackup {
+		return backupUnavailable()
 	}
 	return quotaError(engine.WriteQuotaMessage)
 }
@@ -447,11 +487,55 @@ func (s *Stream) record(res engine.ExecResult) {
 	}
 }
 
-// quotaGate consults the meter before a statement. It fails the statement
-// when reads are blocked (COMMIT, END and ROLLBACK are exempt), and returns
+// quotaGate consults the backup lag and the meter before a statement. While
+// backups lag, writes are rejected; inside a transaction, COMMIT and END roll
+// it back instead and fail, and RELEASE fails without running, since it
+// commits when it releases the savepoint that began the transaction. A
+// read-only stream cannot have written, so its commits pass. It fails the statement when
+// reads are blocked (COMMIT, END and ROLLBACK are exempt), and returns
 // whether writes must be rejected and the rows left in the quotas, which the
-// engine enforces while the statement runs.
+// engine enforces while the statement runs. It records the reason writes are
+// rejected for writeRejected.
 func (s *Stream) quotaGate(ctx context.Context, sql string) (engine.StmtControl, *Error) {
+	s.writeBlock = writeBlockNone
+	lagging := s.opts.BackupLag != nil && s.opts.BackupLag() >= s.opts.MaxUnsynced
+	if lagging && !s.opts.ReadOnly && !s.conn.IsAutocommit() {
+		switch policy.FirstKeyword(sql) {
+		case "COMMIT", "END":
+			s.rollbackForBackup(ctx)
+			return engine.StmtControl{}, backupUnavailable()
+		case "RELEASE":
+			return engine.StmtControl{}, backupUnavailable()
+		}
+	}
+	ctl, herr := s.meterGate(ctx, sql)
+	if herr != nil {
+		return engine.StmtControl{}, herr
+	}
+	switch {
+	case lagging:
+		// Retryable, so it is reported over a quota block.
+		ctl.RejectWrites = true
+		s.writeBlock = writeBlockBackup
+	case ctl.RejectWrites:
+		s.writeBlock = writeBlockQuota
+	}
+	return ctl, nil
+}
+
+// rollbackForBackup ends the open transaction in place of a commit refused
+// while backups lag. It runs even after the request deadline, as a client's
+// ROLLBACK would. On failure the transaction stays open and is still never
+// committed by the refused statement.
+func (s *Stream) rollbackForBackup(ctx context.Context) {
+	_, err := s.conn.Execute(context.WithoutCancel(ctx), engine.Stmt{SQL: "ROLLBACK"}, discardSink{})
+	if err != nil {
+		slog.Error("hrana: roll back a commit refused while backups lag", "db", s.opts.DBID, "err", err)
+	}
+}
+
+// meterGate is the meter part of quotaGate.
+func (s *Stream) meterGate(ctx context.Context, sql string) (engine.StmtControl, *Error) {
 	if s.opts.Meter == nil {
 		return engine.StmtControl{}, nil
 	}

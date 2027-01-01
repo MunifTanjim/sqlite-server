@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/MunifTanjim/sqlite-server/internal/httperr"
 )
 
 const (
@@ -33,6 +35,9 @@ type HandlerOptions struct {
 	RequestTimeout time.Duration
 	// OnQuotaRejected is passed to each stream.
 	OnQuotaRejected func(kind string)
+	// MaxUnsynced and OnBackupRefused are passed to each stream.
+	MaxUnsynced     time.Duration
+	OnBackupRefused func()
 }
 
 type handler struct {
@@ -67,15 +72,9 @@ func (h *handler) requestContext(r *http.Request) (context.Context, context.Canc
 	return context.WithTimeout(r.Context(), h.opts.RequestTimeout)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
-}
+func writeJSON(w http.ResponseWriter, status int, v any) { httperr.JSON(w, status, v) }
 
-func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
-}
+func writeErr(w http.ResponseWriter, status int, msg string) { httperr.Write(w, status, msg) }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t, hasTarget := targetFrom(r.Context())
@@ -155,7 +154,11 @@ func (h *handler) acquire(w http.ResponseWriter, t Target, baton *string) (*Leas
 		writeErr(w, http.StatusInternalServerError, "cannot open connection")
 		return nil, nil, false
 	}
-	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter, OnQuotaRejected: h.opts.OnQuotaRejected})
+	var backupLag func() time.Duration
+	if t.BackupLag != nil {
+		backupLag = t.BackupLag()
+	}
+	stream, err := NewStream(conn, StreamOptions{ReadOnly: t.ReadOnly, MaxResponseBytes: h.opts.MaxResponseBytes, MaxStoredSQL: h.opts.MaxStoredSQL, MaxStoredSQLBytes: h.opts.MaxStoredSQLBytes, StatementTimeout: h.opts.StatementTimeout, RequestTimeout: h.opts.RequestTimeout, DBID: t.DBID, Meter: t.Meter, OnQuotaRejected: h.opts.OnQuotaRejected, BackupLag: backupLag, MaxUnsynced: h.opts.MaxUnsynced, OnBackupRefused: h.opts.OnBackupRefused})
 	if err != nil {
 		// query_only may be in an unknown state.
 		discardConn(conn)

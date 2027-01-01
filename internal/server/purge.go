@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"time"
 
+	"github.com/MunifTanjim/sqlite-server/internal/backup"
 	"github.com/MunifTanjim/sqlite-server/internal/dbmanager"
+	"github.com/MunifTanjim/sqlite-server/internal/meta"
+	"github.com/MunifTanjim/sqlite-server/internal/tier"
 )
 
 const purgeInterval = time.Hour
@@ -47,7 +51,7 @@ func (s *Server) purgeOnce(ctx context.Context, now time.Time) {
 
 // purgeID purges id if it is still deleted before cutoff and not yet purged.
 // The row is read again under the exclusive lock, because the id may have
-// been undeleted since it was listed. Otherwise it returns nil and touches
+// been undeleted or released to another node since it was listed. Otherwise it returns nil and touches
 // nothing.
 func (s *Server) purgeID(ctx context.Context, id string, cutoff, now time.Time) error {
 	return s.manager.Exclusive(ctx, id, func() error {
@@ -55,15 +59,45 @@ func (s *Server) purgeID(ctx context.Context, id string, cutoff, now time.Time) 
 		if err != nil {
 			return err
 		}
-		if d.DeletedAt == nil || !d.DeletedAt.Before(cutoff) || d.PurgedAt != nil {
+		if d.DeletedAt == nil || !d.DeletedAt.Before(cutoff) || d.PurgedAt != nil || d.State == meta.StateReleased {
 			slog.Info("purge: database no longer purgeable; skipped", "db", id)
 			return nil
+		}
+		// It may have been adopted elsewhere since the last check: its
+		// bucket prefix would then be another node's. A database from
+		// before ownership records gets one here, so the purge below can
+		// delete it last.
+		switch err := s.tier.CheckOwnerFresh(ctx, id); {
+		case errors.Is(err, tier.ErrNotOnNode):
+			slog.Info("purge: database is owned by another node; skipped", "db", id)
+			return nil
+		case err != nil:
+			return err
+		}
+		if s.backups != nil {
+			// Recorded before the backup is deleted, owner.json last: a
+			// purge cut short after owner.json is gone is resumed by
+			// marking the row purged, never taken for a database another
+			// node purged.
+			if err := s.store.MarkPurging(ctx, id, now); err != nil {
+				return err
+			}
 		}
 		if err := os.RemoveAll(dbmanager.DBDir(s.cfg.DataDir, id)); err != nil {
 			return err
 		}
 		if s.backups != nil {
-			if err := s.backups.Purge(ctx, id); err != nil {
+			err := s.backups.Purge(ctx, id, s.cfg.NodeID)
+			if errors.Is(err, backup.ErrPurgeOwnedElsewhere) {
+				// Adopted elsewhere since the check: the prefix is now
+				// another node's.
+				err = s.tier.TombstoneHeld(ctx, id)
+			}
+			if errors.Is(err, tier.ErrNotOnNode) {
+				slog.Info("purge: database is owned by another node; skipped", "db", id)
+				return nil
+			}
+			if err != nil {
 				return err
 			}
 		}

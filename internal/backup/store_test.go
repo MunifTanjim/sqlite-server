@@ -224,3 +224,28 @@ func TestManifestPutUsesOwnLane(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFileStorePutIfNotExist(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(ctx, "file://"+t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.PutIfNotExist(ctx, "a/1", strings.NewReader("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutIfNotExist(ctx, "a/1", strings.NewReader("second")); !errors.Is(err, ErrExists) {
+		t.Fatalf("second PutIfNotExist: %v, want ErrExists", err)
+	}
+	rc, err := s.Get(ctx, "a/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(got) != "first" {
+		t.Fatalf("Get = %q, want the first body", got)
+	}
+}

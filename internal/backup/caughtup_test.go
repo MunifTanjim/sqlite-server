@@ -17,7 +17,7 @@ import (
 
 func (h *harness) waitFirstSync(id string) {
 	h.t.Helper()
-	waitFor(h.t, "first sync", func() bool { return h.rep(id).snap.Load() != nil })
+	waitFor(h.t, "first sync", func() bool { snap := h.rep(id).snap.Load(); return snap != nil && snap.synced })
 }
 
 func TestCaughtUpWithoutWAL(t *testing.T) {

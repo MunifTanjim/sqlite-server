@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,13 @@ import (
 )
 
 const minAdminTokenLen = 32
+
+const nodeIDPattern = `^[a-z0-9][a-z0-9-]{0,62}$`
+
+var nodeIDRe = regexp.MustCompile(nodeIDPattern)
+
+// ValidNodeID reports whether id is usable as a node id.
+func ValidNodeID(id string) bool { return nodeIDRe.MatchString(id) }
 
 type Config struct {
 	Listen      string
@@ -74,6 +82,8 @@ type Config struct {
 	// file size, whichever is larger; MinWALCapBytes is the floor of the cap.
 	MaxWALFactor   int
 	MinWALCapBytes int64
+	// MaxDBSize is the largest max_size_bytes any database may have.
+	MaxDBSize int64
 	// UsageSink selects where usage records are published: "none", "stdout",
 	// "file:<path>" or "webhook:<url>".
 	UsageSink string
@@ -83,10 +93,16 @@ type Config struct {
 	UsageFlushInterval time.Duration
 	// StorageSampleInterval is how often the size of open databases is sampled.
 	StorageSampleInterval time.Duration
+	// NodeID names this node in the backup bucket; it is required with
+	// BackupURL.
+	NodeID string
 	// BackupURL is the bucket URL backups are written to; empty disables backups.
 	BackupURL string
 	// BackupSyncInterval is how often new WAL frames are shipped.
 	BackupSyncInterval time.Duration
+	// MaxUnsynced is how long a database's writes may wait for a backup sync
+	// before its writes are refused.
+	MaxUnsynced time.Duration
 	// BackupSnapshotInterval is how often a full snapshot is taken.
 	BackupSnapshotInterval time.Duration
 	// BackupRetention is how far back point-in-time restore reaches.
@@ -95,6 +111,18 @@ type Config struct {
 	BackupUploadConcurrency int
 	// DeletedRetention is how long a deleted database's backups are kept.
 	DeletedRetention time.Duration
+	// OffloadAfter is how long a database may go unopened before it is
+	// offloaded to the backup bucket; 0 disables offload. It is ignored
+	// while backups are off.
+	OffloadAfter time.Duration
+	// OffloadConcurrency bounds the offloads the idle sweep runs at once.
+	OffloadConcurrency int
+	// ColdStartTimeout is how long a request waits for an offloaded
+	// database to be restored before it gets a retryable error.
+	ColdStartTimeout time.Duration
+	// RestoreDownloadConcurrency bounds the range requests of a cold start's
+	// restore.
+	RestoreDownloadConcurrency int
 	// LogFormat is the log output format: "text" or "json".
 	LogFormat string
 }
@@ -122,11 +150,13 @@ const (
 	DefaultMaxValueBytes              = 32 << 20
 	DefaultMaxWALFactor               = 4
 	DefaultMinWALCapBytes             = 256 << 20
+	DefaultMaxDBSize                  = 1 << 30
 	DefaultUsageSink                  = "none"
 	DefaultUsageFlushInterval         = 30 * time.Second
 	DefaultStorageSampleInterval      = 5 * time.Minute
 
 	DefaultBackupSyncInterval     = time.Second
+	DefaultMaxUnsynced            = 2 * time.Second
 	DefaultBackupSnapshotInterval = 24 * time.Hour
 	DefaultBackupRetention        = 168 * time.Hour
 
@@ -134,6 +164,11 @@ const (
 	DefaultMaxOpen                 = 10000
 	DefaultDeletedRetention        = 168 * time.Hour
 	DefaultLogFormat               = "text"
+	DefaultOffloadAfter            = 168 * time.Hour
+	DefaultOffloadConcurrency      = 4
+
+	DefaultColdStartTimeout           = 10 * time.Second
+	DefaultRestoreDownloadConcurrency = 8
 )
 
 // Load parses args (without the program name). Precedence: flag, then
@@ -173,18 +208,25 @@ func Load(args []string, env func(string) string) (Config, error) {
 		MaxValueBytes:    DefaultMaxValueBytes,
 		MaxWALFactor:     DefaultMaxWALFactor,
 		MinWALCapBytes:   DefaultMinWALCapBytes,
+		MaxDBSize:        DefaultMaxDBSize,
 
 		UsageSink:             DefaultUsageSink,
 		UsageFlushInterval:    DefaultUsageFlushInterval,
 		StorageSampleInterval: DefaultStorageSampleInterval,
 
 		BackupSyncInterval:      DefaultBackupSyncInterval,
+		MaxUnsynced:             DefaultMaxUnsynced,
 		BackupSnapshotInterval:  DefaultBackupSnapshotInterval,
 		BackupRetention:         DefaultBackupRetention,
 		BackupUploadConcurrency: DefaultBackupUploadConcurrency,
 		MaxOpen:                 DefaultMaxOpen,
 		DeletedRetention:        DefaultDeletedRetention,
 		LogFormat:               DefaultLogFormat,
+		OffloadAfter:            DefaultOffloadAfter,
+		OffloadConcurrency:      DefaultOffloadConcurrency,
+
+		ColdStartTimeout:           DefaultColdStartTimeout,
+		RestoreDownloadConcurrency: DefaultRestoreDownloadConcurrency,
 	}
 	fs := flag.NewFlagSet("sqlite-server", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", c.Listen, "client listen address")
@@ -221,23 +263,33 @@ func Load(args []string, env func(string) string) (Config, error) {
 	fs.StringVar(&c.EngineTempDir, "engine-temp-dir", c.EngineTempDir, "directory for the engine's temporary files; empty uses the system default")
 	fs.IntVar(&c.MaxWALFactor, "max-wal-factor", c.MaxWALFactor, "refuse writes when a database's WAL exceeds this multiple of its size limit or file size")
 	fs.Int64Var(&c.MinWALCapBytes, "min-wal-cap", c.MinWALCapBytes, "smallest WAL size in bytes at which writes are refused")
+	fs.Int64Var(&c.MaxDBSize, "max-db-size", c.MaxDBSize, "largest max_size_bytes in bytes that a database may be given")
 	fs.StringVar(&c.UsageSink, "usage-sink", c.UsageSink, `usage record sink: "none", "stdout", "file:<path>" or "webhook:<url>"`)
 	fs.StringVar(&c.UsageWebhookToken, "usage-webhook-token", "", "Bearer token sent to a webhook usage sink")
 	fs.DurationVar(&c.UsageFlushInterval, "usage-flush-interval", c.UsageFlushInterval, "interval for flushing usage counters")
 	fs.DurationVar(&c.StorageSampleInterval, "storage-sample-interval", c.StorageSampleInterval, "interval for sampling database sizes")
+	fs.StringVar(&c.NodeID, "node-id", "", "node id used in backup bucket keys (lowercase letters, digits and hyphens, at most 63 characters); required with --backup-url")
 	fs.StringVar(&c.BackupURL, "backup-url", "", "backup bucket URL (file://, s3://, gs://, azblob://); empty disables backups")
 	fs.DurationVar(&c.BackupSyncInterval, "backup-sync-interval", c.BackupSyncInterval, "interval for shipping new changes to the backup bucket")
+	fs.DurationVar(&c.MaxUnsynced, "max-unsynced", c.MaxUnsynced, "refuse a database's writes once they have waited this long for a backup sync")
 	fs.DurationVar(&c.BackupSnapshotInterval, "backup-snapshot-interval", c.BackupSnapshotInterval, "interval between full backup snapshots")
 	fs.DurationVar(&c.BackupRetention, "backup-retention", c.BackupRetention, "how long backups are kept for point-in-time restore")
 	fs.IntVar(&c.BackupUploadConcurrency, "backup-upload-concurrency", c.BackupUploadConcurrency, "maximum backup uploads in flight")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention, "how long a deleted database's backups are kept")
+	fs.DurationVar(&c.OffloadAfter, "offload-after", c.OffloadAfter, "offload a database to the backup bucket after it goes this long unopened; 0 disables (needs --backup-url)")
+	fs.IntVar(&c.OffloadConcurrency, "offload-concurrency", c.OffloadConcurrency, "maximum offloads the idle sweep runs at once")
+	fs.DurationVar(&c.ColdStartTimeout, "cold-start-timeout", c.ColdStartTimeout, "how long a request waits for an offloaded database to be restored before it gets HTTP 503")
+	fs.IntVar(&c.RestoreDownloadConcurrency, "restore-download-concurrency", c.RestoreDownloadConcurrency, "maximum range requests in flight while an offloaded database is restored")
 	fs.StringVar(&c.LogFormat, "log-format", c.LogFormat, `log format: "text" or "json"`)
 
 	// Apply env values as defaults, so explicit flags override them.
+	// explicit records the flags set by either.
 	var envErr error
+	explicit := map[string]bool{}
 	fs.VisitAll(func(f *flag.Flag) {
 		name := "SQLITE_SERVER_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
 		if v := env(name); v != "" {
+			explicit[f.Name] = true
 			if err := f.Value.Set(v); err != nil && envErr == nil {
 				envErr = fmt.Errorf("config: %s: %w", name, err)
 			}
@@ -251,6 +303,11 @@ func Load(args []string, env func(string) string) (Config, error) {
 	}
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("config: unexpected argument %q", fs.Arg(0))
+	}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	// The default applies only with backups; an explicit value needs them.
+	if explicit["offload-after"] && c.OffloadAfter > 0 && c.BackupURL == "" {
+		return Config{}, errors.New("config: offload-after needs backup-url; set offload-after to 0 or set backup-url")
 	}
 	if c.EngineLib == "" {
 		c.EngineLib = capi.DefaultLibPath(capi.Profile(c.Engine))
@@ -290,13 +347,19 @@ func (c Config) validateLimits() error {
 		{"usage-flush-interval", c.UsageFlushInterval},
 		{"storage-sample-interval", c.StorageSampleInterval},
 		{"backup-sync-interval", c.BackupSyncInterval},
+		{"max-unsynced", c.MaxUnsynced},
 		{"backup-snapshot-interval", c.BackupSnapshotInterval},
 		{"backup-retention", c.BackupRetention},
 		{"deleted-retention", c.DeletedRetention},
+		{"cold-start-timeout", c.ColdStartTimeout},
 	} {
 		if d.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", d.name, d.v)
 		}
+	}
+	// A delayed sync shows in the unsynced age only after two sync intervals.
+	if c.MaxUnsynced < 2*c.BackupSyncInterval {
+		return fmt.Errorf("config: max-unsynced must be at least twice backup-sync-interval, got %s and %s", c.MaxUnsynced, c.BackupSyncInterval)
 	}
 	if c.BackupRetention < c.BackupSnapshotInterval {
 		return errors.New("config: backup-retention must be at least backup-snapshot-interval")
@@ -320,11 +383,23 @@ func (c Config) validateLimits() error {
 		{"max-open", int64(c.MaxOpen)},
 		{"max-wal-factor", int64(c.MaxWALFactor)},
 		{"min-wal-cap", c.MinWALCapBytes},
+		{"max-db-size", c.MaxDBSize},
 		{"backup-upload-concurrency", int64(c.BackupUploadConcurrency)},
+		{"offload-concurrency", int64(c.OffloadConcurrency)},
+		{"restore-download-concurrency", int64(c.RestoreDownloadConcurrency)},
 	} {
 		if n.v <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %d", n.name, n.v)
 		}
+	}
+	if c.BackupURL != "" && c.NodeID == "" {
+		return errors.New("config: node-id is required with backup-url")
+	}
+	if c.NodeID != "" && !ValidNodeID(c.NodeID) {
+		return fmt.Errorf("config: node-id must match %s, got %q", nodeIDPattern, c.NodeID)
+	}
+	if c.OffloadAfter < 0 {
+		return fmt.Errorf("config: offload-after must not be negative, got %s", c.OffloadAfter)
 	}
 	if c.EngineHeapLimit < 0 {
 		return fmt.Errorf("config: engine-heap-limit must not be negative, got %d", c.EngineHeapLimit)

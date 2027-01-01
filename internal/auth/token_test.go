@@ -100,23 +100,22 @@ func TestNoExpiry(t *testing.T) {
 	}
 }
 
-func TestTenantToken(t *testing.T) {
+func TestTenantTokenRejected(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	tok, _, err := e.iss.Issue(ctx, Claims{TenantID: "t1", Access: "rw"}, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"db1", "db2"} {
-		if _, err := e.ver.Authorize(ctx, tok, db(id, "t1")); err != nil {
-			t.Fatalf("%s: %v", id, err)
+	for _, c := range []Claims{
+		{TenantID: "t1", Access: "rw"},
+		{DatabaseID: "db1", TenantID: "t1", Access: "rw"},
+	} {
+		if _, _, err := e.iss.Issue(ctx, c, time.Hour); err == nil {
+			t.Fatalf("Issue(%+v) succeeded", c)
 		}
 	}
-	if _, err := e.ver.Authorize(ctx, tok, db("db3", "t2")); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("other tenant: %v", err)
-	}
-	if _, err := e.ver.Authorize(ctx, tok, db("db4", "")); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("no tenant: %v", err)
+	c := Claims{TenantID: "t1", Access: "rw"}
+	c.ID = "tenant"
+	tok := sign(t, e.priv, jwt.SigningMethodEdDSA, c)
+	if _, err := e.ver.Authorize(ctx, tok, db("db1", "t1")); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("signed tenant token: %v", err)
 	}
 }
 
@@ -131,25 +130,11 @@ func TestVerifyAndAllows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !g.ReadOnly || g.DatabaseID != "db1" || g.TenantID != "" {
+	if !g.ReadOnly || g.DatabaseID != "db1" {
 		t.Fatalf("grant %+v", g)
 	}
 	if !g.Allows(db("db1", "t1")) || g.Allows(db("db2", "t1")) {
 		t.Fatal("db token must allow its database only")
-	}
-	tenTok, _, err := e.iss.Issue(ctx, Claims{TenantID: "t1", Access: "rw"}, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err = e.ver.Verify(ctx, tenTok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if g.ReadOnly || g.TenantID != "t1" {
-		t.Fatalf("grant %+v", g)
-	}
-	if !g.Allows(db("db1", "t1")) || !g.Allows(db("db2", "t1")) || g.Allows(db("db3", "t2")) || g.Allows(db("db4", "")) {
-		t.Fatal("tenant token must allow its tenant's databases only")
 	}
 	if _, err := e.ver.Verify(ctx, "garbage"); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("bad token: %v", err)

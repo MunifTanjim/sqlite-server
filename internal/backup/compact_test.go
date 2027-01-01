@@ -317,7 +317,7 @@ func TestStartCancelsCloseMaintenance(t *testing.T) {
 func TestPurgeCancelsCloseMaintenance(t *testing.T) {
 	h, bs := newBlockingHarness(t)
 	_, blocked := closeWithBlockedMaintenance(t, h, bs)
-	if err := h.svc.Purge(context.Background(), "a"); err != nil {
+	if err := h.svc.Purge(context.Background(), "a", "n"); err != nil {
 		t.Fatal(err)
 	}
 	if got := bs.released.Load(); got < blocked {
@@ -422,5 +422,76 @@ func TestFailedMaintenanceBacksOff(t *testing.T) {
 	r.maintain(ctx, false)
 	if got := fs.lists.Load(); got != n {
 		t.Fatal("successful maintenance ran again before an hour")
+	}
+}
+
+// earlyFailStore fails every Put without reading the body, and records
+// reads of Get's readers after they were closed.
+type earlyFailStore struct {
+	Store
+	readAfterClose atomic.Bool
+}
+
+func (s *earlyFailStore) Put(context.Context, string, io.Reader) error {
+	return errors.New("injected put failure")
+}
+
+func (s *earlyFailStore) PutIfNotExist(context.Context, string, io.Reader) error {
+	return errors.New("injected put failure")
+}
+
+func (s *earlyFailStore) PutIfVersion(context.Context, string, io.Reader, string) error {
+	return errors.New("injected put failure")
+}
+
+func (s *earlyFailStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	rc, err := s.Store.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return &closeTrackingReader{rc: rc, s: s}, nil
+}
+
+func (s *earlyFailStore) GetVersioned(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	rc, v, err := s.Store.GetVersioned(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return &closeTrackingReader{rc: rc, s: s}, v, nil
+}
+
+type closeTrackingReader struct {
+	rc     io.ReadCloser
+	s      *earlyFailStore
+	closed atomic.Bool
+}
+
+func (r *closeTrackingReader) Read(p []byte) (int, error) {
+	if r.closed.Load() {
+		r.s.readAfterClose.Store(true)
+		return 0, errors.New("read after close")
+	}
+	return r.rc.Read(p)
+}
+
+func (r *closeTrackingReader) Close() error {
+	r.closed.Store(true)
+	return r.rc.Close()
+}
+
+// A failed upload must not leave the compactor reading closed files.
+func TestCompactRunWaitsForCompactorOnFailedPut(t *testing.T) {
+	base := cpStore(t)
+	now := time.Date(2026, 1, 10, 12, 30, 0, 0, time.UTC)
+	cpPut(t, base, SnapshotLevel, 1, 1, now.Add(-3*time.Hour), 3, map[uint32]byte{1: 1, 2: 1, 3: 1})
+	cpPut(t, base, 0, 2, 2, time.Date(2026, 1, 10, 9, 5, 0, 0, time.UTC), 3, map[uint32]byte{2: 2})
+	cpPut(t, base, 0, 3, 3, time.Date(2026, 1, 10, 9, 50, 0, 0, time.UTC), 4, map[uint32]byte{4: 3})
+	s := &earlyFailStore{Store: base}
+	if err := compactHour(context.Background(), s, "db", now); err == nil {
+		t.Fatal("compactHour succeeded with a failing store")
+	}
+	time.Sleep(50 * time.Millisecond) // let a leftover compactor run
+	if s.readAfterClose.Load() {
+		t.Fatal("the compactor read a file after compactRun closed it")
 	}
 }

@@ -34,6 +34,7 @@ func backupFixture(t *testing.T) *fixture {
 	url := "file://" + t.TempDir()
 	return newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = url
+		c.NodeID = "n1"
 		c.BackupSyncInterval = testSyncInterval
 	})
 }
@@ -67,6 +68,16 @@ func (f *fixture) count(id string) int {
 	if code != 200 {
 		f.t.Fatalf("count: status %d: %s", code, rec.Body)
 	}
+	n, err := countOf(rec.Body.Bytes())
+	if err != nil {
+		f.t.Fatalf("count body %s: %v", rec.Body, err)
+	}
+	return n
+}
+
+// countOf decodes the result of a pipeline whose first statement is a
+// SELECT count(*).
+func countOf(body []byte) (int, error) {
 	var out struct {
 		Results []struct {
 			Response struct {
@@ -76,14 +87,17 @@ func (f *fixture) count(id string) int {
 			} `json:"response"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		f.t.Fatal(err)
+	if err := json.Unmarshal(body, &out); err != nil {
+		return 0, err
+	}
+	if len(out.Results) == 0 || len(out.Results[0].Response.Result.Rows) == 0 || len(out.Results[0].Response.Result.Rows[0]) == 0 {
+		return 0, fmt.Errorf("no rows")
 	}
 	var n int
 	if _, err := fmt.Sscan(out.Results[0].Response.Result.Rows[0][0].Value, &n); err != nil {
-		f.t.Fatalf("count body %s", rec.Body)
+		return 0, err
 	}
-	return n
+	return n, nil
 }
 
 func (f *fixture) adminReq(method, path, body string) (int, map[string]any) {
@@ -284,6 +298,7 @@ func TestBackupsDisabledTurso(t *testing.T) {
 		c.Engine = "turso"
 		c.EngineLib = lib
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 	})
 	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "backups are disabled with --engine turso") {
 		t.Fatalf("warning not logged: %s", buf.String())
@@ -301,6 +316,7 @@ func TestShutdownFinalSync(t *testing.T) {
 		c.DataDir = dir
 		c.KeyFile = filepath.Join(dir, "token-key.pem")
 		c.BackupURL = bucket
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour // only the final sync can ship the last write
 	}
 	f := newFixtureWith(t, mod)
@@ -482,6 +498,7 @@ func TestShutdownHonoursOneDeadline(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour // only the final sync can record a clean stop
 		c.ShutdownTimeout = timeout
 		c.UsageSink = "webhook:" + hung.URL
@@ -547,11 +564,68 @@ type hangingPutStore struct {
 }
 
 func (s hangingPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s hangingPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s hangingPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s hangingPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
 	if s.hang.Load() && strings.HasPrefix(key, s.prefix) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return s.Store.Put(ctx, key, r)
+	return put(ctx, key, r)
+}
+
+// While uploads are paused, an open database with unshipped frames older than
+// MaxUnsynced makes /readyz report degraded, still with status 200.
+func TestReadyzDegradedWhileBackupsLag(t *testing.T) {
+	var hang atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return pausedPutStore{s, &hang} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
+		c.BackupSyncInterval = testSyncInterval
+		c.MaxUnsynced = 300 * time.Millisecond
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+	cancel, done, _ := f.startServe()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitReady(t, f.s, true, 5*time.Second)
+	checkJSON(t, f.get("GET", "/readyz"), 200, `{"status":"ok"}`)
+
+	hang.Store(true)
+	f.mustSQL("abc", "INSERT INTO t VALUES (1)")
+	waitReadyz(t, f, `{"status":"degraded"}`)
+	hang.Store(false)
+	waitReadyz(t, f, `{"status":"ok"}`)
+}
+
+func waitReadyz(t *testing.T, f *fixture, body string) {
+	t.Helper()
+	var last string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		rec := f.get("GET", "/readyz")
+		if last = rec.Body.String(); rec.Code == 200 && strings.TrimSpace(last) == body {
+			return
+		}
+	}
+	t.Fatalf("/readyz body %q, want %s", last, body)
 }
 
 // A hung database upload uses up the shutdown deadline in the final syncs. The
@@ -564,6 +638,7 @@ func TestShutdownCommitsUsageWithHungStore(t *testing.T) {
 	t.Cleanup(func() { wrapBackupStore = old })
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = timeout
 	})
@@ -630,6 +705,7 @@ func TestFinalMetaBackupAfterDeadline(t *testing.T) {
 	backupDir := t.TempDir()
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + backupDir
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = 2 * time.Second
 	})
@@ -660,7 +736,7 @@ func TestFinalMetaBackupAfterDeadline(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Serve still running after cancel")
 	}
-	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey("n1"))))
 	if err != nil {
 		t.Fatalf("meta backup missing: %v", err)
 	}
@@ -686,6 +762,7 @@ func TestFinalMetaBackupAfterStuckStateFlush(t *testing.T) {
 	backupDir := t.TempDir()
 	f := newFixtureWith(t, func(c *config.Config) {
 		c.BackupURL = "file://" + backupDir
+		c.NodeID = "n1"
 		c.BackupSyncInterval = time.Hour
 		c.ShutdownTimeout = 2 * time.Second
 	})
@@ -714,11 +791,241 @@ func TestFinalMetaBackupAfterStuckStateFlush(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Serve still running after cancel")
 	}
-	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey)))
+	fi, err := os.Stat(filepath.Join(backupDir, filepath.FromSlash(backup.MetaKey("n1"))))
 	if err != nil {
 		t.Fatalf("meta backup missing: %v", err)
 	}
 	if fi.ModTime().Before(start) {
 		t.Fatalf("meta backup written %v, before shutdown began %v", fi.ModTime(), start)
 	}
+}
+
+// pausedPutStore holds Put of database keys while paused is set, then
+// completes it.
+type pausedPutStore struct {
+	backup.Store
+	paused *atomic.Bool
+}
+
+func (s pausedPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s pausedPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s pausedPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s pausedPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	for strings.HasPrefix(key, "dbs/") && s.paused.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return put(ctx, key, r)
+}
+
+// While a database's uploads hang, its writes are refused once they have
+// waited --max-unsynced for a sync; reads still work, and writes resume once
+// uploads do.
+func TestWritesRefusedWhileBackupLags(t *testing.T) {
+	var hang atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return pausedPutStore{s, &hang} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
+		c.BackupSyncInterval = testSyncInterval
+		c.MaxUnsynced = 2 * time.Second
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+
+	hang.Store(true)
+	start := time.Now()
+	f.mustSQL("abc", "INSERT INTO t VALUES (1)")
+	var body string
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		code, rec := f.sql("abc", "INSERT INTO t VALUES (2)")
+		body = rec.Body.String()
+		if code != 200 {
+			t.Fatalf("status %d: %s", code, body)
+		}
+		if strings.Contains(body, `"code":"BACKUP_UNAVAILABLE"`) {
+			break
+		}
+		if strings.Contains(body, `"error"`) {
+			t.Fatalf("unexpected error: %s", body)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writes never refused: %s", body)
+		}
+	}
+	// The lag counts from the start of the last clean sync, which may begin
+	// up to a sync interval before the hang.
+	if waited := time.Since(start); waited < 2*time.Second-2*testSyncInterval {
+		t.Fatalf("writes refused after %s, before --max-unsynced", waited)
+	}
+	n := f.count("abc")
+	code, rec := f.sql("abc", "INSERT INTO t VALUES (3)")
+	if code != 200 || !strings.Contains(rec.Body.String(), `"code":"BACKUP_UNAVAILABLE"`) {
+		t.Fatalf("status %d: %s", code, rec.Body)
+	}
+	if got := f.count("abc"); got != n {
+		t.Fatalf("refused write ran: %d rows, want %d", got, n)
+	}
+
+	hang.Store(false)
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		code, rec := f.sql("abc", "INSERT INTO t VALUES (4)")
+		if code == 200 && !strings.Contains(rec.Body.String(), `"error"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writes did not resume: %d %s", code, rec.Body)
+		}
+	}
+}
+
+// panicPutStore panics in Put of database keys while panicking is set.
+type panicPutStore struct {
+	backup.Store
+	panicking *atomic.Bool
+}
+
+func (s panicPutStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s panicPutStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s panicPutStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s panicPutStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	if strings.HasPrefix(key, "dbs/") && s.panicking.Load() {
+		panic("injected put panic")
+	}
+	return put(ctx, key, r)
+}
+
+// After a database's replicator panics, new streams' writes are refused
+// once --max-unsynced has passed since its last clean sync.
+func TestWritesRefusedAfterReplicatorPanic(t *testing.T) {
+	var panicking atomic.Bool
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return panicPutStore{s, &panicking} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
+		c.BackupSyncInterval = testSyncInterval
+		c.MaxUnsynced = 500 * time.Millisecond
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+	panicking.Store(true)
+	f.mustSQL("abc", "INSERT INTO t VALUES (1)")
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		st, err := f.s.backups.Status(context.Background(), "abc")
+		if err == nil && !st.Replicating {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replicator did not stop")
+		}
+	}
+	time.Sleep(600 * time.Millisecond)
+	code, rec := f.sql("abc", "INSERT INTO t VALUES (2)")
+	if code != 200 || !strings.Contains(rec.Body.String(), `"code":"BACKUP_UNAVAILABLE"`) {
+		t.Fatalf("status %d: %s", code, rec.Body)
+	}
+	if got := f.count("abc"); got != 1 {
+		t.Fatalf("rows = %d, want 1", got)
+	}
+}
+
+// slowSnapshotStore holds Put of snapshot (level 9) files while paused is
+// set, and reports each held Put on entered.
+type slowSnapshotStore struct {
+	backup.Store
+	paused  *atomic.Bool
+	entered chan struct{}
+}
+
+func (s slowSnapshotStore) Put(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.Put)
+}
+
+func (s slowSnapshotStore) PutIfNotExist(ctx context.Context, key string, r io.Reader) error {
+	return s.put(ctx, key, r, s.Store.PutIfNotExist)
+}
+
+func (s slowSnapshotStore) PutIfVersion(ctx context.Context, key string, r io.Reader, version string) error {
+	return s.put(ctx, key, r, func(ctx context.Context, key string, r io.Reader) error {
+		return s.Store.PutIfVersion(ctx, key, r, version)
+	})
+}
+
+func (s slowSnapshotStore) put(ctx context.Context, key string, r io.Reader, put func(context.Context, string, io.Reader) error) error {
+	if strings.Contains(key, fmt.Sprintf("/ltx/%d/", backup.SnapshotLevel)) && s.paused.Load() {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		for s.paused.Load() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	return put(ctx, key, r)
+}
+
+// Writes are not refused while a periodic snapshot takes longer than
+// --max-unsynced to upload: commits keep shipping meanwhile.
+func TestWritesAcceptedWhileSnapshotUploads(t *testing.T) {
+	var paused atomic.Bool
+	entered := make(chan struct{}, 1)
+	old := wrapBackupStore
+	wrapBackupStore = func(s backup.Store) backup.Store { return slowSnapshotStore{s, &paused, entered} }
+	t.Cleanup(func() { wrapBackupStore = old })
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.BackupURL = "file://" + t.TempDir()
+		c.NodeID = "n1"
+		c.BackupSyncInterval = testSyncInterval
+		c.BackupSnapshotInterval = time.Millisecond
+		c.MaxUnsynced = 500 * time.Millisecond
+	})
+	f.createDB("abc")
+	f.mustSQL("abc", "CREATE TABLE t (v)")
+	f.waitSyncedOnce("abc")
+	paused.Store(true)
+	f.mustSQL("abc", "INSERT INTO t VALUES (0)")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no snapshot upload started")
+	}
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		f.mustSQL("abc", "INSERT INTO t VALUES (1)")
+	}
+	paused.Store(false)
 }
